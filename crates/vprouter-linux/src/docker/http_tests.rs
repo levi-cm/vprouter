@@ -1,6 +1,17 @@
 mod http {
     use crate::Error;
     use crate::docker::http::*;
+    /// The read path's status policy, so each case below reads as it did
+    /// before the write verbs needed a parameterised accept set.
+    fn headers_complete(wire: &[u8]) -> crate::Result<bool> {
+        crate::docker::http::headers_complete(wire, READ_OK)
+    }
+    fn complete(wire: &[u8]) -> crate::Result<bool> {
+        crate::docker::http::complete(wire, READ_OK)
+    }
+    fn body(wire: &[u8]) -> crate::Result<zeroize::Zeroizing<Vec<u8>>> {
+        crate::docker::http::body(wire, READ_OK).map(|(_, body)| body)
+    }
     #[test]
     fn progress_matches_body_and_never_accepts_a_truncated_message() {
         for wire in [

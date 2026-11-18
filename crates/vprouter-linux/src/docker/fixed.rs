@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use std::{collections::VecDeque, os::fd::OwnedFd, time::Duration};
 use zeroize::Zeroizing;
 
-use super::http::{WIRE_LIMIT, body};
+use super::http::{READ_OK, WIRE_LIMIT};
 
 /// Consumes exactly the already-connected private sockets for one fixed query.
 /// It cannot connect, discover a target, execute a callback, or return raw HTTP.
@@ -41,48 +41,9 @@ impl Query {
         }
         check(self.end)?;
         let fd = self.sockets.pop_front().ok_or(Error::DockerProtocol)?;
-        // This also marks malformed and failed replies; no parser or Drop can
-        // restore the parent's eligibility to fork after a legacy misuse.
-        vprouter_core::secret_boundary::mark_ingress();
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let mut sent = 0;
-        while sent < request.len() {
-            check(self.end)?;
-            match net::send(
-                &fd,
-                &request.as_bytes()[sent..],
-                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-            ) {
-                Ok(0) => return Err(Error::DockerProtocol),
-                Ok(n) => sent += n,
-                Err(Errno::AGAIN) => wait(&fd, PollFlags::OUT, self.end)?,
-                Err(Errno::INTR) => {}
-                Err(_) => return Err(Error::DockerUnavailable),
-            }
-            check(self.end)?;
-        }
-        // Allocate at the final capacity once. No secret-bearing reallocation
-        // or intermediate stack/Bytes payload copy occurs in this transport.
-        let mut wire = Zeroizing::new(vec![0u8; WIRE_LIMIT]);
-        let mut used = 0;
-        loop {
-            check(self.end)?;
-            if used == wire.len() {
-                return Err(Error::TooLarge);
-            }
-            match net::recv(&fd, &mut wire[used..], RecvFlags::DONTWAIT) {
-                Ok((0, _)) => break,
-                Ok((n, full)) if n == full => used += n,
-                Ok(_) => return Err(Error::TooLarge),
-                Err(Errno::AGAIN) => wait(&fd, PollFlags::IN, self.end)?,
-                Err(Errno::INTR) => {}
-                Err(_) => return Err(Error::DockerProtocol),
-            }
-            check(self.end)?;
-        }
-        check(self.end)?;
-        let body = body(&wire[..used])?;
+        let (_, body) = exchange(&fd, request.as_bytes(), self.end, READ_OK)?;
         let value = super::managed_json::decode(&body)?;
         check(self.end)?;
         Ok(value)
@@ -127,14 +88,14 @@ impl Query {
         Ok(())
     }
 }
-fn check(end: f64) -> Result<()> {
+pub(super) fn check(end: f64) -> Result<()> {
     let now = vprouter_core::health::boot_seconds();
     if !now.is_finite() || !end.is_finite() || now <= 0. || now >= end {
         return Err(Error::DockerTimeout);
     }
     Ok(())
 }
-fn wait(fd: &OwnedFd, flags: PollFlags, end: f64) -> Result<()> {
+pub(super) fn wait(fd: &OwnedFd, flags: PollFlags, end: f64) -> Result<()> {
     loop {
         check(end)?;
         let remaining = end - vprouter_core::health::boot_seconds();
@@ -155,9 +116,69 @@ fn wait(fd: &OwnedFd, flags: PollFlags, end: f64) -> Result<()> {
         }
     }
 }
+/// The one no-tokio HTTP exchange. It is shared by the fixed GET role and by
+/// the confined lifecycle writer, so both speak byte-identical framing and
+/// both taint the secret boundary before a single reply byte is examined.
+/// It cannot connect: the socket is already open and was selected by the
+/// caller's fixed role.
+pub(super) fn exchange(
+    fd: &OwnedFd,
+    request: &[u8],
+    end: f64,
+    accept: &[u16],
+) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+    check(end)?;
+    // This also marks malformed and failed replies; no parser or Drop can
+    // restore the parent's eligibility to fork after a legacy misuse.
+    vprouter_core::secret_boundary::mark_ingress();
+    let mut sent = 0;
+    while sent < request.len() {
+        check(end)?;
+        match net::send(
+            fd,
+            &request[sent..],
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        ) {
+            Ok(0) => return Err(Error::DockerProtocol),
+            Ok(n) => sent += n,
+            Err(Errno::AGAIN) => wait(fd, PollFlags::OUT, end)?,
+            Err(Errno::INTR) => {}
+            Err(_) => return Err(Error::DockerUnavailable),
+        }
+        check(end)?;
+    }
+    // Allocate at the final capacity once. No secret-bearing reallocation
+    // or intermediate stack/Bytes payload copy occurs in this transport.
+    let mut wire = Zeroizing::new(vec![0u8; WIRE_LIMIT]);
+    let mut used = 0;
+    loop {
+        check(end)?;
+        if used == wire.len() {
+            return Err(Error::TooLarge);
+        }
+        match net::recv(fd, &mut wire[used..], RecvFlags::DONTWAIT) {
+            Ok((0, _)) => break,
+            Ok((n, full)) if n == full => used += n,
+            Ok(_) => return Err(Error::TooLarge),
+            Err(Errno::AGAIN) => wait(fd, PollFlags::IN, end)?,
+            Err(Errno::INTR) => {}
+            Err(_) => return Err(Error::DockerProtocol),
+        }
+        check(end)?;
+    }
+    check(end)?;
+    let framed = super::http::body(&wire[..used], accept)?;
+    check(end)?;
+    Ok(framed)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The read path's status policy, so each case below reads as it did
+    /// before the write verbs needed a parameterised accept set.
+    fn body(wire: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        super::super::http::body(wire, READ_OK).map(|(_, body)| body)
+    }
     #[test]
     fn framing_is_exact_and_rejects_trailing_or_ambiguous_data() {
         assert_eq!(

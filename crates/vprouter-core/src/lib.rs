@@ -11,4 +11,5 @@ pub mod profile;
 pub mod reason;
 pub mod secret_boundary;
 pub mod state;
+pub mod status_document;
 pub mod transaction;

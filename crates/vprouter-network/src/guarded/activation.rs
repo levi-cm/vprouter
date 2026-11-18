@@ -2,8 +2,11 @@
 //! custody chain. This is `activate_quarantined` without a `Profile`, without an
 //! in-process `Enforcement`, and without any WireGuard GetDevice: every read is
 //! `observe_metadata`, so the calling parent stays `secret_boundary::pristine()`.
-//! The WireGuard public identity audit is A5 and is deliberately not done here.
+//! The WireGuard public identity audit is A5: `BoundLinks::audit_public` over
+//! `ObservedData`, a confined `WireguardObserver` sample, never GetDevice here.
 use super::*;
+use crate::{PublicWireguard, WireguardObserver};
+use std::os::fd::BorrowedFd;
 
 /// Independent three-scope Offline evidence. Product: the fixed netfilter_role
 /// child (A2); tests: a fault-injecting fake. `verify_offline` must be a fresh
@@ -129,6 +132,15 @@ impl BoundLinks {
         {
             return Err(Error::NamespaceUnverified);
         }
+        self.audit_host(host)?;
+        exact(&metadata(transport)?, &self.transport_expected)?;
+        exact(&metadata(data)?, &self.data_expected).map_err(|_| Error::DataDrift)
+    }
+    /// The exact host model, owned member included, by metadata only.
+    pub fn audit_host(&self, host: &mut NativeNetwork) -> Result<()> {
+        if host.namespace != self.namespaces[0] {
+            return Err(Error::NamespaceUnverified);
+        }
         self.host_authority.bind(host)?;
         let hs = metadata(host)?;
         let model = self
@@ -144,10 +156,190 @@ impl BoundLinks {
         {
             return Err(Error::Foreign);
         }
-        exact(&hs, &model.expected(None, None)).map_err(|_| Error::HostDrift)?;
-        drop(model);
-        exact(&metadata(transport)?, &self.transport_expected)?;
-        exact(&metadata(data)?, &self.data_expected).map_err(|_| Error::DataDrift)
+        exact(&hs, &model.expected(None, None)).map_err(|_| Error::HostDrift)
+    }
+    /// A5. Host model plus `audit_namespaces_public`.
+    pub fn audit_public(
+        &self,
+        host: &mut NativeNetwork,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+    ) -> Result<PublicWireguard> {
+        self.audit_host(host)?;
+        self.audit_namespaces_public(transport, data)
+    }
+    /// A5, namespace scopes only (does NOT prove the host). Transport by
+    /// metadata; DATA by observer read + one bounded confined sample + read,
+    /// joined, then exact shape, bootstrap structure and the planned public
+    /// device identity (key, single peer, endpoint, allowed IPs). Never
+    /// GetDevice in this process: the caller stays `pristine()`.
+    pub fn audit_namespaces_public(
+        &self,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+    ) -> Result<PublicWireguard> {
+        self.bind_public(transport, data)?;
+        exact(&metadata(transport)?, &self.transport_expected)
+            .map_err(|_| Error::TransportDrift)?;
+        let (d, observed) = data.snapshot()?;
+        exact(&d, &self.data_expected).map_err(|_| Error::DataDrift)?;
+        self.wireguard_identity(transport, &observed)?;
+        transport
+            .plan
+            .bootstrap_structure(&d, self.wireguard.index)?;
+        Ok(observed)
+    }
+    /// Pin the daemon TUN as retained metadata after two agreeing DATA reads.
+    pub fn pin_daemon_namespaces_public(
+        &self,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+        declaration: Option<DaemonDeclaration>,
+    ) -> Result<DaemonLinks> {
+        self.bind_public(transport, data)?;
+        exact(&metadata(transport)?, &self.transport_expected)
+            .map_err(|_| Error::TransportDrift)?;
+        let (first, _) = data.snapshot()?;
+        let tun = daemon_data_authorized(&first, &self.data_expected, None, declaration.as_ref())?;
+        // Transitional DOWN or changing shapes cannot become the baseline.
+        let (second, observed) = data.snapshot()?;
+        daemon_data_authorized(
+            &second,
+            &self.data_expected,
+            Some(&tun),
+            declaration.as_ref(),
+        )?;
+        self.wireguard_identity(transport, &observed)?;
+        Ok(DaemonLinks {
+            namespace: data.namespace,
+            wg_index: self.wireguard.index,
+            alias: self.wireguard.alias.clone(),
+            tun,
+            declaration,
+        })
+    }
+    pub fn audit_daemon_namespaces_public(
+        &self,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+        daemon: &DaemonLinks,
+    ) -> Result<PublicWireguard> {
+        self.bind_public(transport, data)?;
+        if daemon.namespace != data.namespace
+            || daemon.wg_index != self.wireguard.index
+            || daemon.alias != self.wireguard.alias
+        {
+            return Err(Error::NamespaceUnverified);
+        }
+        exact(&metadata(transport)?, &self.transport_expected)
+            .map_err(|_| Error::TransportDrift)?;
+        let (d, observed) = data.snapshot()?;
+        daemon_data_authorized(
+            &d,
+            &self.data_expected,
+            Some(&daemon.tun),
+            daemon.declaration.as_ref(),
+        )?;
+        self.wireguard_identity(transport, &observed)?;
+        Ok(observed)
+    }
+    /// (check start, last-handshake age) from the observer's public projection;
+    /// the original check start stays the age anchor.
+    pub fn audit_daemon_namespace_health_public(
+        &self,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+        daemon: &DaemonLinks,
+    ) -> Result<(f64, f64)> {
+        let checked_at = vprouter_core::health::boot_seconds();
+        let observed = self.audit_daemon_namespaces_public(transport, data, daemon)?;
+        Ok((checked_at, handshake_age(&observed.device)?))
+    }
+    fn bind_public(&self, transport: &NativeNetwork, data: &ObservedData) -> Result<()> {
+        if transport.namespace != self.namespaces[1]
+            || data.namespace != self.namespaces[2]
+            || transport.plan != data.plan
+            || data.observer.link()?.index != self.wireguard.index
+            || data.observer.link()?.name != self.wireguard.name
+        {
+            return Err(Error::NamespaceUnverified);
+        }
+        Ok(())
+    }
+    /// Planned public identity of the observed device. `bind_public` proved
+    /// the transport scope carries the same plan as DATA, so its plan decides.
+    fn wireguard_identity(&self, same_plan: &NativeNetwork, w: &PublicWireguard) -> Result<()> {
+        same_plan.check_public_wireguard(&w.device, self.wireguard.index)
+    }
+}
+
+/// Last-handshake age in seconds; inside (0, 180) or drift.
+pub(crate) fn handshake_age(w: &crate::Wireguard) -> Result<f64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Drifted)?
+        .as_secs_f64();
+    let handshake = w
+        .peers
+        .first()
+        .and_then(|peer| peer.handshake_unix)
+        .ok_or(Error::Drifted)?;
+    let age = now - handshake;
+    if !handshake.is_finite() || handshake <= 0. || !age.is_finite() || !(0.0..180.).contains(&age)
+    {
+        return Err(Error::Drifted);
+    }
+    Ok(age)
+}
+
+/// The DATA scope of an activated chain, read only through a confined
+/// `WireguardObserver`: the observer owns DATA's sockets, so no code path can
+/// issue a tainting GetDevice there while this exists.
+pub struct ObservedData {
+    observer: WireguardObserver,
+    plan: crate::Plan,
+    namespace: (u64, u64),
+}
+impl std::fmt::Debug for ObservedData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedData")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+impl ObservedData {
+    /// Adopt DATA's WireGuard link from a fresh secret-free read. Takes the
+    /// network from the slot only on success.
+    pub fn adopt(data: &mut Option<NativeNetwork>, namespace: BorrowedFd<'_>) -> Result<Self> {
+        let network = data.as_mut().ok_or(Error::Interrupted)?;
+        let (plan, identity) = (network.plan.clone(), network.namespace);
+        let read = network.observe_public()?;
+        let observer = WireguardObserver::adopt(data, namespace, &read)?;
+        Ok(Self {
+            observer,
+            plan,
+            namespace: identity,
+        })
+    }
+    pub fn namespace_identity(&self) -> (u64, u64) {
+        self.namespace
+    }
+    pub fn observer(&self) -> &WireguardObserver {
+        &self.observer
+    }
+    /// Give DATA's sockets back; refused by a poisoned observer.
+    pub fn retire(self) -> Result<NativeNetwork> {
+        self.observer.retire()
+    }
+    /// read, one bounded sample, read: both reads must agree, then join.
+    pub(crate) fn snapshot(&mut self) -> Result<(Snapshot, PublicWireguard)> {
+        let before = self.observer.read()?;
+        let observed = self.observer.sample()?;
+        let after = self.observer.read()?;
+        if before != after {
+            return Err(Error::Drifted);
+        }
+        Ok((after.with_observed_wireguard(&observed)?, observed))
     }
 }
 

@@ -44,7 +44,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn capabilities() -> Value {
     json!({
         "read_only":true, "guard_runtime":false, "activation_ready":false,
-        "implemented_commands":["validate", "status", "probe", "migrate inspect", "migrate plan", "diagnose"],
+        "implemented_commands":["validate", "status", "probe", "exit enroll", "migrate inspect", "migrate plan", "diagnose"],
         "unimplemented_commands":["exit add", "exit remove", "exit enable", "exit disable", "migrate apply", "migrate resume", "migrate rollback", "client install", "client select", "client status"],
         "migration_apply":false, "native_feature_probes":"NOT_TESTED"
     })

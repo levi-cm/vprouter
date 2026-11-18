@@ -12,13 +12,14 @@ use std::{
 };
 use vprouter_core::{
     allocation::AllocationRecord,
-    config::{ExitMode, Mode, StructuredConfiguration, ValidatedConfiguration},
+    config::{Mode, ValidatedConfiguration},
     health::{Binding, Snapshot},
 };
 
 /// The WP-I wire schemas, re-exported so that the CLI (which depends only on
 /// `vprouter-linux`) can speak them without a manifest change.
 pub use vprouter_core::{
+    config::{ExitMode, StructuredConfiguration},
     control_message::{
         self, Client, MAX_AUTH_KEY_BYTES, Peer, Refusal, Reply, Request, TrustedUid, open_auth_key,
     },

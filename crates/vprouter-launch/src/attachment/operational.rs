@@ -1,6 +1,7 @@
 //! Consuming owner for the next operational transition. This handoff retires
 //! only original completed child charges: it grants no UP, placement, policy
 //! permit or READY, and every resource remains nonquiet and originally owned.
+pub(crate) mod activation;
 pub(crate) mod bootstrap;
 mod producer;
 use super::super::{

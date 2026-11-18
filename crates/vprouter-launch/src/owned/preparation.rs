@@ -7,6 +7,7 @@ use super::super::{
 };
 use super::*;
 use std::{cell::RefCell, rc::Rc};
+pub(crate) mod activation;
 pub(crate) mod assembly;
 pub(crate) mod bootstrap;
 pub(crate) mod fresh_mount;
@@ -60,6 +61,8 @@ pub(super) struct History {
     bootstrap_queries: [Option<inspection::History>; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bootstrap: Vec<bootstrap::History>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<activation::History>,
 }
 fn no_bootstrap_queries(v: &[Option<inspection::History>; 3]) -> bool {
     v.iter().all(Option::is_none)
@@ -196,6 +199,9 @@ impl History {
         }
         for (index, operation) in self.bootstrap.iter().enumerate() {
             operation.validate(record, entry, self, index)?;
+        }
+        if let Some(activation) = &self.activation {
+            activation.validate(record, entry, self)?;
         }
         for (index, query) in self.bootstrap_queries.iter().enumerate() {
             if let Some(query) = query {
@@ -750,6 +756,7 @@ impl Server {
             host_link: Vec::new(),
             bootstrap_queries: [None, None, None],
             bootstrap: Vec::new(),
+            activation: None,
         };
         let entry = new_entry(&journal.record, &history)?;
         history.validate(&journal.record, &entry)?;

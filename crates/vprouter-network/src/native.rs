@@ -41,6 +41,123 @@ fn current_namespace() -> Result<NamespaceIdentity> {
     Ok((m.dev(), m.ino()))
 }
 
+/// Bounded public per-route metrics (RTA_METRICS), kept in the route identity.
+///
+/// Real hosts carry these: dhcpcd writes `mtu` onto its WAN routes and IPv6 RA
+/// writes `mtu`/`hoplimit`, so a parser that refuses RTA_METRICS cannot read a
+/// real host at all. They are public structural facts, never key material, and
+/// they are retained rather than projected away because exact host match and
+/// drift detection must see an MTU change on an adopted route. A kind this
+/// build cannot type still fails closed, as every other unknown attribute does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct RouteMetrics(Vec<(u16, u32)>);
+
+/// One entry per kernel RTAX kind this build types. No valid route carries
+/// more, so the decoded count is bounded before any allocation grows.
+pub(crate) const ROUTE_METRIC_KINDS: usize = 17;
+
+impl RouteMetrics {
+    /// Fails closed on duplicate kinds, kinds outside the typed RTAX range and
+    /// oversized sets. Entries are stored kind-ascending, so two reads of one
+    /// route compare equal regardless of the kernel's attribute order.
+    pub(crate) fn new(mut entries: Vec<(u16, u32)>) -> Result<Self> {
+        if entries.len() > ROUTE_METRIC_KINDS {
+            return Err(Error::Oversized);
+        }
+        if let Some((kind, _)) = entries
+            .iter()
+            .find(|(kind, _)| *kind == 0 || usize::from(*kind) > ROUTE_METRIC_KINDS)
+        {
+            return Err(Error::UnsupportedRouteMetric(*kind));
+        }
+        entries.sort_unstable();
+        if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::Malformed);
+        }
+        Ok(Self(entries))
+    }
+    /// Exact RTAX kind/value pairs, kind-ascending.
+    pub fn entries(&self) -> &[(u16, u32)] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn value(&self, kind: u16) -> Option<u32> {
+        self.0.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
+    }
+    /// RTAX_MTU: the one metric the WAN and exit paths actually depend on.
+    pub fn mtu(&self) -> Option<u32> {
+        self.value(2)
+    }
+    /// RTAX_LOCK: which of the other metrics the kernel will not revise.
+    pub fn lock(&self) -> Option<u32> {
+        self.value(1)
+    }
+    /// RTAX_ADVMSS, as written by an IPv6 router advertisement.
+    pub fn advmss(&self) -> Option<u32> {
+        self.value(8)
+    }
+    /// RTAX_HOPLIMIT, as written by an IPv6 router advertisement.
+    pub fn hoplimit(&self) -> Option<u32> {
+        self.value(10)
+    }
+    /// RTAX_INITCWND, as written by a routing daemon.
+    pub fn initcwnd(&self) -> Option<u32> {
+        self.value(11)
+    }
+}
+impl<'de> serde::Deserialize<'de> for RouteMetrics {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        // A declared observation crosses a process boundary as JSON, so it gets
+        // the same closed validation as a kernel reply, not a trusted Vec.
+        Self::new(Vec::<(u16, u32)>::deserialize(d)?)
+            .map_err(|_| serde::de::Error::custom("route metrics"))
+    }
+}
+
+/// Typed RTA_METRICS decode. The dependency parses the nested TLVs into its own
+/// typed enum; an entry it could only represent opaquely (a kind this crate
+/// version does not know, or a non-u32 width) is refused instead of retained as
+/// bytes, so no untyped kernel value can enter the route identity.
+pub(crate) fn route_metrics(
+    values: &[netlink_packet_route::route::RouteMetric],
+) -> Result<RouteMetrics> {
+    use netlink_packet_core::Nla;
+    use netlink_packet_route::route::RouteMetric as M;
+    if values.len() > ROUTE_METRIC_KINDS {
+        return Err(Error::Oversized);
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    for value in values {
+        let kind = value.kind();
+        let scalar = match value {
+            M::Lock(v)
+            | M::Mtu(v)
+            | M::Window(v)
+            | M::Rtt(v)
+            | M::RttVar(v)
+            | M::SsThresh(v)
+            | M::Cwnd(v)
+            | M::Advmss(v)
+            | M::Reordering(v)
+            | M::Hoplimit(v)
+            | M::InitCwnd(v)
+            | M::Features(v)
+            | M::RtoMin(v)
+            | M::InitRwnd(v)
+            | M::QuickAck(v)
+            | M::CcAlgo(v)
+            | M::FastopenNoCookie(v) => *v,
+            // An unknown or wrong-width RTAX entry is never silently accepted.
+            _ => return Err(Error::UnsupportedRouteMetric(kind)),
+        };
+        entries.push((kind, scalar));
+    }
+    RouteMetrics::new(entries)
+}
+
 /// Unprivileged metadata only, intentionally not accepted by Plan::audit.
 /// No WG peer/key/handshake observation or structural-validity claim.
 pub struct MetadataSnapshot {
@@ -1330,6 +1447,83 @@ impl RouteObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A real host's routes carry RTA_METRICS: dhcpcd writes `mtu 1500` and an
+    /// IPv6 RA writes `mtu`/`hoplimit`. They must parse, must be part of the
+    /// route identity so an MTU change is drift, and an entry this build cannot
+    /// type must still fail closed.
+    #[test]
+    fn typed_route_metrics_are_identity_and_untyped_entries_fail_closed() {
+        use netlink_packet_core::{DefaultNla, NlaBuffer, Parseable};
+        use netlink_packet_route::route::{RouteAttribute as R, RouteMetric as M};
+        let host_route = |metrics: Vec<M>| {
+            let mut m = RouteMessage::default();
+            m.header.address_family = AddressFamily::Inet;
+            m.attributes.extend([R::Oif(2), R::Metrics(metrics)]);
+            project::route(m)
+        };
+        let plain = host_route(vec![]).unwrap();
+        assert!(plain.metrics.is_empty());
+        assert_eq!(plain.metrics.mtu(), None);
+        // dhcpcd: `mtu 1500`, kernel-ordered after the lock bitmask.
+        let dhcpcd = host_route(vec![M::Lock(0x4), M::Mtu(1500)]).unwrap();
+        assert_eq!(dhcpcd.metrics.mtu(), Some(1500));
+        assert_eq!(dhcpcd.metrics.lock(), Some(4));
+        assert_eq!(dhcpcd.metrics.entries(), [(1, 4), (2, 1500)]);
+        // IPv6 RA: mtu/hoplimit/advmss, delivered in any attribute order.
+        let ra = host_route(vec![M::Hoplimit(64), M::Mtu(1492), M::Advmss(1432)]).unwrap();
+        assert_eq!(
+            (ra.metrics.mtu(), ra.metrics.hoplimit(), ra.metrics.advmss()),
+            (Some(1492), Some(64), Some(1432))
+        );
+        assert_eq!(
+            ra.metrics,
+            host_route(vec![M::Advmss(1432), M::Mtu(1492), M::Hoplimit(64)])
+                .unwrap()
+                .metrics
+        );
+        // Identity: only the MTU differs, and that is exactly a drift.
+        assert_ne!(
+            dhcpcd,
+            host_route(vec![M::Lock(0x4), M::Mtu(1400)]).unwrap()
+        );
+        assert_ne!(dhcpcd.metrics, plain.metrics);
+        let one = std::slice::from_ref(&dhcpcd);
+        assert!(crate::audit::same(one, one));
+        assert!(!crate::audit::same(one, std::slice::from_ref(&plain)));
+        // An unknown RTAX kind is refused, not retained as opaque bytes.
+        let unknown =
+            DefaultNla::parse(&NlaBuffer::new_checked(&[8, 0, 99, 0, 1, 0, 0, 0][..]).unwrap())
+                .unwrap();
+        assert_eq!(
+            host_route(vec![M::Other(unknown)]),
+            Err(Error::UnsupportedRouteMetric(99))
+        );
+        // Duplicates, oversized sets and out-of-range declared kinds fail too.
+        assert_eq!(
+            host_route(vec![M::Mtu(1500), M::Mtu(1400)]),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            RouteMetrics::new(vec![(0, 1)]),
+            Err(Error::UnsupportedRouteMetric(0))
+        );
+        assert_eq!(
+            RouteMetrics::new(vec![(18, 1)]),
+            Err(Error::UnsupportedRouteMetric(18))
+        );
+        assert_eq!(
+            RouteMetrics::new((1..=18).map(|k| (k, 1)).collect()),
+            Err(Error::Oversized)
+        );
+        // The declared JSON form gets the same closed validation as a reply.
+        let encoded = serde_json::to_vec(&ra.metrics).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<RouteMetrics>(&encoded).unwrap(),
+            ra.metrics
+        );
+        assert!(serde_json::from_slice::<RouteMetrics>(b"[[99,1]]").is_err());
+        assert!(serde_json::from_slice::<RouteMetrics>(b"[[2,1],[2,2]]").is_err());
+    }
     #[test]
     fn full_host_read_rejects_another_observer_then_completes_original_seven_dumps() {
         let mut original = RouteObserver::open().unwrap();

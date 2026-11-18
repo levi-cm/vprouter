@@ -1198,6 +1198,7 @@ fn daemon_data_authorized(
                 protocol: 3,
                 metric: 0,
                 flags: 0,
+                metrics: Default::default(),
             });
         }
     }
@@ -1499,6 +1500,7 @@ fn own_route(
         protocol: 4,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn local(ip: Ipv4Addr, index: u32) -> Route {
@@ -1516,6 +1518,7 @@ fn local(ip: Ipv4Addr, index: u32) -> Route {
         protocol: 2,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn multicast(index: u32) -> Route {
@@ -1533,6 +1536,7 @@ fn multicast(index: u32) -> Route {
         protocol: 2,
         metric: 256,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn transport_shape(s: &Snapshot, p: &crate::Plan, token: &Link, lo: u32) -> Result<()> {
@@ -1682,6 +1686,7 @@ mod daemon_tests {
             protocol: 2,
             metric: 0,
             flags: 0,
+            metrics: Default::default(),
         });
         for dst in ["100.64.0.8", "100.100.100.100"] {
             actual.routes.push(Route {
@@ -1698,6 +1703,7 @@ mod daemon_tests {
                 protocol: 3,
                 metric: 0,
                 flags: 0,
+                metrics: Default::default(),
             });
         }
         assert!(daemon_data_authorized(&actual, &baseline, None, Some(&identity)).is_ok());

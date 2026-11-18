@@ -2320,6 +2320,7 @@ fn normal_pair_refuses_addresses_covering_routes_and_explicit_route_references()
         protocol: 3,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     };
     metadata.routes = vec![route.clone()];
     assert!(!wan_pair_conflicts(&metadata, pair));

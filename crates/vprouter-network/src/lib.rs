@@ -23,7 +23,7 @@ pub use host_observation::{HOST_OBSERVATION_BYTES, HostObservation};
 pub use native::LabRouteRead;
 pub use native::{
     DeclaredWanRead, DownLink, HostRead, MetadataSnapshot, NamespaceTarget, NativeNetwork,
-    RouteObserver, VethPair,
+    RouteMetrics, RouteObserver, VethPair,
 };
 pub use plan::{MonitoringPlan, Plan};
 pub use project::{Address, Link, Peer, Route, Rule, Wireguard};
@@ -59,6 +59,7 @@ pub enum Error {
     UnsupportedLinkInfo(u16),
     UnsupportedAddressAttribute(u16),
     UnsupportedRouteAttribute(u16),
+    UnsupportedRouteMetric(u16),
     Malformed,
     Oversized,
     Deadline,

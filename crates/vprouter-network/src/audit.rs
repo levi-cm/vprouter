@@ -245,6 +245,7 @@ pub(crate) fn expected_routes(plan: &Plan, addresses: &[Address], lo: u32, wg: u
                 protocol,
                 metric,
                 flags: 0,
+                metrics: Default::default(),
             })
         };
     for a in addresses {

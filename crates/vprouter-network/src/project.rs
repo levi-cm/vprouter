@@ -70,6 +70,9 @@ pub struct Route {
     pub protocol: u8,
     pub metric: u32,
     pub flags: u32,
+    /// Typed RTA_METRICS; see crate::native::RouteMetrics for why they are part
+    /// of the identity rather than projected away.
+    pub metrics: crate::native::RouteMetrics,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,6 +424,7 @@ pub(crate) fn route(m: netlink_packet_route::route::RouteMessage) -> Result<Rout
         protocol: h.protocol.into(),
         metric: 0,
         flags: h.flags.bits(),
+        metrics: Default::default(),
     };
     for a in m.attributes {
         let attribute_kind = a.kind();
@@ -439,6 +443,7 @@ pub(crate) fn route(m: netlink_packet_route::route::RouteMessage) -> Result<Rout
             R::CacheInfo(_) => {}
             R::Preference(p) => out.preference = p.into(),
             R::NhId(id) if id != 0 => out.nexthop_id = Some(id),
+            R::Metrics(v) => out.metrics = crate::native::route_metrics(&v)?,
             // In particular multipath, gateways-via, encapsulation, source rules,
             // nexthop IDs, marks, metrics/redirects are not silently projected away.
             _ => return Err(Error::UnsupportedRouteAttribute(attribute_kind)),

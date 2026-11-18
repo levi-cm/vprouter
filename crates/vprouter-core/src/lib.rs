@@ -3,6 +3,7 @@ pub mod address;
 pub mod allocation;
 pub mod client;
 pub mod config;
+pub mod control_message;
 pub mod direct;
 pub mod fleet;
 pub mod health;

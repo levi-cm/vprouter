@@ -627,7 +627,8 @@ mod tests {
     #[test]
     fn every_schema_refusal_is_enforced() {
         let base = document();
-        let mutate: Vec<(&str, Box<dyn Fn(&mut StatusDocument)>)> = vec![
+        type Mutation = (&'static str, Box<dyn Fn(&mut StatusDocument)>);
+        let mutate: Vec<Mutation> = vec![
             ("schema", Box::new(|d| d.schema = 2)),
             ("deployment", Box::new(|d| d.deployment = "ZZ".into())),
             (

@@ -249,39 +249,22 @@ Build the harness runner and the privileged test, then run both as root in a
 disposable network namespace:
 
 ```
-cargo build --locked --offline --release -p vprouter-network --features lab
+cargo test --locked --offline --release -p vprouter-network --features lab \
+  --test observation_lab --no-run
 cargo test --locked --offline -p vprouter-network --lib --no-run
-unshare -n -- <runner> 1000
+unshare -n -- <observation_lab binary> --ignored 1000
 unshare -n -- <test binary> --ignored --exact \
   secret_role::observer::tests::pristine_owner_reads_a_live_device_a_thousand_times --nocapture
 ```
 
-The runner is any single-threaded `fn main` that calls
-`vprouter_network::observation_lab::sampled_observation` and prints its
-`Evidence`. It must never spawn a thread. `vprouter-network` has no such
-target of its own yet (see the `[[test]] harness = false` request in the WP-D
-report); the whole runner is:
-
-```rust
-fn main() {
-    let samples: usize = std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(1000);
-    match vprouter_network::observation_lab::sampled_observation(samples) {
-        Ok(e) => {
-            println!("{e:?}");
-            if !e.within_budget() {
-                std::process::exit(2);
-            }
-        }
-        Err(failure) => {
-            eprintln!("observation_lab: {failure}");
-            std::process::exit(1);
-        }
-    }
-}
-```
+The runner is the `harness = false` target `observation_lab`
+(`crates/vprouter-network/src/observation_lab_main.rs`, `required-features =
+["lab"]`): a single-threaded `fn main` that never spawns a thread. Without
+`--ignored` it prints `observation_lab: ignored (...)` and exits 0, so an
+unprivileged `cargo test --features lab` stays green. With `--ignored [N]`
+(default 1000) it calls
+`vprouter_network::observation_lab::sampled_observation(N)`, prints its
+`Evidence`, exits 2 when the sample budget is missed and 1 on a lab failure.
 
 Measured on the development host (AMD Athlon II X4 640, kernel 6.18, release
 build, 1000 samples, `unshare -n`):

@@ -41,7 +41,7 @@ pub(super) fn digest(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-fn image_ref(s: &str) -> bool {
+pub(super) fn image_ref(s: &str) -> bool {
     s.split_once("@sha256:").is_some_and(|(name, hash)| {
         !name.is_empty()
             && name.len() < 192
@@ -204,5 +204,213 @@ impl StagingEvidence {
         // The fixed query and native process checks still verify actual bytes;
         // no production staging or placement authority is minted here.
         Ok(value)
+    }
+}
+
+/// The only product kind this runtime mints for itself. It is produced in
+/// process after the confined lifecycle child has started the container, from
+/// the reviewed bundle and the verified image identity, and never by reading
+/// operator-supplied bytes: `StagingEvidence::parse` still refuses every kind
+/// it is given, this one included.
+// WP-B wires the producer into the admission path; until then nothing in this
+// crate constructs it, and the tests below are the only callers.
+#[allow(dead_code)]
+pub(super) const GATEWAY_KIND: &str = "vprouter_gateway_v1";
+
+/// Mints the staging evidence and launch spec for one started gateway
+/// container. Every field is derived, not accepted: the producer takes the
+/// allocation it was admitted under, the image identity the confined query
+/// child read back, and nothing else.
+#[allow(dead_code)]
+pub(super) struct StagingProducer {
+    allocation: AllocationRecord,
+    exit: ExitAllocation,
+    image_ref: String,
+    content_id: String,
+    architecture: &'static str,
+    artifact_sha256: String,
+    artifact_size: u64,
+}
+#[allow(dead_code)]
+impl StagingProducer {
+    /// `image_ref` and `content_id` are the values the verifying query child
+    /// read from Docker for the image that was actually created from; the
+    /// artifact is the reviewed gateway pid 1 inside that image.
+    pub(super) fn new(
+        allocation: &AllocationRecord,
+        exit: &ExitAllocation,
+        reference: &str,
+        content_id: &str,
+    ) -> Result<Self> {
+        let architecture = if cfg!(target_arch = "x86_64") {
+            "amd64"
+        } else if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            return Err(Error::UnsupportedPlatform);
+        };
+        if !allocation.exits.contains(exit) {
+            return Err(Error::AllocationMismatch);
+        }
+        let bundle = super::programs::ReviewedBundle::current()?;
+        let (artifact_sha256, artifact_size) = bundle.init()?;
+        if !image_ref(reference) || !content_id.strip_prefix("sha256:").is_some_and(digest) {
+            return Err(Error::ImageMismatch);
+        }
+        Ok(Self {
+            allocation: allocation.clone(),
+            exit: exit.clone(),
+            image_ref: reference.to_owned(),
+            content_id: content_id.to_owned(),
+            architecture,
+            artifact_sha256: artifact_sha256.to_owned(),
+            artifact_size,
+        })
+    }
+    /// The staging evidence for this product. The value is round-tripped
+    /// through the same `decode` every on-disk declaration must pass, so the
+    /// producer cannot drift away from the verifier; what it may not do is
+    /// reach `parse`, which is the only entry point an operator controls.
+    pub(super) fn evidence(&self) -> Result<StagingEvidence> {
+        let value = StagingEvidence {
+            schema_version: 1,
+            image_ref: self.image_ref.clone(),
+            content_id: self.content_id.clone(),
+            os: "linux".into(),
+            architecture: self.architecture.into(),
+            artifact_kind: GATEWAY_KIND.into(),
+            // The gateway worker is the image's own reviewed pid 1 at this
+            // path. Nothing is bind-mounted over it, which is why the created
+            // container carries no binds and no mounts at all.
+            artifact_path: PathBuf::from(WORKER),
+            artifact_sha256: self.artifact_sha256.clone(),
+            artifact_size: self.artifact_size,
+            worker_path: WORKER.into(),
+            execution_policy_sha256: None,
+        };
+        let decoded =
+            StagingEvidence::decode(&serde_json::to_vec(&value).map_err(|_| Error::InvalidSpec)?)?;
+        if decoded.artifact_kind != GATEWAY_KIND {
+            return Err(Error::ExecutableMismatch);
+        }
+        Ok(decoded)
+    }
+    /// The launch spec for the container the confined child created and
+    /// started. `container_id`, `started_at` and `process_start_time` are the
+    /// values read back by the verifying query child, so an unstarted or
+    /// substituted container cannot produce a spec at all.
+    pub(super) fn spec(
+        &self,
+        container_id: &str,
+        started_at: &str,
+        process_start_time: u64,
+    ) -> Result<LaunchSpec> {
+        let spec = LaunchSpec {
+            schema_version: 1,
+            allocation: self.allocation.clone(),
+            generation: self.allocation.generation,
+            exit: self.exit.clone(),
+            container_id: container_id.to_owned(),
+            started_at: started_at.to_owned(),
+            process_start_time,
+            image_ref: self.image_ref.clone(),
+            worker_sha256: self.artifact_sha256.clone(),
+        };
+        spec.bind_staging(&self.evidence()?)?;
+        Ok(spec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn producer() -> (StagingProducer, String) {
+        let allocation = super::super::tests::record();
+        let exit = allocation.exits[0].clone();
+        let content_id = format!("sha256:{}", "d".repeat(64));
+        let reference = format!("vprouter-v2-local/gateway@sha256:{}", "b".repeat(64));
+        (
+            StagingProducer::new(&allocation, &exit, &reference, &content_id).unwrap(),
+            content_id,
+        )
+    }
+    #[test]
+    fn the_producer_mints_exactly_one_product_kind_and_disk_bytes_stay_refused() {
+        let (producer, content_id) = producer();
+        let evidence = producer.evidence().unwrap();
+        let bundle = super::super::programs::ReviewedBundle::current().unwrap();
+        let (sha256, size) = bundle.init().unwrap();
+        assert_eq!(evidence.artifact_kind, GATEWAY_KIND);
+        assert_eq!(evidence.content_id, content_id);
+        assert_eq!(evidence.artifact_path, Path::new(WORKER));
+        assert_eq!(evidence.worker_path, WORKER);
+        assert_eq!(evidence.artifact_sha256, sha256);
+        assert_eq!(evidence.artifact_size, size);
+        assert!(evidence.execution_policy_sha256.is_none());
+
+        // The same bytes handed back as an operator-supplied declaration are
+        // still refused: minting is in-process authority only.
+        let bytes = serde_json::to_vec(&evidence).unwrap();
+        assert_eq!(
+            StagingEvidence::parse(&bytes).err().unwrap(),
+            Error::ExecutableMismatch
+        );
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["artifact_kind"] = "vprouter_worker_v1".into();
+        assert_eq!(
+            StagingEvidence::parse(&serde_json::to_vec(&value).unwrap())
+                .err()
+                .unwrap(),
+            Error::LaunchUnavailable
+        );
+        // And the shape itself is the one every on-disk declaration must pass.
+        assert!(StagingEvidence::decode(&bytes).is_ok());
+    }
+    #[test]
+    fn a_minted_spec_binds_its_own_evidence_and_the_started_container() {
+        let (producer, _) = producer();
+        let id = "a".repeat(64);
+        let started = "2026-11-18T09:15:00.000000001Z";
+        let spec = producer.spec(&id, started, 4242).unwrap();
+        spec.bind_staging(&producer.evidence().unwrap()).unwrap();
+        assert_eq!(spec.container_id, id);
+        assert_eq!(spec.worker_sha256, producer.artifact_sha256);
+        // A container that was never started, or whose identity is not a full
+        // Docker ID, cannot produce a spec.
+        for (container, started_at, start_time) in [
+            (id.as_str(), started, 0),
+            ("short", started, 4242),
+            (id.as_str(), "yesterday", 4242),
+        ] {
+            assert_eq!(
+                producer
+                    .spec(container, started_at, start_time)
+                    .err()
+                    .unwrap(),
+                Error::InvalidSpec
+            );
+        }
+    }
+    #[test]
+    fn a_producer_needs_a_live_allocation_and_a_content_addressed_image() {
+        let allocation = super::super::tests::record();
+        let exit = allocation.exits[0].clone();
+        let content_id = format!("sha256:{}", "d".repeat(64));
+        let reference = format!("vprouter-v2-local/gateway@sha256:{}", "b".repeat(64));
+        let bare = "d".repeat(64);
+        for (reference, content) in [
+            ("vprouter-v2-local/gateway:latest", content_id.as_str()),
+            ("vprouter-v2-local/gateway", content_id.as_str()),
+            (reference.as_str(), bare.as_str()),
+            (reference.as_str(), "sha256:short"),
+        ] {
+            assert_eq!(
+                StagingProducer::new(&allocation, &exit, reference, content)
+                    .err()
+                    .unwrap(),
+                Error::ImageMismatch
+            );
+        }
     }
 }

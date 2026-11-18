@@ -1,0 +1,40 @@
+# vprouter-v2 gateway image. Reviewed template; not built directly.
+#
+# Build it only through tools/image/build.sh, which feeds the verified context
+# archive to Docker on stdin:
+#
+#   python3 -I -B tools/build-gateway-context.py --architecture amd64
+#   tools/image/build.sh --context target/gateway-context/amd64 --tag <tag>
+#
+# There is no base image to pull or to pin by digest. `scratch` is the empty
+# filesystem, so the image's entire content is the reviewed program bundle that
+# tools/build-gateway-context.py stages into the context, having verified every
+# program's size, sha256 and static-ELF shape against
+# docs/rust-v2/programs-amd64.json first. `--network=none --pull=false` is
+# therefore not a mitigation for a pulled base; it is the whole supply chain.
+#
+# This file is the anti-drift reference for the Dockerfile that the staging
+# tool writes into the context: build.sh refuses to build unless the staged
+# Dockerfile equals these instructions with @...@ replaced by the staged
+# inventory's own values. Comment and blank lines are ignored in that
+# comparison and are the only lines that may differ.
+#
+# No interpreter, shell, package manager or Python exists in the result: the
+# image holds four static programs, the CA bundle and the program manifest.
+
+FROM scratch
+
+# Root-owned by construction: COPY assigns uid/gid 0, and the staged tree is
+# 0555 programs, 0444 data, 0755 directories, with no setuid bit anywhere.
+COPY rootfs /
+
+ENV LANG=C PATH=/bin
+
+# Provenance of the one program not built from this repository (tailscaled):
+# the pinned upstream index, the pinned platform manifest, and the sha256 of
+# the reviewed program manifest that `ReviewedBundle::current()` embeds.
+LABEL io.vprouter.source="@SOURCE_INDEX@" io.vprouter.platform="@SOURCE_PLATFORM@" io.vprouter.programs="@PROGRAM_MANIFEST_SHA256@"
+
+# PID 1 is the reviewed gateway-init program. `programs::Role::GatewayInit`,
+# `spec::WORKER` and `docker::lifecycle::ENTRYPOINT` admit exactly this path.
+ENTRYPOINT ["/usr/local/bin/vprouter-worker"]

@@ -22,6 +22,8 @@ use std::{
 };
 #[allow(dead_code)]
 mod cgroup;
+#[cfg(test)]
+mod live_tests;
 #[allow(dead_code)]
 mod notify;
 #[allow(dead_code)]

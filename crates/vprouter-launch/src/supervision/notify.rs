@@ -212,10 +212,10 @@ impl Notify {
                         Phase::Supervised
                     }
                     Notification::Watchdog { seq } => {
-                        if let Some(feeder) = state.feeder.as_mut() {
-                            if feeder.feed()? != seq {
-                                return Err(Error::UnsafeInput);
-                            }
+                        if let Some(feeder) = state.feeder.as_mut()
+                            && feeder.feed()? != seq
+                        {
+                            return Err(Error::UnsafeInput);
                         }
                         if state.supervised {
                             Phase::Supervised

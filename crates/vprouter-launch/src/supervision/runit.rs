@@ -679,14 +679,29 @@ pub(crate) fn arm(
 ) -> Result<(WatchdogFeeder, ManagerWatchdog)> {
     arm_at(&runit.paths.owner_cgroup(), owner_pidfd, WATCHDOG)
 }
+/// Test-only: arm the real 90 s watchdog on an arbitrary (test) leaf.
+#[cfg(test)]
+pub(crate) fn arm_for_leaf(
+    leaf: &str,
+    owner_pidfd: OwnedFd,
+) -> Result<(WatchdogFeeder, ManagerWatchdog)> {
+    arm_at(leaf, owner_pidfd, WATCHDOG)
+}
 fn arm_at(
     leaf: &str,
     owner_pidfd: OwnedFd,
     period: Duration,
 ) -> Result<(WatchdogFeeder, ManagerWatchdog)> {
+    let (feeder, watcher) = feed_pair()?;
+    Ok((
+        feeder,
+        ManagerWatchdog::bind(leaf, watcher, owner_pidfd, period)?,
+    ))
+}
+/// The owner's feeder plus the watchdog's socket end, for handing the latter
+/// to a separately spawned watchdog process (e.g. as its stdin).
+pub(crate) fn feed_pair() -> Result<(WatchdogFeeder, OwnedFd)> {
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-    let group = cgroup::open(leaf)?;
-    let kill = cgroup::control(group.as_fd(), cgroup::Control::Kill, true)?;
     let (feeder, watcher) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -694,29 +709,45 @@ fn arm_at(
         None,
     )
     .map_err(|_| Error::ChildFailed)?;
-    let timer = rustix::time::timerfd_create(
-        rustix::time::TimerfdClockId::Boottime,
-        rustix::time::TimerfdFlags::CLOEXEC,
-    )
-    .map_err(|_| Error::ChildFailed)?;
-    let watchdog = ManagerWatchdog {
-        socket: watcher,
-        timer,
-        kill,
-        owner: owner_pidfd,
-        period,
-        last: 0,
-    };
-    watchdog.rearm()?;
     Ok((
         WatchdogFeeder {
             socket: feeder,
             seq: 0,
         },
-        watchdog,
+        watcher,
     ))
 }
 impl ManagerWatchdog {
+    /// In a spawned watchdog process: adopt the inherited feed socket (must
+    /// be SEQPACKET) and the owner's pidfd, open the owner leaf's
+    /// `cgroup.kill` and arm the fixed 90 s timer.
+    pub(crate) fn adopt(paths: &RunitPaths, socket: OwnedFd, owner_pidfd: OwnedFd) -> Result<Self> {
+        if rustix::net::sockopt::socket_type(&socket).map_err(|_| Error::ChildFailed)?
+            != rustix::net::SocketType::SEQPACKET
+        {
+            return Err(Error::UnsafeInput);
+        }
+        Self::bind(&paths.owner_cgroup(), socket, owner_pidfd, WATCHDOG)
+    }
+    fn bind(leaf: &str, socket: OwnedFd, owner_pidfd: OwnedFd, period: Duration) -> Result<Self> {
+        let group = cgroup::open(leaf)?;
+        let kill = cgroup::control(group.as_fd(), cgroup::Control::Kill, true)?;
+        let timer = rustix::time::timerfd_create(
+            rustix::time::TimerfdClockId::Boottime,
+            rustix::time::TimerfdFlags::CLOEXEC,
+        )
+        .map_err(|_| Error::ChildFailed)?;
+        let watchdog = Self {
+            socket,
+            timer,
+            kill,
+            owner: owner_pidfd,
+            period,
+            last: 0,
+        };
+        watchdog.rearm()?;
+        Ok(watchdog)
+    }
     #[cfg(test)]
     pub(crate) fn arm_for_test(
         leaf: &str,
@@ -836,7 +867,8 @@ mod tests {
     fn provenance_judge_refuses_every_mismatch() {
         let service = Path::new("/etc/sv/vprouter-v2-owner-ab");
         assert_eq!(judge_provenance(&observation(), service), Ok(()));
-        let cases: [(fn(&mut ParentObservation), ProvenanceRefusal); 10] = [
+        type Mutation = fn(&mut ParentObservation);
+        let cases: [(Mutation, ProvenanceRefusal); 10] = [
             (
                 |o| o.pid1_comm = "systemd\n".into(),
                 ProvenanceRefusal::Pid1NotRunit,

@@ -276,17 +276,28 @@ pub(super) fn image(spec: &LaunchSpec, stage: &StagingEvidence, i: &LaunchImage)
             }
             Ok(())
         }
-        // integration (WP-C): image_pin.rs. Swap this call for
-        // `crate::image_pin::verify_local_pin(spec, stage, i)`; the shim below
-        // has that exact signature and refuses until WP-C lands.
-        ImagePin::LocalPin => verify_local_pin(spec, stage, i),
+        // Image ID + config digest + bundle sha256 from the root-owned 0600
+        // build record, re-verified on every admission (image_pin.rs).
+        ImagePin::LocalPin => crate::image_pin::verify_local_pin(spec, stage, i).map(|_| ()),
     }
 }
-// integration (WP-C): image_pin.rs owns the real implementation (image ID +
-// config digest + bundle sha256 from the root-owned 0600 build record). This
-// temporary shim keeps the branch compiling and fails closed.
-fn verify_local_pin(_spec: &LaunchSpec, _stage: &StagingEvidence, _i: &LaunchImage) -> Result<()> {
-    Err(Error::LaunchUnavailable)
+/// The production gateway is created with exactly `net.ipv4.ip_forward=1`,
+/// scoped to its own DATA netns (runtime-plan.md §1 "Host sysctls";
+/// `docker::lifecycle::create_gateway`). Every other staging kind carries none.
+fn gateway_sysctls(
+    stage: &StagingEvidence,
+    sysctls: &Option<std::collections::BTreeMap<InputString, InputString>>,
+) -> bool {
+    let entries: Vec<(&str, &str)> = sysctls
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if stage.artifact_kind == crate::spec::GATEWAY_KIND {
+        entries == [(vprouter_linux::docker::lifecycle::FORWARD_SYSCTL, "1")]
+    } else {
+        entries.is_empty()
+    }
 }
 fn configuration(accepted: bool, reason: &'static str) -> Result<()> {
     if !accepted {
@@ -447,7 +458,7 @@ fn container_inner(
         ("device_allowance", allowance.verify(h)),
         ("volumes_from", empty(&h.volumes_from)),
         ("tmpfs", h.tmpfs.as_ref().is_none_or(|v| v.is_empty())),
-        ("sysctls", h.sysctls.as_ref().is_none_or(|v| v.is_empty())),
+        ("sysctls", gateway_sysctls(stage, &h.sysctls)),
         ("group_add", empty(&h.group_add)),
         ("cgroup_parent", h.cgroup_parent.is_empty()),
         ("runtime", h.runtime == "runc"),
@@ -740,5 +751,45 @@ mod platform_tests {
         );
         assert_eq!((TUN_PATH, TUN_MAJOR, TUN_MINOR), ("/dev/net/tun", 10, 200));
         assert_eq!(TUN_CGROUP_RULE, "c 10:200 rwm");
+    }
+}
+
+#[cfg(test)]
+mod sysctl_tests {
+    use super::gateway_sysctls;
+    use std::collections::BTreeMap;
+    use vprouter_linux::docker::{InputString, lifecycle::FORWARD_SYSCTL};
+
+    fn map(entries: &[(&str, &str)]) -> Option<BTreeMap<InputString, InputString>> {
+        Some(
+            entries
+                .iter()
+                .map(|(k, v)| (InputString::from(*k), InputString::from(*v)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn only_the_gateway_kind_carries_exactly_the_forward_sysctl() {
+        let (_, mut stage) = crate::tests::fixture();
+        // Non-gateway kinds: absent or empty only.
+        assert!(gateway_sysctls(&stage, &None));
+        assert!(gateway_sysctls(&stage, &map(&[])));
+        assert!(!gateway_sysctls(&stage, &map(&[(FORWARD_SYSCTL, "1")])));
+
+        stage.artifact_kind = crate::spec::GATEWAY_KIND.into();
+        assert!(gateway_sysctls(&stage, &map(&[(FORWARD_SYSCTL, "1")])));
+        // Missing, disabled, extra or substituted entries are all refused.
+        assert!(!gateway_sysctls(&stage, &None));
+        assert!(!gateway_sysctls(&stage, &map(&[])));
+        assert!(!gateway_sysctls(&stage, &map(&[(FORWARD_SYSCTL, "0")])));
+        assert!(!gateway_sysctls(
+            &stage,
+            &map(&[(FORWARD_SYSCTL, "1"), ("net.ipv4.conf.all.rp_filter", "0")])
+        ));
+        assert!(!gateway_sysctls(
+            &stage,
+            &map(&[("net.ipv6.conf.all.forwarding", "1")])
+        ));
     }
 }

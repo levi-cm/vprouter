@@ -1,6 +1,13 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Native service-manager placement for exact, still-gated lifecycle children.
 //! No public path/PID constructor, and no scope kill or cleanup on Drop.
+//!
+//! Backends (`docs/rust-v2/service-managers.md`): [`Manager::Systemd`] keeps
+//! the authenticated PID1 D-Bus transient-scope path unchanged
+//! (`supervision/systemd.rs`); [`Manager::Runit`] uses its own cgroup v2
+//! subtree `/sys/fs/cgroup/vprouter-v2/<digest>/` with runsv provenance
+//! (`supervision/runit.rs`). The only `unsafe` lives in `cgroup::Holder` and
+//! `notify::SdNotify::from_env`, each with a `SAFETY:` comment and a test.
 use super::owned::Identity;
 #[cfg(test)]
 use super::owned::preparation::lab_cost::{OwnerKey, OwnerTimer};
@@ -10,8 +17,178 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, AsRawFd, OwnedFd},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
+#[allow(dead_code)]
+mod cgroup;
+#[cfg(test)]
+mod live_tests;
+#[allow(dead_code)]
+mod notify;
+#[allow(dead_code)]
+mod removal;
+#[allow(dead_code)]
+mod runit;
+mod systemd;
+#[allow(unused_imports)]
+pub(super) use notify::{Notification, Notify, SdNotify, SupervisedContained};
+#[allow(unused_imports)]
+pub(super) use removal::RemovalRefusal;
+#[allow(unused_imports)]
+pub(super) use runit::{
+    CheckRefusal, FinishReport, ManagerWatchdog, Phase, ProvenanceRefusal, Runit, RunitPaths,
+    SupervisionStamp, WatchdogExit, WatchdogFeeder,
+};
+
+/// Service-manager discriminant, from argv (`--manager {systemd,runit}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ManagerKind {
+    Systemd,
+    Runit,
+}
+impl ManagerKind {
+    pub(super) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "systemd" => Ok(Self::Systemd),
+            "runit" => Ok(Self::Runit),
+            _ => Err(Error::UnsupportedPlatform),
+        }
+    }
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Runit => "runit",
+        }
+    }
+    /// Exact `/proc/1/comm` for this manager.
+    fn pid1_comm(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd\n",
+            Self::Runit => "runit\n",
+        }
+    }
+}
+/// Enum dispatch over the two supported managers (no `dyn`). Systemd is a
+/// zero-sized handle that re-authenticates PID1 on every call; Runit is only
+/// minted by [`Manager::detect`] after runsv provenance and owner-leaf
+/// placement succeeded.
+#[derive(Clone)]
+pub(super) enum Manager {
+    Systemd(systemd::Systemd),
+    Runit(Arc<Runit>),
+}
+static INSTALLED: OnceLock<Manager> = OnceLock::new();
+impl Manager {
+    /// PID1 + provenance. A mismatch with the argv manager is
+    /// `UnsupportedPlatform`; the runit owner is placed into its own leaf.
+    pub(super) fn detect(expected: ManagerKind, domains: &Domains) -> Result<Self> {
+        if std::fs::read_to_string("/proc/1/comm").map_err(|_| Error::UnsupportedPlatform)?
+            != expected.pid1_comm()
+        {
+            return Err(Error::UnsupportedPlatform);
+        }
+        match expected {
+            ManagerKind::Systemd => {
+                let manager = Self::Systemd(systemd::Systemd);
+                domains
+                    .clone()
+                    .with_manager(manager.clone())
+                    .verify_owner()?;
+                Ok(manager)
+            }
+            ManagerKind::Runit => Ok(Self::Runit(Arc::new(Runit::detect(RunitPaths::product(
+                &domains.owner_digest(),
+            )?)?))),
+        }
+    }
+    pub(super) fn kind(&self) -> ManagerKind {
+        match self {
+            Self::Systemd(_) => ManagerKind::Systemd,
+            Self::Runit(_) => ManagerKind::Runit,
+        }
+    }
+    /// Bind this manager process-wide (inherited by forked guard/executors).
+    /// `Domains::new`/`from_record` then use it. Installing twice is refused.
+    pub(super) fn install(self) -> Result<()> {
+        INSTALLED.set(self).map_err(|_| Error::OwnershipMismatch)
+    }
+    /// The installed manager, or the legacy systemd backend when none is
+    /// installed (exactly the pre-abstraction behaviour; fails closed off
+    /// systemd because every systemd check requires PID1 `systemd`).
+    pub(super) fn installed() -> Self {
+        INSTALLED
+            .get()
+            .cloned()
+            .unwrap_or(Self::Systemd(systemd::Systemd))
+    }
+    /// The cgroup directory (relative to `/sys/fs/cgroup`) holding role scopes.
+    fn scope_parent(&self) -> String {
+        match self {
+            Self::Systemd(_) => "system.slice".into(),
+            Self::Runit(runit) => runit.paths().cgroup().into(),
+        }
+    }
+    /// Run the behavioural removed-scope probe once per process (see
+    /// `removal.rs`); `Scope::population` refuses `RemovedOriginal` until it
+    /// has succeeded. Must run in the owner before forking guard/executors.
+    pub(super) fn probe_removal(&self, domains: &Domains) -> Result<()> {
+        let base = match self {
+            Self::Systemd(_) => RunitPaths::product(&domains.owner_digest())?
+                .cgroup()
+                .to_owned(),
+            Self::Runit(runit) => runit.paths().cgroup().to_owned(),
+        };
+        removal::probe(&base).map_err(|_| Error::UnsupportedPlatform)
+    }
+    /// Readiness channel. Runit additionally feeds its ManagerWatchdog.
+    pub(super) fn notifier(&self, feeder: Option<WatchdogFeeder>) -> Result<Notify> {
+        match (self, feeder) {
+            (Self::Systemd(_), None) => Ok(Notify::systemd(
+                SdNotify::from_env()?.ok_or(Error::UnsupportedPlatform)?,
+            )),
+            (Self::Runit(runit), feeder) => Ok(Notify::runit(Arc::clone(runit), feeder)),
+            (Self::Systemd(_), Some(_)) => Err(Error::UnsupportedPlatform),
+        }
+    }
+    /// Kill every process in a role scope and wait (2 s) for `populated 0`.
+    /// Never removes the scope: see [`Manager::remove_scope`].
+    pub(super) fn stop_scope(&self, scope: &Scope) -> Result<ScopePopulation> {
+        scope.require_pin()?;
+        match self {
+            Self::Systemd(_) => systemd::stop_unit(&scope.unit)?,
+            Self::Runit(_) => cgroup::kill_and_drain(scope.group.as_fd())?,
+        }
+        let end = std::time::Instant::now() + cgroup::DRAIN;
+        loop {
+            match scope.population()? {
+                ScopePopulation::Populated if std::time::Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                ScopePopulation::Populated => return Err(Error::Deadline),
+                quiescent => return Ok(quiescent),
+            }
+        }
+    }
+    /// Remove an already-empty role scope; only after journal-terminal. Under
+    /// systemd PID1 removes stopped transient scopes, so this only observes.
+    pub(super) fn remove_scope(&self, scope: &Scope) -> Result<ScopePopulation> {
+        scope.require_pin()?;
+        if let Self::Runit(_) = self {
+            if scope.population()? != ScopePopulation::LiveEmpty {
+                return Err(Error::CgroupMismatch);
+            }
+            let pins = scope.population.as_ref().ok_or(Error::CgroupMismatch)?;
+            let parent = pins.parent.as_ref().ok_or(Error::CgroupMismatch)?;
+            cgroup::remove(parent.fd.as_fd(), &scope.unit)?;
+        }
+        match scope.population()? {
+            ScopePopulation::RemovedOriginal => Ok(ScopePopulation::RemovedOriginal),
+            _ => Err(Error::CgroupMismatch),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
@@ -75,39 +252,18 @@ impl OwnerDomain {
         let (pid, start) = super::kernel::current_process_identity()?;
         let namespaces = host_namespace_identities()?;
         let unit = domains.owner_unit();
-        let pinned = group(&unit)?;
+        let pinned = domains.owner_group()?;
         // Nested manager calls inspect the complete native inventory. Retain
         // this trusted pin before any such call or other fallible preparation.
         let inventory = super::inventory::Registration::owned(&[pinned.as_fd()])?;
         let cgroup = Identity::of(&pinned)?;
         let boot = boot_id()?;
-        let requested = unit.clone();
-        let invocation = manager(|connection| {
-            Box::pin(async move {
-                let path = unit_path(connection, &requested).await?;
-                let invocation: Vec<u8> = property(
-                    connection,
-                    &path,
-                    "org.freedesktop.systemd1.Unit",
-                    "InvocationID",
-                )
-                .await?;
-                let main: u32 = property(
-                    connection,
-                    &path,
-                    "org.freedesktop.systemd1.Service",
-                    "MainPID",
-                )
-                .await?;
-                if invocation.len() != 16 || main != pid {
-                    return Err(Error::OwnershipMismatch);
-                }
-                Ok(invocation
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>())
-            })
-        })?;
+        let invocation = match &domains.manager {
+            Manager::Systemd(_) => systemd::owner_invocation(unit.clone(), pid)?,
+            // Runit has no PID1 attestation: the invocation is our own
+            // 128-bit random, bound to this exact owner PID and leaf.
+            Manager::Runit(runit) => runit.owner_invocation(pid)?,
+        };
         let value = Self {
             record: OwnerDomainRecord {
                 boot,
@@ -150,10 +306,10 @@ impl OwnerDomain {
             super::kernel::current_process_identity()? != (self.record.pid, self.record.start)
                 || boot_id()? != self.record.boot
                 || Identity::of(&self.group)? != self.record.cgroup
-                || Identity::of(group(&self.record.unit)?)? != self.record.cgroup
+                || Identity::of(domains.owner_group()?)? != self.record.cgroup
                 || std::fs::read_to_string("/proc/self/cgroup")
                     .map_err(|_| Error::CgroupMismatch)?
-                    != format!("0::/system.slice/{}\n", self.record.unit)
+                    != format!("0::/{}\n", domains.owner_cgroup())
         } {
             return Err(Error::OwnershipMismatch);
         }
@@ -216,6 +372,7 @@ pub(super) struct Domains {
     allocation: String,
     exit_id: String,
     lifecycle: String,
+    manager: Manager,
 }
 impl Domains {
     pub(super) fn from_record(
@@ -238,6 +395,7 @@ impl Domains {
             ),
             exit_id: exit_id.into(),
             lifecycle: lifecycle.into(),
+            manager: Manager::installed(),
         })
     }
     pub fn new(spec: &super::LaunchSpec, lifecycle: &str) -> Result<Self> {
@@ -252,15 +410,43 @@ impl Domains {
                 &serde_json::to_vec(&spec.allocation).map_err(|_| Error::InvalidSpec)?,
             ),
             lifecycle: lifecycle.into(),
+            manager: Manager::installed(),
         })
+    }
+    /// Rebind to an explicit manager (P55 §3.2 `Domains::manager`).
+    pub(super) fn with_manager(mut self, manager: Manager) -> Self {
+        self.manager = manager;
+        self
+    }
+    pub(super) fn manager(&self) -> &Manager {
+        &self.manager
+    }
+    /// Deployment-stable owner digest used in unit, leaf and service names.
+    pub(super) fn owner_digest(&self) -> String {
+        vprouter_worker::bootstrap::digest(
+            format!("vprouter-v2-deployment-owner-v1:{}", self.deployment).as_bytes(),
+        )
     }
     pub fn owner_unit(&self) -> String {
         // Owner identity survives allocation generations; each guard request
         // and sibling scope still binds its complete immutable allocation.
-        let identity = vprouter_worker::bootstrap::digest(
-            format!("vprouter-v2-deployment-owner-v1:{}", self.deployment).as_bytes(),
-        );
-        format!("vprouter-v2-owner@{identity}.service")
+        format!("vprouter-v2-owner@{}.service", self.owner_digest())
+    }
+    /// The owner's cgroup relative to `/sys/fs/cgroup`.
+    fn owner_cgroup(&self) -> String {
+        match &self.manager {
+            Manager::Systemd(_) => format!("system.slice/{}", self.owner_unit()),
+            Manager::Runit(runit) => runit.paths().owner_cgroup(),
+        }
+    }
+    fn owner_group(&self) -> Result<OwnedFd> {
+        match &self.manager {
+            Manager::Systemd(_) => group("system.slice", &self.owner_unit()),
+            Manager::Runit(runit) => group(runit.paths().cgroup(), runit::OWNER_LEAF),
+        }
+    }
+    fn scope_parent(&self) -> String {
+        self.manager.scope_parent()
     }
     pub fn exit_id(&self) -> &str {
         &self.exit_id
@@ -274,11 +460,11 @@ impl Domains {
     pub fn verify_guard(&self) -> Result<()> {
         super::process::guard_preflight()?;
         if std::fs::read_to_string("/proc/self/cgroup").map_err(|_| Error::CgroupMismatch)?
-            != format!("0::/system.slice/{}\n", self.unit(Role::Guard))
+            != format!("0::/{}/{}\n", self.scope_parent(), self.unit(Role::Guard))
         {
             return Err(Error::CgroupMismatch);
         }
-        group(&self.unit(Role::Guard))?;
+        group(&self.scope_parent(), &self.unit(Role::Guard))?;
         Ok(())
     }
     pub fn unit(&self, role: Role) -> String {
@@ -291,7 +477,7 @@ impl Domains {
     }
     fn membership(&self, role: Role, pid: u32, cgroup: &str, members: &str) -> Result<()> {
         if pid <= 1
-            || cgroup != format!("0::/system.slice/{}\n", self.unit(role))
+            || cgroup != format!("0::/{}/{}\n", self.scope_parent(), self.unit(role))
             || members != format!("{pid}\n")
         {
             return Err(Error::CgroupMismatch);
@@ -303,9 +489,9 @@ impl Domains {
     pub fn verify_owner(&self) -> Result<()> {
         super::process::host_preflight()?;
         if std::fs::read_to_string("/proc/1/comm").map_err(|_| Error::UnsupportedPlatform)?
-            != "systemd\n"
+            != self.manager.kind().pid1_comm()
             || std::fs::read_to_string("/proc/self/cgroup").map_err(|_| Error::CgroupMismatch)?
-                != format!("0::/system.slice/{}\n", self.owner_unit())
+                != format!("0::/{}\n", self.owner_cgroup())
         {
             return Err(Error::UnsupportedPlatform);
         }
@@ -326,40 +512,10 @@ impl Domains {
                 return Err(Error::NamespaceMismatch);
             }
         }
-        let unit = self.owner_unit();
-        manager(|connection| {
-            Box::pin(async move {
-                let path = unit_path(connection, &unit).await?;
-                let group: String = property(
-                    connection,
-                    &path,
-                    "org.freedesktop.systemd1.Service",
-                    "ControlGroup",
-                )
-                .await?;
-                let pid: u32 = property(
-                    connection,
-                    &path,
-                    "org.freedesktop.systemd1.Service",
-                    "MainPID",
-                )
-                .await?;
-                let kill: String = property(
-                    connection,
-                    &path,
-                    "org.freedesktop.systemd1.Service",
-                    "KillMode",
-                )
-                .await?;
-                if group != format!("/system.slice/{unit}")
-                    || pid != std::process::id()
-                    || kill != "control-group"
-                {
-                    return Err(Error::CgroupMismatch);
-                }
-                Ok(())
-            })
-        })
+        match &self.manager {
+            Manager::Systemd(_) => systemd::verify_owner_service(self.owner_unit()),
+            Manager::Runit(runit) => runit.verify_owner(),
+        }
     }
     /// Only an exact retained fork child may be submitted to PID1. The child is
     /// still behind its private release gate; a successful D-Bus reply is never
@@ -400,56 +556,26 @@ impl Domains {
                 .map_err(|_| Error::DescriptorDuplicate)?,
         );
         let _pidfd_inventory = super::inventory::Registration::owned(&[pidfd.as_ref().as_fd()])?;
-        let request_pidfd = std::rc::Rc::clone(&pidfd);
-        manager(move |connection| {
-            Box::pin(async move {
-                let unit = requested;
-                use zbus::{OwnedObjectPath, Variant as Value};
-                let properties = transient_scope_properties(request_pidfd.as_ref().as_fd());
-                let auxiliary: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
-                let _: OwnedObjectPath = connection
-                    .call_method(
-                        "/org/freedesktop/systemd1",
-                        "org.freedesktop.systemd1.Manager",
-                        "StartTransientUnit",
-                        &(&unit, "fail", properties, auxiliary),
-                    )
-                    .await
-                    .map_err(|_| Error::CgroupMismatch)?
-                    .body()
-                    .deserialize()
-                    .map_err(|_| Error::CgroupMismatch)?;
-                let path = unit_path(connection, &unit).await?;
-                // StartTransientUnit returns a job, not completed placement.
-                // Keep this inside the SAME original manager deadline.
-                loop {
-                    let state: String = property(
-                        connection,
-                        &path,
-                        "org.freedesktop.systemd1.Unit",
-                        "ActiveState",
-                    )
-                    .await?;
-                    if state == "active" {
-                        break;
-                    }
-                    if state == "failed" {
-                        return Err(Error::CgroupMismatch);
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                let unit_properties =
-                    all_properties(connection, &path, "org.freedesktop.systemd1.Unit").await?;
-                let scope_properties =
-                    all_properties(connection, &path, "org.freedesktop.systemd1.Scope").await?;
-                verify_scope_properties(&unit, unit_properties, scope_properties)
-            })
-        })?;
+        let _systemd_pidfd = match &self.manager {
+            Manager::Systemd(_) => {
+                systemd::start_transient_scope(&requested, std::rc::Rc::clone(&pidfd))?;
+                Some(pidfd)
+            }
+            // runsv creates no cgroups: create the fresh leaf ourselves and
+            // write the PID of this exact retained, still-gated child. It is
+            // our unreaped child, so the number cannot be reused before the
+            // membership and start-time readback below.
+            Manager::Runit(runit) => {
+                drop(pidfd);
+                runit.place(&requested, child)?;
+                None
+            }
+        };
         child.require_live()?;
         if child.start_time()? != start {
             return Err(Error::ProcessChanged);
         }
-        let group = group(&unit)?;
+        let group = group(&self.scope_parent(), &unit)?;
         let identity = Identity::of(&group)?;
         *retained = Some(Scope {
             creator: std::process::id(),
@@ -468,23 +594,6 @@ impl Domains {
         scope.verify(child)?;
         scope.capture_population(child)
     }
-}
-
-fn transient_scope_properties(
-    pidfd: std::os::fd::BorrowedFd<'_>,
-) -> Vec<(&'static str, zbus::Variant<'_>)> {
-    use zbus::Variant as Value;
-    vec![
-        ("Description", Value::from("vprouter-v2 isolated lifecycle")),
-        ("PIDFDs", Value::from(vec![zbus::Fd::from(pidfd)])),
-        ("Slice", Value::from("system.slice")),
-        ("Delegate", Value::from(false)),
-        ("KillMode", Value::from("control-group")),
-        ("KillSignal", Value::from(libc::SIGKILL)),
-        ("TimeoutStopUSec", Value::from(2_000_000u64)),
-        ("SendSIGHUP", Value::from(false)),
-        ("SendSIGKILL", Value::from(true)),
-    ]
 }
 
 pub(super) fn verify_executor(
@@ -514,7 +623,7 @@ pub(super) fn pin_executor(
         return Err(Error::NamespaceMismatch);
     }
     let unit = domains.unit(role);
-    let group = group(&unit)?;
+    let group = group(&domains.scope_parent(), &unit)?;
     let stat = Identity::of(&group)?;
     let inventory = super::inventory::Registration::owned(&[group.as_fd()])?;
     let scope = Scope {
@@ -557,7 +666,7 @@ impl Domains {
         if retained.is_some() || receipt.unit != self.unit(role) {
             return Err(Error::CgroupMismatch);
         }
-        let group = group(&receipt.unit)?;
+        let group = group(&self.scope_parent(), &receipt.unit)?;
         if Identity::of(&group)? != receipt.identity {
             return Err(Error::CgroupMismatch);
         }
@@ -751,15 +860,12 @@ fn require_fd_target(fd: &OwnedFd, expected: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Whether `RemovedOriginal` may be granted. Formerly a literal osrelease
+/// allowlist (which refused this 6.18 host and current Debian/Arch kernels);
+/// now behavioural evidence from `removal::probe`, run once per process in
+/// the owner. Unprobed or failed probes keep refusing (fail closed).
 fn removed_scope_contract() -> Result<bool> {
-    // Bound to the characterized distribution/kernel contract. Other kernels
-    // retain offline scopes until their native/source contract is verified.
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_err(|_| Error::UnsupportedPlatform)?;
-    Ok(matches!(
-        release.trim_end_matches('\n'),
-        "6.12.113+deb13-cloud-amd64" | "6.12.113+deb13-cloud-arm64" | "7.2.9-arch1-1"
-    ))
+    Ok(matches!(removal::contract(), Some(Ok(()))))
 }
 #[derive(Default)]
 struct PopulationPins {
@@ -853,14 +959,14 @@ impl PopulationPin {
     }
 }
 impl PopulationPins {
-    fn verify(&self, group: Identity) -> Result<()> {
+    fn verify(&self, base: &str, group: Identity) -> Result<()> {
         let parent = self.parent.as_ref().ok_or(Error::CgroupMismatch)?;
         #[cfg(test)]
         population_phase("parent_pin");
         parent.verify(true)?;
         #[cfg(test)]
         population_phase("parent_current");
-        if Some(Identity::of(group_parent()?)?) != parent.identity {
+        if Some(Identity::of(group_parent(base)?)?) != parent.identity {
             return Err(Error::CgroupMismatch);
         }
         let events = self.events.as_ref().ok_or(Error::CgroupMismatch)?;
@@ -883,7 +989,7 @@ impl PopulationPins {
         }
         Ok(())
     }
-    fn require_targets(&self, unit: &str, removed: bool) -> Result<()> {
+    fn require_targets(&self, base: &str, unit: &str, removed: bool) -> Result<()> {
         #[cfg(test)]
         {
             population_phase("parent_target");
@@ -891,7 +997,7 @@ impl PopulationPins {
         }
         require_fd_target(
             &self.parent.as_ref().ok_or(Error::CgroupMismatch)?.fd,
-            "/sys/fs/cgroup/system.slice",
+            &format!("/sys/fs/cgroup/{base}"),
         )?;
         let suffix = if removed { " (deleted)" } else { "" };
         for (pin, name) in [
@@ -906,7 +1012,7 @@ impl PopulationPins {
             });
             require_fd_target(
                 &pin.as_ref().ok_or(Error::CgroupMismatch)?.fd,
-                &format!("/sys/fs/cgroup/system.slice/{unit}/{name}{suffix}"),
+                &format!("/sys/fs/cgroup/{base}/{unit}/{name}{suffix}"),
             )?;
         }
         Ok(())
@@ -955,7 +1061,7 @@ fn read_population(
     bytes.truncate(n);
     String::from_utf8(bytes).map_err(|_| rustix::io::Errno::ILSEQ)
 }
-fn group_parent() -> Result<OwnedFd> {
+fn group_parent(base: &str) -> Result<OwnedFd> {
     let root = fs::open(
         "/sys/fs/cgroup",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -964,12 +1070,84 @@ fn group_parent() -> Result<OwnedFd> {
     .map_err(|_| Error::CgroupMismatch)?;
     fs::openat2(
         root,
-        "system.slice",
+        base,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         fs::ResolveFlags::BENEATH | fs::ResolveFlags::NO_SYMLINKS,
     )
     .map_err(|_| Error::CgroupMismatch)
+}
+/// The complete removed-original proof for a pinned group whose first
+/// population pair already read NODEV. Shared verbatim by `Scope::population`
+/// and the behavioural `removal::probe`, so the probe exercises exactly the
+/// semantics the scope code relies on. `recheck` re-verifies the caller's pins.
+fn offline_original(
+    group: &OwnedFd,
+    pins: &PopulationPins,
+    base: &str,
+    unit: &str,
+    recheck: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let parent = pins.parent.as_ref().ok_or(Error::CgroupMismatch)?;
+    let events = pins.events.as_ref().ok_or(Error::CgroupMismatch)?;
+    let procs = pins.procs.as_ref().ok_or(Error::CgroupMismatch)?;
+    for name in ["cgroup.events", "cgroup.procs"] {
+        #[cfg(test)]
+        population_phase(if name == "cgroup.events" {
+            "offline_events_open"
+        } else {
+            "offline_procs_open"
+        });
+        require_absent(fs::openat(
+            group,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ))?;
+    }
+    // On the characterized Debian kernfs, retained file dentries
+    // can keep their live spelling after both original reads return
+    // NODEV. Revalidate BOTH children through the original directory
+    // before requiring their deleted targets. All original-object
+    // predicates, including the second NODEV pair, remain required.
+    pins.require_targets(base, unit, true)?;
+    #[cfg(test)]
+    population_phase("offline_name_absence");
+    require_absent(fs::openat(
+        &parent.fd,
+        unit,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ))?;
+    let expected = format!("/sys/fs/cgroup/{base}/{unit} (deleted)");
+    #[cfg(test)]
+    population_phase("offline_group_target");
+    require_fd_target(group, &expected)?;
+    // Re-read BOTH original files at offset zero after the directory
+    // checks. EOF, missing new opens, or names alone cannot grant it.
+    #[cfg(test)]
+    population_phase("second_population_pair");
+    if !matches!(
+        original_population(read_population(events, 4096), read_population(procs, 65536))?,
+        OriginalPopulation::Offline
+    ) {
+        return Err(Error::CgroupMismatch);
+    }
+    #[cfg(test)]
+    population_phase("offline_group_recheck");
+    recheck()?;
+    pins.require_targets(base, unit, true)?;
+    #[cfg(test)]
+    population_phase("offline_final_group_target");
+    require_fd_target(group, &expected)?;
+    #[cfg(test)]
+    population_phase("offline_final_name_absence");
+    require_absent(fs::openat(
+        &parent.fd,
+        unit,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ))
 }
 pub(super) struct Scope {
     creator: u32,
@@ -992,8 +1170,9 @@ impl Scope {
             population_phase("group_pin");
         }
         self.require_pin()?;
+        let base = self.domains.scope_parent();
         let pins = self.population.as_ref().ok_or(Error::CgroupMismatch)?;
-        pins.verify(self.identity)?;
+        pins.verify(&base, self.identity)?;
         let events = pins.events.as_ref().ok_or(Error::CgroupMismatch)?;
         let procs = pins.procs.as_ref().ok_or(Error::CgroupMismatch)?;
         #[cfg(test)]
@@ -1008,14 +1187,14 @@ impl Scope {
                     population_phase("live_name");
                     population_value("population", format!("{value:?}"));
                 }
-                if Identity::of(group(&self.unit)?)? != self.identity {
+                if Identity::of(group(&base, &self.unit)?)? != self.identity {
                     return Err(Error::CgroupMismatch);
                 }
-                pins.require_targets(&self.unit, false)?;
+                pins.require_targets(&base, &self.unit, false)?;
                 #[cfg(test)]
                 population_phase("live_group_recheck");
                 self.require_pin()?;
-                pins.verify(self.identity)?;
+                pins.verify(&base, self.identity)?;
                 #[cfg(test)]
                 trace.success();
                 Ok(value)
@@ -1026,68 +1205,10 @@ impl Scope {
                 if !removed_scope_contract()? {
                     return Err(Error::UnsupportedPlatform);
                 }
-                let parent = pins.parent.as_ref().ok_or(Error::CgroupMismatch)?;
-                for name in ["cgroup.events", "cgroup.procs"] {
-                    #[cfg(test)]
-                    population_phase(if name == "cgroup.events" {
-                        "offline_events_open"
-                    } else {
-                        "offline_procs_open"
-                    });
-                    require_absent(fs::openat(
-                        &self.group,
-                        name,
-                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                    ))?;
-                }
-                // On the characterized Debian kernfs, retained file dentries
-                // can keep their live spelling after both original reads return
-                // NODEV. Revalidate BOTH children through the original directory
-                // before requiring their deleted targets. All original-object
-                // predicates, including the second NODEV pair, remain required.
-                pins.require_targets(&self.unit, true)?;
-                #[cfg(test)]
-                population_phase("offline_name_absence");
-                require_absent(fs::openat(
-                    &parent.fd,
-                    self.unit.as_str(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                ))?;
-                let expected = format!("/sys/fs/cgroup/system.slice/{} (deleted)", self.unit);
-                #[cfg(test)]
-                population_phase("offline_group_target");
-                require_fd_target(&self.group, &expected)?;
-                // Re-read BOTH original files at offset zero after the directory
-                // checks. EOF, missing new opens, or names alone cannot grant it.
-                #[cfg(test)]
-                population_phase("second_population_pair");
-                if !matches!(
-                    original_population(
-                        read_population(events, 4096),
-                        read_population(procs, 65536)
-                    )?,
-                    OriginalPopulation::Offline
-                ) {
-                    return Err(Error::CgroupMismatch);
-                }
-                #[cfg(test)]
-                population_phase("offline_group_recheck");
-                self.require_pin()?;
-                pins.verify(self.identity)?;
-                pins.require_targets(&self.unit, true)?;
-                #[cfg(test)]
-                population_phase("offline_final_group_target");
-                require_fd_target(&self.group, &expected)?;
-                #[cfg(test)]
-                population_phase("offline_final_name_absence");
-                require_absent(fs::openat(
-                    &parent.fd,
-                    self.unit.as_str(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                ))?;
+                offline_original(&self.group, pins, &base, &self.unit, || {
+                    self.require_pin()?;
+                    pins.verify(&base, self.identity)
+                })?;
                 #[cfg(test)]
                 trace.success();
                 Ok(ScopePopulation::RemovedOriginal)
@@ -1108,8 +1229,9 @@ impl Scope {
         // Store partial captures before fallible registration/verification. The
         // surrounding constructor retains this Scope on every failure.
         self.population = Some(PopulationPins::default());
+        let base = self.domains.scope_parent();
         let pins = self.population.as_mut().ok_or(Error::CgroupMismatch)?;
-        PopulationPin::capture(&mut pins.parent, group_parent()?)?;
+        PopulationPin::capture(&mut pins.parent, group_parent(&base)?)?;
         for (slot, name) in [
             (&mut pins.events, "cgroup.events"),
             (&mut pins.procs, "cgroup.procs"),
@@ -1123,8 +1245,8 @@ impl Scope {
             .map_err(|_| Error::CgroupMismatch)?;
             PopulationPin::capture(slot, fd)?;
         }
-        pins.verify(self.identity)?;
-        pins.require_targets(&self.unit, false)?;
+        pins.verify(&base, self.identity)?;
+        pins.require_targets(&base, &self.unit, false)?;
         self.verify(child)
     }
     fn require_pin(&self) -> Result<()> {
@@ -1182,7 +1304,7 @@ impl Scope {
         }
         child.require_live()?;
         if Identity::of(&self.group)? != self.identity
-            || Identity::of(group(&self.unit)?)? != self.identity
+            || Identity::of(group(&self.domains.scope_parent(), &self.unit)?)? != self.identity
         {
             return Err(Error::CgroupMismatch);
         }
@@ -1205,7 +1327,7 @@ impl Scope {
         child.require_live()
     }
 }
-fn group(unit: &str) -> Result<OwnedFd> {
+fn group(base: &str, unit: &str) -> Result<OwnedFd> {
     let root = fs::open(
         "/sys/fs/cgroup",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -1233,7 +1355,7 @@ fn group(unit: &str) -> Result<OwnedFd> {
     }
     let group = fs::openat2(
         root,
-        format!("system.slice/{unit}"),
+        format!("{base}/{unit}"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         fs::ResolveFlags::BENEATH | fs::ResolveFlags::NO_SYMLINKS,
@@ -1260,261 +1382,6 @@ fn group(unit: &str) -> Result<OwnedFd> {
         return Err(Error::CgroupMismatch);
     }
     Ok(group)
-}
-// The protected root-owned endpoint may be socket-activated by PID1; its peer
-// credentials identify the listener creator, not the eventual bus dispatcher.
-// Resolve the manager's unique connection and authenticate that connection's
-// bus credentials separately. Never address a mutable well-known name for work.
-struct Manager<'a> {
-    connection: &'a zbus::Connection,
-    owner: zbus::names::OwnedUniqueName,
-}
-impl Manager<'_> {
-    async fn call_method<B: serde::Serialize + zbus::wire::DynamicType>(
-        &self,
-        path: &str,
-        interface: &str,
-        method: &str,
-        body: &B,
-    ) -> Result<zbus::Message> {
-        let reply = self
-            .connection
-            .call_method(
-                Some(self.owner.as_str()),
-                path,
-                Some(interface),
-                method,
-                body,
-            )
-            .await
-            .map_err(|_| Error::CgroupMismatch)?;
-        if reply.header().sender().map(|name| name.as_str()) != Some(self.owner.as_str()) {
-            return Err(Error::ProcessChanged);
-        }
-        Ok(reply)
-    }
-}
-async fn bus_method<B: serde::Serialize + zbus::wire::DynamicType>(
-    connection: &zbus::Connection,
-    method: &str,
-    body: &B,
-) -> Result<zbus::Message> {
-    let reply = connection
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            method,
-            body,
-        )
-        .await
-        .map_err(|_| Error::UnsupportedPlatform)?;
-    if reply.header().sender().map(|name| name.as_str()) != Some("org.freedesktop.DBus") {
-        return Err(Error::ProcessChanged);
-    }
-    Ok(reply)
-}
-fn manager_credentials(credentials: &zbus::fdo::ConnectionCredentials) -> Result<()> {
-    if credentials.process_id() != Some(1) || credentials.unix_user_id() != Some(0) {
-        return Err(Error::ProcessChanged);
-    }
-    Ok(())
-}
-async fn systemd_owner(connection: &zbus::Connection) -> Result<zbus::names::OwnedUniqueName> {
-    let owner: zbus::names::OwnedUniqueName =
-        bus_method(connection, "GetNameOwner", &("org.freedesktop.systemd1",))
-            .await?
-            .body()
-            .deserialize()
-            .map_err(|_| Error::ProcessChanged)?;
-    let credentials: zbus::fdo::ConnectionCredentials =
-        bus_method(connection, "GetConnectionCredentials", &(owner.as_str(),))
-            .await?
-            .body()
-            .deserialize()
-            .map_err(|_| Error::ProcessChanged)?;
-    manager_credentials(&credentials)?;
-    Ok(owner)
-}
-type ManagerFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + 'a>>;
-fn manager<T>(call: impl for<'a> FnOnce(&'a Manager<'a>) -> ManagerFuture<'a, T>) -> Result<T> {
-    super::process::single_threaded()?;
-    super::inventory::verify()?;
-    let end = std::time::Instant::now() + Duration::from_secs(2);
-    let result = {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|_| Error::UnsupportedPlatform)?;
-        runtime.block_on(async {
-            tokio::time::timeout_at(tokio::time::Instant::from_std(end), async {
-                let before = vprouter_linux::storage::metadata(
-                    std::path::Path::new("/run/dbus/system_bus_socket"),
-                    vprouter_linux::storage::Kind::DockerSocket,
-                )
-                .map_err(|_| Error::UnsafeInput)?;
-                let stream = tokio::net::UnixStream::connect("/run/dbus/system_bus_socket")
-                    .await
-                    .map_err(|_| Error::UnsupportedPlatform)?;
-                let peer = stream.peer_cred().map_err(|_| Error::UnsupportedPlatform)?;
-                let after = vprouter_linux::storage::metadata(
-                    std::path::Path::new("/run/dbus/system_bus_socket"),
-                    vprouter_linux::storage::Kind::DockerSocket,
-                )
-                .map_err(|_| Error::UnsafeInput)?;
-                if (before.device, before.inode) != (after.device, after.inode)
-                    || peer.pid() != Some(1)
-                    || peer.uid() != 0
-                    || peer.gid() != 0
-                {
-                    return Err(Error::UnsupportedPlatform);
-                }
-                let connection = zbus::connection::Builder::unix_stream(
-                    stream.into_std().map_err(|_| Error::UnsupportedPlatform)?,
-                )
-                .build()
-                .await
-                .map_err(|_| Error::UnsupportedPlatform)?;
-                let owner = systemd_owner(&connection).await?;
-                let manager = Manager {
-                    connection: &connection,
-                    owner,
-                };
-                let result = call(&manager).await;
-                let current = systemd_owner(&connection).await?;
-                if current != manager.owner {
-                    return Err(Error::ProcessChanged);
-                }
-                let final_endpoint = vprouter_linux::storage::metadata(
-                    std::path::Path::new("/run/dbus/system_bus_socket"),
-                    vprouter_linux::storage::Kind::DockerSocket,
-                )
-                .map_err(|_| Error::UnsafeInput)?;
-                if (before.device, before.inode) != (final_endpoint.device, final_endpoint.inode) {
-                    return Err(Error::ProcessChanged);
-                }
-                connection
-                    .close()
-                    .await
-                    .map_err(|_| Error::UnsupportedPlatform)?;
-                result
-            })
-            .await
-            .unwrap_or(Err(Error::Deadline))
-        })
-    };
-    super::process::single_threaded()?;
-    super::inventory::verify()?;
-    if std::time::Instant::now() >= end {
-        return Err(Error::Deadline);
-    }
-    result
-}
-async fn unit_path(connection: &Manager<'_>, unit: &str) -> Result<zbus::wire::OwnedObjectPath> {
-    connection
-        .call_method(
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "GetUnit",
-            &(unit,),
-        )
-        .await
-        .map_err(|_| Error::CgroupMismatch)?
-        .body()
-        .deserialize()
-        .map_err(|_| Error::CgroupMismatch)
-}
-type Properties = std::collections::HashMap<String, zbus::OwnedVariant>;
-async fn all_properties(
-    connection: &Manager<'_>,
-    path: &zbus::OwnedObjectPath,
-    interface: &str,
-) -> Result<Properties> {
-    connection
-        .call_method(
-            path.as_str(),
-            "org.freedesktop.DBus.Properties",
-            "GetAll",
-            &(interface,),
-        )
-        .await?
-        .body()
-        .deserialize()
-        .map_err(|_| Error::CgroupMismatch)
-}
-fn required<T: TryFrom<zbus::OwnedVariant>>(properties: &mut Properties, name: &str) -> Result<T> {
-    properties
-        .remove(name)
-        .ok_or(Error::CgroupMismatch)?
-        .try_into()
-        .map_err(|_| Error::CgroupMismatch)
-}
-fn verify_scope_properties(
-    unit: &str,
-    mut common: Properties,
-    mut scope: Properties,
-) -> Result<()> {
-    let group: String = required(&mut scope, "ControlGroup")?;
-    let id: String = required(&mut common, "Id")?;
-    let transient: bool = required(&mut common, "Transient")?;
-    let bound: Vec<String> = required(&mut common, "BindsTo")?;
-    let part: Vec<String> = required(&mut common, "PartOf")?;
-    let kill_mode: String = required(&mut scope, "KillMode")?;
-    let kill_signal: i32 = required(&mut scope, "KillSignal")?;
-    let stop_usec: u64 = required(&mut scope, "TimeoutStopUSec")?;
-    let send_hup: bool = required(&mut scope, "SendSIGHUP")?;
-    let delegate: bool = required(&mut scope, "Delegate")?;
-    let slice: String = required(&mut scope, "Slice")?;
-    let send_kill: bool = required(&mut scope, "SendSIGKILL")?;
-    if group != format!("/system.slice/{unit}")
-        || id != unit
-        || !transient
-        || !bound.is_empty()
-        || !part.is_empty()
-        || kill_mode != "control-group"
-        || kill_signal != libc::SIGKILL
-        || stop_usec != 2_000_000
-        || send_hup
-        || delegate
-        || slice != "system.slice"
-        || !send_kill
-    {
-        return Err(Error::CgroupMismatch);
-    }
-    #[cfg(test)]
-    eprintln!(
-        "LAB_SCOPE_POLICY_READBACK {}",
-        serde_json::json!({
-            "Id":id, "ControlGroup":group, "Transient":transient, "BindsTo":bound, "PartOf":part,
-            "KillMode":kill_mode, "KillSignal":kill_signal, "TimeoutStopUSec":stop_usec,
-            "SendSIGHUP":send_hup, "Delegate":delegate, "Slice":slice, "SendSIGKILL":send_kill,
-        })
-    );
-    Ok(())
-}
-async fn property<T>(
-    connection: &Manager<'_>,
-    path: &zbus::wire::OwnedObjectPath,
-    interface: &str,
-    name: &str,
-) -> Result<T>
-where
-    T: TryFrom<zbus::OwnedVariant>,
-{
-    let value: zbus::OwnedVariant = connection
-        .call_method(
-            path.as_str(),
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            &(interface, name),
-        )
-        .await
-        .map_err(|_| Error::CgroupMismatch)?
-        .body()
-        .deserialize()
-        .map_err(|_| Error::CgroupMismatch)?;
-    value.try_into().map_err(|_| Error::CgroupMismatch)
 }
 
 #[cfg(test)]
@@ -1636,160 +1503,6 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir(directory).unwrap();
-    }
-    fn scope_fixture() -> (String, Properties, Properties) {
-        use zbus::Variant as V;
-        let (spec, _) = super::super::tests::fixture();
-        let unit = Domains::new(&spec, &"a".repeat(64))
-            .unwrap()
-            .unit(Role::Guard);
-        let common = [
-            ("Id", V::from(unit.as_str())),
-            ("Transient", V::from(true)),
-            ("BindsTo", V::from(Vec::<String>::new())),
-            ("PartOf", V::from(Vec::<String>::new())),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.try_into().unwrap()))
-        .collect();
-        let group = format!("/system.slice/{unit}");
-        let scope = [
-            ("ControlGroup", V::from(group.as_str())),
-            ("KillMode", V::from("control-group")),
-            ("KillSignal", V::from(libc::SIGKILL)),
-            ("TimeoutStopUSec", V::from(2_000_000u64)),
-            ("SendSIGHUP", V::from(false)),
-            ("Delegate", V::from(false)),
-            ("Slice", V::from("system.slice")),
-            ("SendSIGKILL", V::from(true)),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.try_into().unwrap()))
-        .collect();
-        (unit, common, scope)
-    }
-    #[test]
-    fn actual_scope_policy_readback_rejects_wrong_missing_and_mistyped_properties() {
-        use zbus::Variant as V;
-        let (unit, common, scope) = scope_fixture();
-        assert_eq!(verify_scope_properties(&unit, common, scope), Ok(()));
-        for (name, value) in [
-            ("KillMode", V::from("process")),
-            ("KillSignal", V::from(libc::SIGTERM)),
-            ("TimeoutStopUSec", V::from(90_000_000u64)),
-            ("SendSIGHUP", V::from(true)),
-            ("Delegate", V::from(true)),
-            ("Slice", V::from("user.slice")),
-            ("SendSIGKILL", V::from(false)),
-        ] {
-            let (unit, common, mut scope) = scope_fixture();
-            scope.insert(name.into(), value.try_into().unwrap());
-            assert_eq!(
-                verify_scope_properties(&unit, common, scope),
-                Err(Error::CgroupMismatch),
-                "{name}"
-            );
-            let (unit, common, mut scope) = scope_fixture();
-            scope.remove(name);
-            assert_eq!(
-                verify_scope_properties(&unit, common, scope),
-                Err(Error::CgroupMismatch),
-                "missing {name}"
-            );
-            let (unit, common, mut scope) = scope_fixture();
-            scope.insert(
-                name.into(),
-                V::from(Vec::<String>::new()).try_into().unwrap(),
-            );
-            assert_eq!(
-                verify_scope_properties(&unit, common, scope),
-                Err(Error::CgroupMismatch),
-                "mistyped {name}"
-            );
-        }
-        for (name, value) in [
-            ("Id", V::from("foreign.scope")),
-            ("Transient", V::from(false)),
-            ("BindsTo", V::from(vec!["foreign.service"])),
-            ("PartOf", V::from(vec!["foreign.service"])),
-        ] {
-            let (unit, mut common, scope) = scope_fixture();
-            common.insert(name.into(), value.try_into().unwrap());
-            assert_eq!(
-                verify_scope_properties(&unit, common, scope),
-                Err(Error::CgroupMismatch),
-                "{name}"
-            );
-        }
-        let (unit, mut common, mut scope) = scope_fixture();
-        // ControlGroup belongs to Scope, not generic Unit; wrong-interface
-        // replies must never accidentally supply this authority.
-        common.insert("ControlGroup".into(), scope.remove("ControlGroup").unwrap());
-        assert_eq!(
-            verify_scope_properties(&unit, common, scope),
-            Err(Error::CgroupMismatch)
-        );
-    }
-    #[test]
-    fn transient_scope_request_transfers_exact_pidfd_and_never_numeric_pid() {
-        let pidfd = rustix::process::pidfd_open(
-            rustix::process::Pid::from_raw(std::process::id() as i32).unwrap(),
-            rustix::process::PidfdFlags::NONBLOCK,
-        )
-        .unwrap();
-        let properties = transient_scope_properties(pidfd.as_fd());
-        assert!(properties.iter().all(|(name, _)| *name != "PIDs"));
-        let fds = properties
-            .iter()
-            .find(|(name, _)| *name == "PIDFDs")
-            .unwrap();
-        assert_eq!(fds.1.value_signature().to_string(), "ah");
-        let auxiliary: Vec<(&str, Vec<(&str, zbus::Variant<'_>)>)> = vec![];
-        let message = zbus::Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit")
-            .build(&("vpr-test.scope", "fail", properties, auxiliary))
-            .unwrap();
-        assert_eq!(message.header().unix_fds(), Some(1));
-        assert_eq!(message.data().fds().len(), 1);
-        assert_eq!(
-            Identity::of(&pidfd).unwrap(),
-            Identity::of(&message.data().fds()[0]).unwrap()
-        );
-        let fd = message.data().fds()[0].as_fd();
-        use std::os::fd::AsRawFd;
-        let info =
-            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
-        assert!(
-            info.lines()
-                .any(|line| line == format!("Pid:\t{}", std::process::id()))
-        );
-    }
-    #[test]
-    fn manager_connection_requires_both_pid1_and_root_bus_credentials() {
-        use zbus::fdo::ConnectionCredentials;
-        assert_eq!(
-            manager_credentials(
-                &ConnectionCredentials::default()
-                    .set_process_id(1)
-                    .set_unix_user_id(0)
-            ),
-            Ok(())
-        );
-        for credentials in [
-            ConnectionCredentials::default(),
-            ConnectionCredentials::default().set_process_id(1),
-            ConnectionCredentials::default().set_unix_user_id(0),
-            ConnectionCredentials::default()
-                .set_process_id(2)
-                .set_unix_user_id(0),
-            ConnectionCredentials::default()
-                .set_process_id(1)
-                .set_unix_user_id(1),
-        ] {
-            assert_eq!(
-                manager_credentials(&credentials),
-                Err(Error::ProcessChanged)
-            );
-        }
     }
     #[test]
     fn owner_identity_is_deployment_stable_while_guard_binding_changes_generation() {

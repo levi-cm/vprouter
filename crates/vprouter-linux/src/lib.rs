@@ -3,6 +3,7 @@
 pub mod docker;
 pub mod host;
 pub mod migration;
+pub mod platform;
 pub mod status;
 pub mod storage;
 

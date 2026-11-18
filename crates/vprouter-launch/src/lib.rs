@@ -21,6 +21,8 @@ mod expiry;
 #[allow(dead_code)]
 mod handoff;
 #[allow(dead_code)]
+mod image_pin;
+#[allow(dead_code)]
 mod inspection;
 #[allow(dead_code)]
 mod inventory;

@@ -25,3 +25,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["thread"] }
+
+[[test]]
+name = "observation_lab"
+path = "src/observation_lab_main.rs"
+harness = false
+required-features = ["lab"]

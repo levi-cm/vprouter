@@ -36,17 +36,9 @@ pub(crate) enum DockerCgroupLayout {
     /// Exactly `/docker/<id>`, as created by the cgroupfs driver.
     Cgroupfs,
 }
-/// Mirrors WP-A's `supervision::Manager`. Kept local so the matrix can be
-/// implemented and tested before the supervision backend lands; the integrator
-/// maps one enum onto the other.
-// integration (WP-A): replace with `supervision::Manager`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Unit-tested here; constructed by WP-A's supervision backend.
-#[allow(dead_code)]
-pub(crate) enum ServiceManagerKind {
-    Systemd,
-    Runit,
-}
+/// The service manager that will own the role leaves (`supervision::ManagerKind`,
+/// from `--manager {systemd,runit}`).
+pub(crate) use crate::supervision::ManagerKind as ServiceManagerKind;
 /// Typed platform refusals. `Error` carries no payload, so the reason is a
 /// separate value that diagnostics and tests can assert on exactly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]

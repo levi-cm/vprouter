@@ -9,6 +9,7 @@ mod host_observation;
 mod native;
 mod plan;
 mod project;
+mod public;
 mod secret_role;
 mod socket;
 
@@ -27,11 +28,12 @@ pub use native::{
 };
 pub use plan::{MonitoringPlan, Plan};
 pub use project::{Address, Link, Peer, Route, Rule, Wireguard};
+pub use public::{MAX_PUBLIC_PEERS, PublicCounters, PublicSnapshot, PublicWireguard};
 pub use secret_role::{
     PendingSocketPreparation, PendingVethCreation, PendingVethHostMove, PendingWireguardMove,
-    PendingWireguardProvision, PendingWireguardQuery, VerifiedSocketPreparation,
-    VerifiedVethCreation, VerifiedVethHostMove, VerifiedWireguardMove, VerifiedWireguardProvision,
-    VerifiedWireguardQuery,
+    PendingWireguardObservation, PendingWireguardProvision, PendingWireguardQuery, SAMPLE_WINDOW,
+    VerifiedSocketPreparation, VerifiedVethCreation, VerifiedVethHostMove, VerifiedWireguardMove,
+    VerifiedWireguardProvision, VerifiedWireguardQuery, WireguardObserver,
 };
 
 /// Poll original fixed secret-query children retained after caller Drop. This

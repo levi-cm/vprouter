@@ -528,7 +528,7 @@ pub(crate) fn rule(m: netlink_packet_route::rule::RuleMessage) -> Result<Rule> {
 /// The maintained decoder does not zeroize partially built arrays/Vecs. It must
 /// NEVER see secret bytes: sanitize a fixed-size Zeroizing copy before invoking
 /// it, including before any dependency allocation/growth or later parse error.
-fn sanitized_wireguard(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn sanitized_wireguard(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     preflight(bytes, true)?;
     let mut clean = Zeroizing::new(bytes.to_vec());
     scrub_wireguard_attrs(&mut clean[20..], WgLevel::Device, &mut 0)?;

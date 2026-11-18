@@ -1,7 +1,7 @@
 mod host_read;
 mod readback;
 use crate::{
-    Address, Error, Link, Plan, Result, Route, Rule, Snapshot, Wireguard, project,
+    Address, Error, Link, Plan, PublicSnapshot, Result, Route, Rule, Snapshot, Wireguard, project,
     socket::{Completion, RouteRead, Socket, deadline},
 };
 pub use host_read::HostRead;
@@ -33,7 +33,7 @@ use std::{
     time::Instant,
 };
 use vprouter_core::profile::Profile;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type NamespaceIdentity = (u64, u64);
 fn current_namespace() -> Result<NamespaceIdentity> {
@@ -516,9 +516,13 @@ impl NativeNetwork {
     pub(crate) fn rules(&mut self, end: Instant) -> Result<Vec<Rule>> {
         route_rules(&mut self.route, end)
     }
-    fn wireguard(&mut self, index: u32, end: Instant) -> Result<Wireguard> {
-        // A raw GetDevice reply can contain private key attributes even when
-        // the eventual public projection discards them. Mark before the query.
+    /// One GetDevice exchange. This taints its process for life: a raw reply
+    /// can carry device attribute 3 (private key) and peer attribute 2
+    /// (preshared key) even when the eventual projection discards them, so the
+    /// boundary is marked BEFORE the request rather than after a successful
+    /// projection. Only a confined role (or a process that will never fork
+    /// one) may call anything built on this.
+    fn device_reply(&mut self, index: u32, end: Instant) -> Result<Zeroizing<Vec<u8>>> {
         vprouter_core::secret_boundary::mark_ingress();
         let family = self.family(end)?;
         let mut m = GenlMessage::from_payload(WireguardMessage {
@@ -526,14 +530,33 @@ impl NativeNetwork {
             attributes: vec![W::IfIndex(index)],
         });
         m.set_resolved_family_id(family);
-        let replies = self.generic.request(m, 0, family, Completion::Dump, end)?;
+        let mut replies = self.generic.request(m, 0, family, Completion::Dump, end)?;
         // Our one-peer/one-allowedIP policy fits one message. Split devices or
         // extra replies are unsupported; never silently omit continuation data.
         if replies.len() != 1 {
             return Err(Error::Unsupported);
         }
-        let w = project::wireguard(&replies[0])?;
+        Ok(replies.remove(0))
+    }
+    fn wireguard(&mut self, index: u32, end: Instant) -> Result<Wireguard> {
+        let w = project::wireguard(&self.device_reply(index, end)?)?;
         if w.index != index {
+            return Err(Error::Drifted);
+        }
+        Ok(w)
+    }
+    /// The public projection of one GetDevice reply, for the confined observer
+    /// child in `secret_role::observer` only. Taints its process exactly as
+    /// `wireguard` does: what makes the observer secret-free is that this runs
+    /// in a child that dies before it can ever fork a role, not that the
+    /// projection is public.
+    pub(crate) fn public_wireguard(
+        &mut self,
+        index: u32,
+        end: Instant,
+    ) -> Result<crate::PublicWireguard> {
+        let w = crate::public::public_wireguard(&self.device_reply(index, end)?)?;
+        if w.device.index != index {
             return Err(Error::Drifted);
         }
         Ok(w)
@@ -553,9 +576,41 @@ impl NativeNetwork {
         }
         Ok(result)
     }
+    /// The secret-free read: ALL tables, both address families and all policy
+    /// rules, plus the planned WG link's public LINK facts. It issues no
+    /// GetDevice and touches no key material, so its caller stays
+    /// `secret_boundary::pristine()` and remains eligible to fork confined
+    /// roles (`vprouter_native_role` preflight). A device/peer projection of
+    /// the same namespace comes only from `WireguardObserver`, and
+    /// `PublicSnapshot::with_observed_wireguard` joins the two.
+    pub fn observe_public(&mut self) -> Result<PublicSnapshot> {
+        let end = deadline();
+        let links = self.links(end)?;
+        let addresses = self.addresses(end)?;
+        let routes = self.routes(end)?;
+        let rules = self.rules(end)?;
+        let wireguard_link = links
+            .iter()
+            .find(|l| l.name == self.plan.wireguard_name() && l.kind == "wireguard")
+            .cloned();
+        if Instant::now() >= end {
+            return Err(Error::Deadline);
+        }
+        Ok(PublicSnapshot {
+            links,
+            addresses,
+            routes,
+            rules,
+            wireguard_link,
+        })
+    }
     /// ALL tables and both address families are dumped, with all policy rules.
     /// An error gives no partial/verified snapshot. No raw replies leave here.
-    pub fn observe(&mut self) -> Result<Snapshot> {
+    ///
+    /// The WG query taints this process for life (see `device_reply`), so a
+    /// process that must later fork a confined role uses `observe_public` plus
+    /// `WireguardObserver` instead. The name says so at every call site.
+    pub fn observe_with_wireguard(&mut self) -> Result<Snapshot> {
         let end = deadline();
         let links = self.links(end)?;
         let addresses = self.addresses(end)?;
@@ -827,6 +882,46 @@ impl NativeNetwork {
             return Err(Error::Drifted);
         }
         Ok(())
+    }
+    /// The public projection of this plan's device, checked against the plan
+    /// exactly as `checked_wireguard` checks the tainting one. Confined
+    /// observer child only (see `public_wireguard`).
+    pub(crate) fn checked_public_wireguard(
+        &mut self,
+        index: u32,
+        end: Instant,
+    ) -> Result<crate::PublicWireguard> {
+        let w = self.public_wireguard(index, end)?;
+        self.check_public_wireguard(&w.device, index)?;
+        Ok(w)
+    }
+    /// Whether this link is the one this plan names as its WireGuard device.
+    /// An observer adopts a link only if its own sockets' plan claims it.
+    pub(crate) fn owns_wireguard_link(&self, l: &Link) -> bool {
+        l.index != 0
+            && l.kind == "wireguard"
+            && l.name == self.plan.wireguard_name()
+            && l.alias == self.plan.alias
+    }
+    /// This exact link, unchanged. Observation brackets its device query with
+    /// two of these: an index reuse, a rename, an administrative up/down flip
+    /// or any other LINK-visible change between them is drift, never a sample
+    /// the parent may accept. Readiness stays `Plan::audit`'s judgement, so no
+    /// `up` state is required here.
+    pub(crate) fn same_link(&mut self, expected: &Link, end: Instant) -> Result<Link> {
+        let l = self
+            .links(end)?
+            .into_iter()
+            .find(|l| l.index == expected.index)
+            .ok_or(Error::Absent)?;
+        if &l != expected
+            || l.kind != "wireguard"
+            || l.name != self.plan.wireguard_name()
+            || l.alias != self.plan.alias
+        {
+            return Err(Error::Drifted);
+        }
+        Ok(l)
     }
     /// Move only a verified DOWN WG device. Its UDP socket birth namespace is
     /// preserved by the kernel. Target provenance remains the caller's duty.

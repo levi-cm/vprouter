@@ -57,7 +57,7 @@ impl Inputs for Native {
     }
     async fn structure(&mut self) -> Result<Structural> {
         self.placed.check()?;
-        let snapshot = self.network.observe().map_err(|_| Error::Structural)?;
+        let snapshot = self.network.observe_with_wireguard().map_err(|_| Error::Structural)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Structural)?

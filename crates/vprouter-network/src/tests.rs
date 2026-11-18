@@ -40,6 +40,7 @@ fn route(
         protocol,
         metric,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 pub(crate) fn snapshot(p: &Plan) -> Snapshot {

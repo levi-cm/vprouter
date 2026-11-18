@@ -1402,7 +1402,7 @@ fn run_bootstrap_journal_mutations(
         // Test-learned baseline in this controlled owned guest. This exercises
         // native activation/model integration, not independent production host
         // declaration admission or an installation authority.
-        let declaration = host.observe().map_err(|_| Error::NetworkOperation)?;
+        let declaration = host.observe_with_wireguard().map_err(|_| Error::NetworkOperation)?;
         vprouter_network::HostAuthority::admit_declared(&mut host, &record, declaration)
             .map_err(|_| Error::NetworkOperation)?
     };
@@ -1692,7 +1692,7 @@ pub fn run(scenario: Scenario) -> Result<()> {
         )
         .map_err(|_| Error::InvalidSpec)?;
         let (mut host, _inventory) = super::inventory::Registration::network(plan)?;
-        let declared = host.observe().map_err(|error| {
+        let declared = host.observe_with_wireguard().map_err(|error| {
             eprintln!("LAB_NATIVE_FAILURE stage=fixture_host_observe reason={error}");
             Error::NetworkOperation
         })?;
@@ -2320,6 +2320,7 @@ fn normal_pair_refuses_addresses_covering_routes_and_explicit_route_references()
         protocol: 3,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     };
     metadata.routes = vec![route.clone()];
     assert!(!wan_pair_conflicts(&metadata, pair));

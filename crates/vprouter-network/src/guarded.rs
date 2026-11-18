@@ -647,8 +647,8 @@ impl HostAuthority {
         {
             return Err(Error::Foreign);
         }
-        exact(&host.observe()?, &model.baseline).map_err(|_| Error::HostDrift)?;
-        exact(&host.observe()?, &model.baseline).map_err(|_| Error::HostDrift)?;
+        exact(&host.observe_with_wireguard()?, &model.baseline).map_err(|_| Error::HostDrift)?;
+        exact(&host.observe_with_wireguard()?, &model.baseline).map_err(|_| Error::HostDrift)?;
         Ok(Self {
             model: std::rc::Rc::new(std::cell::RefCell::new(model)),
             allowed: std::rc::Rc::new(record.exits.clone()),
@@ -674,7 +674,7 @@ impl HostAuthority {
     pub fn verify_current(&self, host: &mut NativeNetwork) -> Result<()> {
         self.bind(host)?;
         exact(
-            &host.observe()?,
+            &host.observe_with_wireguard()?,
             &self
                 .model
                 .try_borrow()
@@ -685,7 +685,7 @@ impl HostAuthority {
     }
     fn audit(&self, host: &mut NativeNetwork) -> Result<()> {
         self.bind(host)?;
-        let actual = host.observe()?;
+        let actual = host.observe_with_wireguard()?;
         self.model
             .try_borrow()
             .map_err(|_| Error::Interrupted)?
@@ -860,8 +860,8 @@ impl ActiveLinks {
         data: &mut NativeNetwork,
     ) -> Result<()> {
         self.bind(host, transport, data)?;
-        let t = transport.observe()?;
-        let d = data.observe()?;
+        let t = transport.observe_with_wireguard()?;
+        let d = data.observe_with_wireguard()?;
         exact(&t, &self.transport_expected).map_err(|_| Error::TransportDrift)?;
         exact(&d, &self.data_expected).map_err(|_| Error::DataDrift)?;
         data.configuration(self.wg.index(), deadline())?;
@@ -894,12 +894,15 @@ impl ActiveLinks {
         declaration: Option<DaemonDeclaration>,
     ) -> Result<DaemonLinks> {
         self.bind(host, transport, data)?;
-        exact(&transport.observe()?, &self.transport_expected)
-            .map_err(|_| Error::TransportDrift)?;
-        let first = data.observe()?;
+        exact(
+            &transport.observe_with_wireguard()?,
+            &self.transport_expected,
+        )
+        .map_err(|_| Error::TransportDrift)?;
+        let first = data.observe_with_wireguard()?;
         let tun = daemon_data_authorized(&first, &self.data_expected, None, declaration.as_ref())?;
         // Transitional DOWN or changing shapes cannot become the baseline.
-        let second = data.observe()?;
+        let second = data.observe_with_wireguard()?;
         daemon_data_authorized(
             &second,
             &self.data_expected,
@@ -929,10 +932,13 @@ impl ActiveLinks {
         {
             return Err(Error::NamespaceUnverified);
         }
-        exact(&transport.observe()?, &self.transport_expected)
-            .map_err(|_| Error::TransportDrift)?;
+        exact(
+            &transport.observe_with_wireguard()?,
+            &self.transport_expected,
+        )
+        .map_err(|_| Error::TransportDrift)?;
         daemon_data_authorized(
-            &data.observe()?,
+            &data.observe_with_wireguard()?,
             &self.data_expected,
             Some(&daemon.tun),
             daemon.declaration.as_ref(),
@@ -1046,7 +1052,7 @@ impl ActiveLinks {
             .verify_cooperation()
             .map_err(|_| Error::Drifted)?;
         phase(6);
-        let before = host.observe()?;
+        let before = host.observe_with_wireguard()?;
         phase(7);
         exact(&before, &removal.before).map_err(|_| Error::HostDrift)?;
         drop(before);
@@ -1068,7 +1074,7 @@ impl ActiveLinks {
         phase(15);
         transport.absent(transport.plan.transport_name().to_owned().as_str(), end)?;
         phase(16);
-        let after = host.observe()?;
+        let after = host.observe_with_wireguard()?;
         phase(17);
         exact(&after, &removal.after).map_err(|_| Error::HostDrift)?;
         phase(18);
@@ -1104,7 +1110,7 @@ impl ActiveLinks {
         host.absent(host.plan.host_name().to_owned().as_str(), end)?;
         transport.absent(transport.plan.transport_name().to_owned().as_str(), end)?;
         self.host_authority.bind(host)?;
-        let after = host.observe()?;
+        let after = host.observe_with_wireguard()?;
         self.host_authority
             .model
             .try_borrow_mut()
@@ -1200,6 +1206,7 @@ fn daemon_data_authorized(
                 protocol: 3,
                 metric: 0,
                 flags: 0,
+                metrics: Default::default(),
             });
         }
     }
@@ -1268,7 +1275,7 @@ impl NativeNetwork {
             transport.owned_down(&pair.transport, end)?;
             data.owned_down(&wg, end)?;
             data.configuration(wg.index(), end)?;
-            let mut hb = host.observe()?;
+            let mut hb = host.observe_with_wireguard()?;
             hb.links.retain(|l| l.index != pair.host.index());
             authority.bind(host)?;
             exact(
@@ -1280,8 +1287,8 @@ impl NativeNetwork {
                     .expected(None, None),
             )
             .map_err(|_| Error::HostDrift)?;
-            let tb = transport.observe()?;
-            let db = data.observe()?;
+            let tb = transport.observe_with_wireguard()?;
+            let db = data.observe_with_wireguard()?;
             let tl = pristine(&tb, &pair.transport.link)?;
             let dl = pristine(&db, &wg.link)?;
             let (hip, tip) = host.plan.transport_addresses();
@@ -1361,9 +1368,9 @@ impl NativeNetwork {
                 )
             );
             verify(enforcement, host, transport, data, Stage::Offline)?;
-            let hs = host.observe()?;
-            let ts = transport.observe()?;
-            let ds = data.observe()?;
+            let hs = host.observe_with_wireguard()?;
+            let ts = transport.observe_with_wireguard()?;
+            let ds = data.observe_with_wireguard()?;
             data.plan.bootstrap_structure(&ds, wg.index())?;
             transport_shape(&ts, &transport.plan, &pair.transport.link, tl)?;
             host_shape(&hs, &hb, &pair.host.link, hip, tip)?;
@@ -1501,6 +1508,7 @@ fn own_route(
         protocol: 4,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn local(ip: Ipv4Addr, index: u32) -> Route {
@@ -1518,6 +1526,7 @@ fn local(ip: Ipv4Addr, index: u32) -> Route {
         protocol: 2,
         metric: 0,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn multicast(index: u32) -> Route {
@@ -1535,6 +1544,7 @@ fn multicast(index: u32) -> Route {
         protocol: 2,
         metric: 256,
         flags: 0,
+        metrics: Default::default(),
     }
 }
 fn transport_shape(s: &Snapshot, p: &crate::Plan, token: &Link, lo: u32) -> Result<()> {
@@ -1684,6 +1694,7 @@ mod daemon_tests {
             protocol: 2,
             metric: 0,
             flags: 0,
+            metrics: Default::default(),
         });
         for dst in ["100.64.0.8", "100.100.100.100"] {
             actual.routes.push(Route {
@@ -1700,6 +1711,7 @@ mod daemon_tests {
                 protocol: 3,
                 metric: 0,
                 flags: 0,
+                metrics: Default::default(),
             });
         }
         assert!(daemon_data_authorized(&actual, &baseline, None, Some(&identity)).is_ok());

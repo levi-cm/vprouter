@@ -80,8 +80,9 @@ methods are not a replacement for that enforcement boundary.
 
 ## Observation and strict structural audit
 
-`observe` dumps links, IPv4+IPv6 addresses, **all tables** of routes and all policy
-rules in both families, then the selected WG device. It projects name/index/kind,
+`observe_with_wireguard` (native.rs:613, formerly `observe`) dumps links,
+IPv4+IPv6 addresses, **all tables** of routes and all policy rules in both
+families, then the selected WG device. It projects name/index/kind,
 UP/MTU/alias, address/prefix/scope, complete supported route semantics, rules,
 device and peer public identities, endpoint, allowedIPs and handshake timestamp.
 Raw WG GET replies contain private/preshared keys: they never leave the private
@@ -140,6 +141,176 @@ Invalid/nonfinite clocks fail. Missing snapshots are Unverified, missing WG is
 Absent, errors/drift are Rejected. StructurallyValid is **observational only**:
 these multiple kernel dumps are not atomic and supply no no-race enforcement
 claim. Repetition does not substitute for closed nft policy.
+
+## Secret-free observation and the long-lived WireGuard observer
+
+`observe_with_wireguard` is the only observation that issues a WireGuard
+`GetDevice`, and a `GetDevice` reply is secret ingress: `device_reply`
+(native.rs:526) calls `vprouter_core::secret_boundary::mark_ingress`, after
+which `vprouter_native_role::linux::preflight` (linux.rs:38) refuses to prepare
+any confined role in that process for the rest of its life. An owner that must
+keep forking roles therefore never calls it.
+
+Exact API (WP-E A5 wires its activation audit to these):
+
+| Item | Location |
+| --- | --- |
+| `NativeNetwork::observe_public() -> Result<PublicSnapshot>` | native.rs:586 |
+| `NativeNetwork::observe_with_wireguard() -> Result<Snapshot>` (renamed from `observe`) | native.rs:613 |
+| `PublicSnapshot` (links, addresses, routes, rules, `wireguard_link`) | public.rs:91 |
+| `PublicSnapshot::wireguard_index` / `metadata` / `with_observed_wireguard` | public.rs:102 / 106 / 117 |
+| `PublicWireguard` (`device`, `counters`) | public.rs:42 |
+| `PublicWireguard::index` / `public_key` / `peers` / `counters_of` | public.rs:48 / 51 / 54 / 58 |
+| `PublicCounters` (`public_key`, `rx`, `tx`) | public.rs:26 |
+| `MAX_PUBLIC_PEERS` | public.rs:19 |
+| `WireguardObserver` | secret_role/observer.rs:107 |
+| `WireguardObserver::adopt` | secret_role/observer.rs:121 |
+| `WireguardObserver::read` / `sample` / `retire` | secret_role/observer.rs:196 / 221 / 213 |
+| `WireguardObserver::link` / `namespace_identity` / `samples` / `next_request` | secret_role/observer.rs:165 / 169 / 173 / 188 |
+| `WireguardObserver::start_sample` (launch-driven entry) | secret_role/observer.rs:250 |
+| `PendingWireguardObservation` | secret_role/observer.rs:336 |
+| `SAMPLE_WINDOW` (1.5 s per sample) | secret_role/observer.rs:34 |
+
+`observe_public` dumps exactly what `observe_with_wireguard` dumps minus the
+device query, and additionally returns `wireguard_link`: the planned device's
+own link record, name/index/kind/alias checked against the plan
+(`owns_wireguard_link`, native.rs:900). It never opens the generic netlink
+device query, so it cannot taint its caller. `PublicSnapshot::metadata` and
+`with_observed_wireguard` rejoin a secret-free read with an observed device so
+the existing strict audit still sees one `Snapshot`.
+
+`WireguardObserver` is the long-lived parent-side handle. `adopt` takes the
+namespace's `NativeNetwork` out of its caller's slot, re-verifies the namespace
+FD against the sockets' own namespace identity, and pins the adopted link.
+Every `sample` then runs one confined one-shot child in that namespace: the
+child enters the role, issues the `GetDevice`, drops device attribute 3
+(private key) and peer attribute 2 (preshared key) inside itself and returns
+only a `PublicWireguard` plus the link it re-read and its end sequence numbers.
+The private and preshared attributes never cross the boundary, so the owner
+stays `secret_boundary::pristine()` and keeps its right to fork further roles.
+
+One child per sample, not one child per observer: a role's whole existence is
+capped at 2 s from preparation by `linux::deadline`, re-checked by
+`ConfinedWireguard::require` on every operation, and the role's seccomp policy
+permits `recvfrom` on its gate only, never on the result channel, so a live
+child cannot be asked for a second sample. The long-lived part is the handle:
+it retains the namespace's sockets, the verified namespace FD, the adopted link
+identity and the sample count. Acceptance is the only path that returns the
+sockets: the child must complete its own protocol (status 0, EOF, one bounded
+report), the report's link must equal the adopted link exactly, the child's end
+sequences must be accepted onto both sockets with empty receive queues, and the
+window must still be open. Anything else poisons the handle for life and
+retains the sockets, so a child that may still hold them never has them reused.
+A poisoned handle cannot `retire`.
+
+### Guard test
+
+`public::tests::declared_tainting_observations_stay_off_secret_free_paths`
+(public.rs:464) parses every Rust source in `crates/` and fails unless each
+call to the tainting observation is on the declared list, with the exact
+per-file receiver counts. It asserts there is exactly one definition of
+`observe_with_wireguard`, that `mark_ingress` is reached from exactly
+`vprouter-core/src/profile.rs` and `vprouter-network/src/native.rs`, that the
+secret-free paths (`public.rs`, `secret_role/observer.rs`) never call the
+tainting observation and never reach `device_reply`, and that the only
+WG-bearing product reads left are the three declared WP-E A5 migration
+targets (`guarded.rs` transport and data, `vprouter-worker/src/engine.rs:60`).
+Adding a call anywhere else, or changing a count, fails the test.
+
+### Isolated observation harness
+
+`observation_lab::sampled_observation(samples)`
+(secret_role/observation_lab.rs:341) is the live-device regression: synthetic
+keys from `/dev/urandom`, a plan built from public facts only
+(`Configuration::validate_structure` -> `AllocationRecord::from_structure` ->
+`PublicProfile::parse_public` -> `Plan::from_public`, so no `Profile::parse`
+ever taints the process), one WireGuard device configured through `ip`/`wg`
+with the private key passed in a 0600 file, then `samples` iterations of
+`observe_public` + confined sample, each one checked for the planned device and
+peer identity, zero counters, absence of the private key in the serialized
+report, and `pristine()` afterwards. It then retires the observer, reads again
+through the returned sockets, and requires every retained child reaped. The
+link is deleted by `Device::drop`; destroying the namespace is the runner's own
+cleanup.
+
+It is a lab entry rather than a `#[test]` because `linux::preflight`
+(linux.rs:70-89) requires exactly one entry in `/proc/self/task` before any
+role is prepared, and libtest runs every test body on a thread it spawns: a
+libtest process always has two tasks and can never fork a confined role.
+`secret_role::observer::tests::the_isolated_entry_refuses_an_ordinary_test_process`
+asserts that refusal, and the privileged
+`secret_role::observer::tests::pristine_owner_reads_a_live_device_a_thousand_times`
+covers the half libtest can carry: 1000 secret-free reads of a live device with
+`pristine()` after each, adoption of that device, a `sample` that fails closed
+with `NamespaceUnverified` without attempting an unconfined read, and a handle
+that still reads and retires after that refusal.
+
+Build the harness runner and the privileged test, then run both as root in a
+disposable network namespace:
+
+```
+cargo build --locked --offline --release -p vprouter-network --features lab
+cargo test --locked --offline -p vprouter-network --lib --no-run
+unshare -n -- <runner> 1000
+unshare -n -- <test binary> --ignored --exact \
+  secret_role::observer::tests::pristine_owner_reads_a_live_device_a_thousand_times --nocapture
+```
+
+The runner is any single-threaded `fn main` that calls
+`vprouter_network::observation_lab::sampled_observation` and prints its
+`Evidence`. It must never spawn a thread. `vprouter-network` has no such
+target of its own yet (see the `[[test]] harness = false` request in the WP-D
+report); the whole runner is:
+
+```rust
+fn main() {
+    let samples: usize = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(1000);
+    match vprouter_network::observation_lab::sampled_observation(samples) {
+        Ok(e) => {
+            println!("{e:?}");
+            if !e.within_budget() {
+                std::process::exit(2);
+            }
+        }
+        Err(failure) => {
+            eprintln!("observation_lab: {failure}");
+            std::process::exit(1);
+        }
+    }
+}
+```
+
+Measured on the development host (AMD Athlon II X4 640, kernel 6.18, release
+build, 1000 samples, `unshare -n`):
+
+```
+5 x 1000 samples, 1-minute load average 6.6-12 on 4 cores shared with other
+builds, so these include real scheduling delay:
+  {"samples":1000,"sample_p50_ms":6.761,"sample_p99_ms":20.304,"sample_max_ms":27.613,"read_p50_ms":1.172,"read_p99_ms":6.268}
+  {"samples":1000,"sample_p50_ms":3.799,"sample_p99_ms":19.227,"sample_max_ms":30.981,"read_p50_ms":1.158,"read_p99_ms":6.306}
+  {"samples":1000,"sample_p50_ms":4.138,"sample_p99_ms":15.960,"sample_max_ms":36.657,"read_p50_ms":1.167,"read_p99_ms":4.857}
+  {"samples":1000,"sample_p50_ms":6.053,"sample_p99_ms":18.827,"sample_max_ms":23.982,"read_p50_ms":1.178,"read_p99_ms":5.235}
+  {"samples":1000,"sample_p50_ms":5.404,"sample_p99_ms":23.748,"sample_max_ms":48.879,"read_p50_ms":1.166,"read_p99_ms":9.852}
+
+per-sample p50 3.8-6.8 ms (median of the five medians 5.4 ms), p99
+16.0-23.7 ms; observe_public p50 ~1.17 ms, p99 ~5-10 ms. The same 1000 samples in a debug build on the same host:
+  {"samples":1000,"sample_p50_ms":66.510,"sample_p99_ms":162.216,"read_p50_ms":68.328}
+```
+
+Per-sample p50 is the WP-D budget (`SAMPLE_BUDGET`, 5 ms,
+secret_role/observation_lab.rs:33); the p99 bound is deliberately loose because
+a fork's tail on a contended host is not this component's to own.
+`Evidence::within_budget` reports both, and the runner, not the library,
+decides that a regression is fatal.
+
+The 5 ms median is met in two of the five runs and is marginal at the load
+above:
+a sample is one fork, one confined device query and one report, so its median is
+dominated by how quickly the scheduler runs the child. The p99 stays a quarter
+of its bound throughout.
 
 ## Transport, dependencies and secret handling
 

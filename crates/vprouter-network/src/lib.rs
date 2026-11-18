@@ -9,6 +9,7 @@ mod host_observation;
 mod native;
 mod plan;
 mod project;
+mod public;
 mod secret_role;
 mod socket;
 
@@ -24,15 +25,18 @@ pub use host_observation::{HOST_OBSERVATION_BYTES, HostObservation};
 pub use native::LabRouteRead;
 pub use native::{
     DeclaredWanRead, DownLink, HostRead, MetadataSnapshot, NamespaceTarget, NativeNetwork,
-    RouteObserver, VethPair,
+    RouteMetrics, RouteObserver, VethPair,
 };
 pub use plan::{MonitoringPlan, Plan};
 pub use project::{Address, Link, Peer, Route, Rule, Wireguard};
+pub use public::{MAX_PUBLIC_PEERS, PublicCounters, PublicSnapshot, PublicWireguard};
+#[cfg(feature = "lab")]
+pub use secret_role::observation_lab;
 pub use secret_role::{
     PendingSocketPreparation, PendingVethCreation, PendingVethHostMove, PendingWireguardMove,
-    PendingWireguardProvision, PendingWireguardQuery, VerifiedSocketPreparation,
-    VerifiedVethCreation, VerifiedVethHostMove, VerifiedWireguardMove, VerifiedWireguardProvision,
-    VerifiedWireguardQuery,
+    PendingWireguardObservation, PendingWireguardProvision, PendingWireguardQuery, SAMPLE_WINDOW,
+    VerifiedSocketPreparation, VerifiedVethCreation, VerifiedVethHostMove, VerifiedWireguardMove,
+    VerifiedWireguardProvision, VerifiedWireguardQuery, WireguardObserver,
 };
 
 /// Poll original fixed secret-query children retained after caller Drop. This
@@ -60,6 +64,7 @@ pub enum Error {
     UnsupportedLinkInfo(u16),
     UnsupportedAddressAttribute(u16),
     UnsupportedRouteAttribute(u16),
+    UnsupportedRouteMetric(u16),
     Malformed,
     Oversized,
     Deadline,

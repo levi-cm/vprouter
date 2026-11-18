@@ -224,12 +224,12 @@ fn run() -> Result<()> {
     )?;
     stage("observe_post_move_namespaces");
     if transport
-        .observe()?
+        .observe_with_wireguard()?
         .links
         .iter()
         .any(|l| l.name == plan.wireguard_name())
         || data
-            .observe()?
+            .observe_with_wireguard()?
             .links
             .iter()
             .any(|l| l.name == plan.transport_name() || l.name == plan.host_name())
@@ -275,7 +275,7 @@ fn run() -> Result<()> {
     }
     case("native_wireguard_moved_down_peer_endpoint_allowedips_verified");
     stage("address_control_and_cleanup_refusal");
-    let before = data.observe()?;
+    let before = data.observe_with_wireguard()?;
     if before.addresses.iter().any(|a| a.index == token.index()) {
         return Err(Error::Drifted);
     }
@@ -292,7 +292,7 @@ fn run() -> Result<()> {
         "dev",
         plan.wireguard_name(),
     ])?;
-    let observed = data.observe()?;
+    let observed = data.observe_with_wireguard()?;
     if !observed.addresses.iter().any(|a| {
         a.index == token.index()
             && a.address == std::net::IpAddr::V4(plan.address())
@@ -335,17 +335,17 @@ fn run() -> Result<()> {
     data.cleanup_wireguard_down(token)?;
     host.cleanup_veth_pair_down(&mut transport, pair)?;
     if host
-        .observe()?
+        .observe_with_wireguard()?
         .links
         .iter()
         .any(|l| l.name == plan.host_name())
         || transport
-            .observe()?
+            .observe_with_wireguard()?
             .links
             .iter()
             .any(|l| l.name == plan.transport_name())
         || data
-            .observe()?
+            .observe_with_wireguard()?
             .links
             .iter()
             .any(|l| l.name == plan.wireguard_name())

@@ -2,12 +2,22 @@
 //! lower native receipt to the original network object and DOWN token. The
 //! ordinary parent never receives raw GetDevice frames or secret attributes.
 mod movement;
+/// Isolated observation regression. Public under the `lab` feature so a
+/// single-threaded harness can drive it; a libtest process cannot (observer
+/// module header).
+#[cfg(any(test, feature = "lab"))]
+// Without the feature only the admission half is reachable from tests; the
+// harness-facing evidence is unused by design.
+#[cfg_attr(not(feature = "lab"), allow(dead_code))]
+pub mod observation_lab;
+mod observer;
 mod profiles;
 mod provision;
 mod sockets;
 mod veth;
 use crate::{DownLink, Error, Link, NativeNetwork, Result, Wireguard};
 pub use movement::{PendingWireguardMove, VerifiedWireguardMove};
+pub use observer::{PendingWireguardObservation, SAMPLE_WINDOW, WireguardObserver};
 pub use provision::{PendingWireguardProvision, VerifiedWireguardProvision};
 pub use sockets::{PendingSocketPreparation, VerifiedSocketPreparation};
 use std::{cell::RefCell, os::fd::BorrowedFd, time::Instant};
@@ -534,6 +544,7 @@ fn run_query(original: &Query, role: ConfinedWireguard) -> ! {
 pub(crate) fn poll_retained() {
     veth::poll_retained();
     movement::poll_retained();
+    observer::poll_retained();
     sockets::poll_retained();
     provision::poll_retained();
     RETAINED.with(|r| {
@@ -548,6 +559,7 @@ pub(crate) fn children_reaped() -> bool {
         return false;
     }
     sockets::children_reaped()
+        && observer::children_reaped()
         && movement::children_reaped()
         && provision::children_reaped()
         && vprouter_native_role::retained_children_reaped()

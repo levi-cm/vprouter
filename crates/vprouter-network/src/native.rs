@@ -1,7 +1,7 @@
 mod host_read;
 mod readback;
 use crate::{
-    Address, Error, Link, Plan, Result, Route, Rule, Snapshot, Wireguard, project,
+    Address, Error, Link, Plan, PublicSnapshot, Result, Route, Rule, Snapshot, Wireguard, project,
     socket::{Completion, RouteRead, Socket, deadline},
 };
 pub use host_read::HostRead;
@@ -33,12 +33,129 @@ use std::{
     time::Instant,
 };
 use vprouter_core::profile::Profile;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type NamespaceIdentity = (u64, u64);
 fn current_namespace() -> Result<NamespaceIdentity> {
     let m = fs::metadata("/proc/thread-self/ns/net").map_err(|_| Error::NamespaceUnverified)?;
     Ok((m.dev(), m.ino()))
+}
+
+/// Bounded public per-route metrics (RTA_METRICS), kept in the route identity.
+///
+/// Real hosts carry these: dhcpcd writes `mtu` onto its WAN routes and IPv6 RA
+/// writes `mtu`/`hoplimit`, so a parser that refuses RTA_METRICS cannot read a
+/// real host at all. They are public structural facts, never key material, and
+/// they are retained rather than projected away because exact host match and
+/// drift detection must see an MTU change on an adopted route. A kind this
+/// build cannot type still fails closed, as every other unknown attribute does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct RouteMetrics(Vec<(u16, u32)>);
+
+/// One entry per kernel RTAX kind this build types. No valid route carries
+/// more, so the decoded count is bounded before any allocation grows.
+pub(crate) const ROUTE_METRIC_KINDS: usize = 17;
+
+impl RouteMetrics {
+    /// Fails closed on duplicate kinds, kinds outside the typed RTAX range and
+    /// oversized sets. Entries are stored kind-ascending, so two reads of one
+    /// route compare equal regardless of the kernel's attribute order.
+    pub(crate) fn new(mut entries: Vec<(u16, u32)>) -> Result<Self> {
+        if entries.len() > ROUTE_METRIC_KINDS {
+            return Err(Error::Oversized);
+        }
+        if let Some((kind, _)) = entries
+            .iter()
+            .find(|(kind, _)| *kind == 0 || usize::from(*kind) > ROUTE_METRIC_KINDS)
+        {
+            return Err(Error::UnsupportedRouteMetric(*kind));
+        }
+        entries.sort_unstable();
+        if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::Malformed);
+        }
+        Ok(Self(entries))
+    }
+    /// Exact RTAX kind/value pairs, kind-ascending.
+    pub fn entries(&self) -> &[(u16, u32)] {
+        &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn value(&self, kind: u16) -> Option<u32> {
+        self.0.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
+    }
+    /// RTAX_MTU: the one metric the WAN and exit paths actually depend on.
+    pub fn mtu(&self) -> Option<u32> {
+        self.value(2)
+    }
+    /// RTAX_LOCK: which of the other metrics the kernel will not revise.
+    pub fn lock(&self) -> Option<u32> {
+        self.value(1)
+    }
+    /// RTAX_ADVMSS, as written by an IPv6 router advertisement.
+    pub fn advmss(&self) -> Option<u32> {
+        self.value(8)
+    }
+    /// RTAX_HOPLIMIT, as written by an IPv6 router advertisement.
+    pub fn hoplimit(&self) -> Option<u32> {
+        self.value(10)
+    }
+    /// RTAX_INITCWND, as written by a routing daemon.
+    pub fn initcwnd(&self) -> Option<u32> {
+        self.value(11)
+    }
+}
+impl<'de> serde::Deserialize<'de> for RouteMetrics {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        // A declared observation crosses a process boundary as JSON, so it gets
+        // the same closed validation as a kernel reply, not a trusted Vec.
+        Self::new(Vec::<(u16, u32)>::deserialize(d)?)
+            .map_err(|_| serde::de::Error::custom("route metrics"))
+    }
+}
+
+/// Typed RTA_METRICS decode. The dependency parses the nested TLVs into its own
+/// typed enum; an entry it could only represent opaquely (a kind this crate
+/// version does not know, or a non-u32 width) is refused instead of retained as
+/// bytes, so no untyped kernel value can enter the route identity.
+pub(crate) fn route_metrics(
+    values: &[netlink_packet_route::route::RouteMetric],
+) -> Result<RouteMetrics> {
+    use netlink_packet_core::Nla;
+    use netlink_packet_route::route::RouteMetric as M;
+    if values.len() > ROUTE_METRIC_KINDS {
+        return Err(Error::Oversized);
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    for value in values {
+        let kind = value.kind();
+        let scalar = match value {
+            M::Lock(v)
+            | M::Mtu(v)
+            | M::Window(v)
+            | M::Rtt(v)
+            | M::RttVar(v)
+            | M::SsThresh(v)
+            | M::Cwnd(v)
+            | M::Advmss(v)
+            | M::Reordering(v)
+            | M::Hoplimit(v)
+            | M::InitCwnd(v)
+            | M::Features(v)
+            | M::RtoMin(v)
+            | M::InitRwnd(v)
+            | M::QuickAck(v)
+            | M::CcAlgo(v)
+            | M::FastopenNoCookie(v) => *v,
+            // An unknown or wrong-width RTAX entry is never silently accepted.
+            _ => return Err(Error::UnsupportedRouteMetric(kind)),
+        };
+        entries.push((kind, scalar));
+    }
+    RouteMetrics::new(entries)
 }
 
 /// Unprivileged metadata only, intentionally not accepted by Plan::audit.
@@ -399,9 +516,13 @@ impl NativeNetwork {
     pub(crate) fn rules(&mut self, end: Instant) -> Result<Vec<Rule>> {
         route_rules(&mut self.route, end)
     }
-    fn wireguard(&mut self, index: u32, end: Instant) -> Result<Wireguard> {
-        // A raw GetDevice reply can contain private key attributes even when
-        // the eventual public projection discards them. Mark before the query.
+    /// One GetDevice exchange. This taints its process for life: a raw reply
+    /// can carry device attribute 3 (private key) and peer attribute 2
+    /// (preshared key) even when the eventual projection discards them, so the
+    /// boundary is marked BEFORE the request rather than after a successful
+    /// projection. Only a confined role (or a process that will never fork
+    /// one) may call anything built on this.
+    fn device_reply(&mut self, index: u32, end: Instant) -> Result<Zeroizing<Vec<u8>>> {
         vprouter_core::secret_boundary::mark_ingress();
         let family = self.family(end)?;
         let mut m = GenlMessage::from_payload(WireguardMessage {
@@ -409,14 +530,33 @@ impl NativeNetwork {
             attributes: vec![W::IfIndex(index)],
         });
         m.set_resolved_family_id(family);
-        let replies = self.generic.request(m, 0, family, Completion::Dump, end)?;
+        let mut replies = self.generic.request(m, 0, family, Completion::Dump, end)?;
         // Our one-peer/one-allowedIP policy fits one message. Split devices or
         // extra replies are unsupported; never silently omit continuation data.
         if replies.len() != 1 {
             return Err(Error::Unsupported);
         }
-        let w = project::wireguard(&replies[0])?;
+        Ok(replies.remove(0))
+    }
+    fn wireguard(&mut self, index: u32, end: Instant) -> Result<Wireguard> {
+        let w = project::wireguard(&self.device_reply(index, end)?)?;
         if w.index != index {
+            return Err(Error::Drifted);
+        }
+        Ok(w)
+    }
+    /// The public projection of one GetDevice reply, for the confined observer
+    /// child in `secret_role::observer` only. Taints its process exactly as
+    /// `wireguard` does: what makes the observer secret-free is that this runs
+    /// in a child that dies before it can ever fork a role, not that the
+    /// projection is public.
+    pub(crate) fn public_wireguard(
+        &mut self,
+        index: u32,
+        end: Instant,
+    ) -> Result<crate::PublicWireguard> {
+        let w = crate::public::public_wireguard(&self.device_reply(index, end)?)?;
+        if w.device.index != index {
             return Err(Error::Drifted);
         }
         Ok(w)
@@ -436,9 +576,41 @@ impl NativeNetwork {
         }
         Ok(result)
     }
+    /// The secret-free read: ALL tables, both address families and all policy
+    /// rules, plus the planned WG link's public LINK facts. It issues no
+    /// GetDevice and touches no key material, so its caller stays
+    /// `secret_boundary::pristine()` and remains eligible to fork confined
+    /// roles (`vprouter_native_role` preflight). A device/peer projection of
+    /// the same namespace comes only from `WireguardObserver`, and
+    /// `PublicSnapshot::with_observed_wireguard` joins the two.
+    pub fn observe_public(&mut self) -> Result<PublicSnapshot> {
+        let end = deadline();
+        let links = self.links(end)?;
+        let addresses = self.addresses(end)?;
+        let routes = self.routes(end)?;
+        let rules = self.rules(end)?;
+        let wireguard_link = links
+            .iter()
+            .find(|l| l.name == self.plan.wireguard_name() && l.kind == "wireguard")
+            .cloned();
+        if Instant::now() >= end {
+            return Err(Error::Deadline);
+        }
+        Ok(PublicSnapshot {
+            links,
+            addresses,
+            routes,
+            rules,
+            wireguard_link,
+        })
+    }
     /// ALL tables and both address families are dumped, with all policy rules.
     /// An error gives no partial/verified snapshot. No raw replies leave here.
-    pub fn observe(&mut self) -> Result<Snapshot> {
+    ///
+    /// The WG query taints this process for life (see `device_reply`), so a
+    /// process that must later fork a confined role uses `observe_public` plus
+    /// `WireguardObserver` instead. The name says so at every call site.
+    pub fn observe_with_wireguard(&mut self) -> Result<Snapshot> {
         let end = deadline();
         let links = self.links(end)?;
         let addresses = self.addresses(end)?;
@@ -710,6 +882,46 @@ impl NativeNetwork {
             return Err(Error::Drifted);
         }
         Ok(())
+    }
+    /// The public projection of this plan's device, checked against the plan
+    /// exactly as `checked_wireguard` checks the tainting one. Confined
+    /// observer child only (see `public_wireguard`).
+    pub(crate) fn checked_public_wireguard(
+        &mut self,
+        index: u32,
+        end: Instant,
+    ) -> Result<crate::PublicWireguard> {
+        let w = self.public_wireguard(index, end)?;
+        self.check_public_wireguard(&w.device, index)?;
+        Ok(w)
+    }
+    /// Whether this link is the one this plan names as its WireGuard device.
+    /// An observer adopts a link only if its own sockets' plan claims it.
+    pub(crate) fn owns_wireguard_link(&self, l: &Link) -> bool {
+        l.index != 0
+            && l.kind == "wireguard"
+            && l.name == self.plan.wireguard_name()
+            && l.alias == self.plan.alias
+    }
+    /// This exact link, unchanged. Observation brackets its device query with
+    /// two of these: an index reuse, a rename, an administrative up/down flip
+    /// or any other LINK-visible change between them is drift, never a sample
+    /// the parent may accept. Readiness stays `Plan::audit`'s judgement, so no
+    /// `up` state is required here.
+    pub(crate) fn same_link(&mut self, expected: &Link, end: Instant) -> Result<Link> {
+        let l = self
+            .links(end)?
+            .into_iter()
+            .find(|l| l.index == expected.index)
+            .ok_or(Error::Absent)?;
+        if &l != expected
+            || l.kind != "wireguard"
+            || l.name != self.plan.wireguard_name()
+            || l.alias != self.plan.alias
+        {
+            return Err(Error::Drifted);
+        }
+        Ok(l)
     }
     /// Move only a verified DOWN WG device. Its UDP socket birth namespace is
     /// preserved by the kernel. Target provenance remains the caller's duty.
@@ -1330,6 +1542,83 @@ impl RouteObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A real host's routes carry RTA_METRICS: dhcpcd writes `mtu 1500` and an
+    /// IPv6 RA writes `mtu`/`hoplimit`. They must parse, must be part of the
+    /// route identity so an MTU change is drift, and an entry this build cannot
+    /// type must still fail closed.
+    #[test]
+    fn typed_route_metrics_are_identity_and_untyped_entries_fail_closed() {
+        use netlink_packet_core::{DefaultNla, NlaBuffer, Parseable};
+        use netlink_packet_route::route::{RouteAttribute as R, RouteMetric as M};
+        let host_route = |metrics: Vec<M>| {
+            let mut m = RouteMessage::default();
+            m.header.address_family = AddressFamily::Inet;
+            m.attributes.extend([R::Oif(2), R::Metrics(metrics)]);
+            project::route(m)
+        };
+        let plain = host_route(vec![]).unwrap();
+        assert!(plain.metrics.is_empty());
+        assert_eq!(plain.metrics.mtu(), None);
+        // dhcpcd: `mtu 1500`, kernel-ordered after the lock bitmask.
+        let dhcpcd = host_route(vec![M::Lock(0x4), M::Mtu(1500)]).unwrap();
+        assert_eq!(dhcpcd.metrics.mtu(), Some(1500));
+        assert_eq!(dhcpcd.metrics.lock(), Some(4));
+        assert_eq!(dhcpcd.metrics.entries(), [(1, 4), (2, 1500)]);
+        // IPv6 RA: mtu/hoplimit/advmss, delivered in any attribute order.
+        let ra = host_route(vec![M::Hoplimit(64), M::Mtu(1492), M::Advmss(1432)]).unwrap();
+        assert_eq!(
+            (ra.metrics.mtu(), ra.metrics.hoplimit(), ra.metrics.advmss()),
+            (Some(1492), Some(64), Some(1432))
+        );
+        assert_eq!(
+            ra.metrics,
+            host_route(vec![M::Advmss(1432), M::Mtu(1492), M::Hoplimit(64)])
+                .unwrap()
+                .metrics
+        );
+        // Identity: only the MTU differs, and that is exactly a drift.
+        assert_ne!(
+            dhcpcd,
+            host_route(vec![M::Lock(0x4), M::Mtu(1400)]).unwrap()
+        );
+        assert_ne!(dhcpcd.metrics, plain.metrics);
+        let one = std::slice::from_ref(&dhcpcd);
+        assert!(crate::audit::same(one, one));
+        assert!(!crate::audit::same(one, std::slice::from_ref(&plain)));
+        // An unknown RTAX kind is refused, not retained as opaque bytes.
+        let unknown =
+            DefaultNla::parse(&NlaBuffer::new_checked(&[8, 0, 99, 0, 1, 0, 0, 0][..]).unwrap())
+                .unwrap();
+        assert_eq!(
+            host_route(vec![M::Other(unknown)]),
+            Err(Error::UnsupportedRouteMetric(99))
+        );
+        // Duplicates, oversized sets and out-of-range declared kinds fail too.
+        assert_eq!(
+            host_route(vec![M::Mtu(1500), M::Mtu(1400)]),
+            Err(Error::Malformed)
+        );
+        assert_eq!(
+            RouteMetrics::new(vec![(0, 1)]),
+            Err(Error::UnsupportedRouteMetric(0))
+        );
+        assert_eq!(
+            RouteMetrics::new(vec![(18, 1)]),
+            Err(Error::UnsupportedRouteMetric(18))
+        );
+        assert_eq!(
+            RouteMetrics::new((1..=18).map(|k| (k, 1)).collect()),
+            Err(Error::Oversized)
+        );
+        // The declared JSON form gets the same closed validation as a reply.
+        let encoded = serde_json::to_vec(&ra.metrics).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<RouteMetrics>(&encoded).unwrap(),
+            ra.metrics
+        );
+        assert!(serde_json::from_slice::<RouteMetrics>(b"[[99,1]]").is_err());
+        assert!(serde_json::from_slice::<RouteMetrics>(b"[[2,1],[2,2]]").is_err());
+    }
     #[test]
     fn full_host_read_rejects_another_observer_then_completes_original_seven_dumps() {
         let mut original = RouteObserver::open().unwrap();

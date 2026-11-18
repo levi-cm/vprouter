@@ -635,7 +635,7 @@ mod tests {
             supervised: true,
             exits: vec![crate::status_document::ExitStatus::unknown(
                 "primary".into(),
-                "mullvad-debdev-exit-de-fra-wg-404".into(),
+                Some("mullvad-debdev-exit-de-fra-wg-404".into()),
                 crate::config::ExitMode::Mullvad,
                 true,
             )],

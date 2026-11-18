@@ -170,7 +170,11 @@ pub struct ExitStatus {
     pub exit_id: String,
     /// The derived display name (`mullvad-<site>-exit-<server>` or
     /// `unsafe-direct-host-ip-<site>-exit`), which is public by contract.
-    pub display_name: String,
+    ///
+    /// A publisher always knows it. It is `None` only in a row the reader
+    /// minted itself, because the public configuration does not currently
+    /// expose the derived hostnames (see the WP-I report).
+    pub display_name: Option<String>,
     pub mode: ExitMode,
     pub enabled: bool,
     pub exposure: Exposure,
@@ -188,7 +192,12 @@ pub struct ExitStatus {
 }
 impl ExitStatus {
     /// An honest all-unknown row for one configured exit.
-    pub fn unknown(exit_id: String, display_name: String, mode: ExitMode, enabled: bool) -> Self {
+    pub fn unknown(
+        exit_id: String,
+        display_name: Option<String>,
+        mode: ExitMode,
+        enabled: bool,
+    ) -> Self {
         Self {
             exit_id,
             display_name,
@@ -236,7 +245,9 @@ impl ExitStatus {
     }
     fn validate(&self, boot_seconds: f64) -> Result<()> {
         label(&self.exit_id, 32)?;
-        label(&self.display_name, 63)?;
+        if let Some(display_name) = &self.display_name {
+            label(display_name, 63)?;
+        }
         if (self.mode == ExitMode::Direct) != (self.exposure == Exposure::DirectExposed) {
             return Err(err(Reason::InvalidEvidence));
         }
@@ -554,7 +565,7 @@ mod tests {
     fn exit(id: &str, enabled: bool) -> ExitStatus {
         ExitStatus {
             exit_id: id.into(),
-            display_name: "mullvad-debdev-exit-de-fra-wg-404".into(),
+            display_name: Some("mullvad-debdev-exit-de-fra-wg-404".into()),
             mode: ExitMode::Mullvad,
             enabled,
             exposure: Exposure::ProtectedVerified,
@@ -693,7 +704,7 @@ mod tests {
             ),
             (
                 "display_name_label",
-                Box::new(|d| d.exits[0].display_name = "-bad".into()),
+                Box::new(|d| d.exits[0].display_name = Some("-bad".into())),
             ),
             (
                 "direct_reported_protected",
@@ -815,7 +826,7 @@ mod tests {
     fn absence_is_reported_honestly() {
         let rows = vec![ExitStatus::unknown(
             "primary".into(),
-            "mullvad-debdev-exit-de-fra-wg-404".into(),
+            Some("mullvad-debdev-exit-de-fra-wg-404".into()),
             ExitMode::Mullvad,
             true,
         )];
@@ -832,7 +843,7 @@ mod tests {
     fn direct_exit_is_always_reported_exposed() {
         let row = ExitStatus::unknown(
             "d".into(),
-            "unsafe-direct-host-ip-s-exit".into(),
+            Some("unsafe-direct-host-ip-s-exit".into()),
             ExitMode::Direct,
             true,
         );

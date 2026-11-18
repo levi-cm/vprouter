@@ -160,7 +160,10 @@ impl ReviewedBundle {
         self.verify(current.as_fd(), role)?;
         pair.finish()
     }
-    #[cfg(test)]
+    /// The reviewed gateway pid 1 (`spec::WORKER`). The staging producer and
+    /// the image pin both bind the staged artifact to these exact bytes, so
+    /// this is not test-only authority: it is the digest the gateway image is
+    /// required to carry.
     pub fn init(&self) -> Result<(&str, u64)> {
         let e = self.entry(Role::GatewayInit)?;
         Ok((&e.sha256, e.bytes))

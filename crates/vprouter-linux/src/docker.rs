@@ -1,9 +1,12 @@
-//! GET-only Docker API. External response data is projected through typed fields.
+//! Docker API client. Reads are GET-only; the sole write verbs are the four
+//! container lifecycle calls in `lifecycle`, which take one closed typed
+//! request each. External response data is projected through typed fields.
 pub mod fixed;
 mod host_config;
 mod http;
 #[cfg(test)]
 mod http_tests;
+pub mod lifecycle;
 mod managed_json;
 mod managed_value;
 mod transport;

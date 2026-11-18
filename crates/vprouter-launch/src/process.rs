@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 use super::{
     Error, Result,
+    evidence::{DockerCgroupLayout, TUN_MAJOR, TUN_MINOR, TUN_PATH},
     spec::{LIMIT, LaunchSpec, StagingEvidence, WORKER, safe_absolute},
 };
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{self, FileType, Mode, OFlags, ResolveFlags, fstat, fstatfs, open, openat, openat2},
+    io::Errno,
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use sha2::{Digest, Sha256};
@@ -193,18 +195,149 @@ enum HostRole {
     Setup,
     Guard,
 }
+/// The host LSM state of this process (P55 3.5, runtime-plan.md 1 "LSM"). It
+/// is minted only by `LsmAttr::classify` from an exact `attr/current` read;
+/// there is no constructor a caller can use to assert a state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LsmAttr {
+    /// `attr/current` reads back exactly "unconfined": an attr-managing LSM
+    /// (apparmor/selinux/smack/tomoyo) is active and this task is outside it.
+    Unconfined,
+    /// `attr/current` fails with exactly EINVAL *and* every module listed in
+    /// `/sys/kernel/security/lsm` is one that does not manage that attribute.
+    NoAttrLsm,
+}
+/// `attr/current` observation. A failure other than EINVAL is never one of
+/// these: it stays an `Err` and the host is refused.
+enum AttrCurrent {
+    Text(String),
+    Einval,
+}
+const SECURITYFS: &str = "/sys/kernel/security";
+/// Modules that never manage `attr/current`. The list is an allowlist: an
+/// unknown module refuses rather than being assumed harmless.
+const NO_ATTR_LSMS: [&str; 10] = [
+    "bpf",
+    "capability",
+    "evm",
+    "ima",
+    "integrity",
+    "landlock",
+    "loadpin",
+    "lockdown",
+    "safesetid",
+    "yama",
+];
+/// Read `/proc/self/attr/current`, distinguishing EINVAL ("no LSM implements
+/// this attribute") from every other error. The generic `read_at` cannot do
+/// this: it collapses all failures into `ProcessUnavailable`.
+fn attr_current(proc: impl AsFd) -> Result<AttrCurrent> {
+    let file = match openat(proc, "attr/current", RD, Mode::empty()) {
+        Ok(file) => file,
+        Err(Errno::INVAL) => return Ok(AttrCurrent::Einval),
+        Err(_) => return Err(Error::UnsupportedPlatform),
+    };
+    let mut bytes = Vec::new();
+    if let Err(error) = File::from(file)
+        .take(LSM_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        if error.raw_os_error() == Some(Errno::INVAL.raw_os_error()) {
+            return Ok(AttrCurrent::Einval);
+        }
+        return Err(Error::UnsupportedPlatform);
+    }
+    if bytes.len() > LSM_LIMIT {
+        return Err(Error::TooLarge);
+    }
+    String::from_utf8(bytes)
+        .map(AttrCurrent::Text)
+        .map_err(|_| Error::UnsupportedPlatform)
+}
+const LSM_LIMIT: usize = 256;
+/// Every module of a comma-separated `/sys/kernel/security/lsm` list must be
+/// an allowlisted non-attr module. An empty list, a duplicate, surrounding
+/// whitespace inside an entry or any unknown name all refuse.
+fn no_attr_lsm_list(list: &str) -> bool {
+    let modules: Vec<&str> = list.trim().split(',').collect();
+    !modules.is_empty()
+        && modules.iter().all(|module| {
+            NO_ATTR_LSMS.contains(module)
+                && modules.iter().filter(|other| *other == module).count() == 1
+        })
+}
+impl LsmAttr {
+    fn classify(attr: &AttrCurrent, lsm_list: Option<&str>) -> Result<Self> {
+        match attr {
+            AttrCurrent::Text(text) if text.trim() == "unconfined" => Ok(Self::Unconfined),
+            // A confined domain ("docker-default (enforce)"), an empty read or
+            // any other label is refused exactly as before.
+            AttrCurrent::Text(_) => Err(Error::UnsupportedPlatform),
+            // Unreadable securityfs is not evidence of absence.
+            AttrCurrent::Einval => match lsm_list {
+                Some(list) if no_attr_lsm_list(list) => Ok(Self::NoAttrLsm),
+                _ => Err(Error::UnsupportedPlatform),
+            },
+        }
+    }
+}
+/// Host LSM admission for one `/proc/<pid>` directory.
+fn lsm_attr(proc: impl AsFd) -> Result<LsmAttr> {
+    let attr = attr_current(proc)?;
+    let list = match attr {
+        AttrCurrent::Text(_) => None,
+        AttrCurrent::Einval => Some(securityfs_lsm_list()?),
+    };
+    LsmAttr::classify(&attr, list.as_deref())
+}
+fn securityfs_lsm_list() -> Result<String> {
+    let dir = open(SECURITYFS, DIR, Mode::empty()).map_err(|_| Error::UnsupportedPlatform)?;
+    read_at(&dir, "lsm", LSM_LIMIT).map_err(|_| Error::UnsupportedPlatform)
+}
+/// `/dev/net/tun` must be exactly the char device 10:200 before any container
+/// may carry it (`DeviceAllowance::TunOnly`). Read-only: nothing is created.
+// integration (WP-C): called when the allowance widens to `TunOnly`.
+#[allow(dead_code)]
+pub(super) fn tun_device_identity() -> Result<()> {
+    device_identity(TUN_PATH, TUN_MAJOR, TUN_MINOR)
+}
+#[allow(dead_code)]
+fn device_identity(path: &str, major: u32, minor: u32) -> Result<()> {
+    let st = fs::statat(fs::CWD, path, fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| Error::UnsupportedPlatform)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::CharacterDevice
+        || fs::major(st.st_rdev) != major
+        || fs::minor(st.st_rdev) != minor
+    {
+        return Err(Error::UnsupportedPlatform);
+    }
+    Ok(())
+}
 #[cfg(test)]
 fn host_credentials(status: &str, uid_map: &str, gid_map: &str, lsm: &str) -> Result<()> {
-    role_credentials(status, uid_map, gid_map, lsm, HostRole::Setup)
+    // The string is classified exactly as a real `attr/current` read would be.
+    role_credentials(
+        status,
+        uid_map,
+        gid_map,
+        LsmAttr::classify(&AttrCurrent::Text(lsm.to_owned()), None)?,
+        HostRole::Setup,
+    )
 }
 fn role_credentials(
     status: &str,
     uid_map: &str,
     gid_map: &str,
-    lsm: &str,
+    lsm: LsmAttr,
     role: HostRole,
 ) -> Result<()> {
-    if !initial_map(uid_map) || !initial_map(gid_map) || lsm.trim() != "unconfined" {
+    match lsm {
+        // Both admitted states are unconfined by construction; no other value
+        // of this type exists, so there is nothing further to check here.
+        LsmAttr::Unconfined | LsmAttr::NoAttrLsm => {}
+    }
+    if !initial_map(uid_map) || !initial_map(gid_map) {
         return Err(Error::UnsupportedPlatform);
     }
     let field = |name: &str| {
@@ -273,24 +406,35 @@ fn role_preflight(role: HostRole) -> Result<()> {
         &read_at(&proc, "status", 65536)?,
         &read_at(&proc, "uid_map", 4096)?,
         &read_at(&proc, "gid_map", 4096)?,
-        &read_at(&proc, "attr/current", 256)?,
+        lsm_attr(&proc)?,
         role,
     )?;
     let hierarchy =
         open("/sys/fs/cgroup", DIR, Mode::empty()).map_err(|_| Error::UnsupportedPlatform)?;
     fs_type(hierarchy, CGROUP2)
 }
-pub(super) fn cgroup_path(s: &str, id: &str) -> Result<String> {
+/// The one exact `/proc/<pid>/cgroup` line a container may have under one
+/// explicitly admitted Docker cgroup v2 layout. The layout is evidence from
+/// the daemon projection (`evidence::platform`), never inferred from this line.
+pub(super) fn cgroup_path_in(s: &str, id: &str, layout: DockerCgroupLayout) -> Result<String> {
     let path = s
         .strip_suffix('\n')
         .unwrap_or(s)
         .strip_prefix("0::")
         .ok_or(Error::CgroupMismatch)?;
-    // One exact, explicitly supported Docker systemd cgroup v2 layout.
-    if path != format!("/system.slice/docker-{id}.scope") {
+    if path != layout.path(id) {
         return Err(Error::CgroupMismatch);
     }
     Ok(path.to_owned())
+}
+// integration (WP-H/lib.rs, WP-E/kernel/docker_query.rs): callers that already
+// hold the daemon projection must pass its layout to `cgroup_path_in` /
+// `PinnedProcess::open_in`. This wrapper keeps the systemd-driver layout that
+// is the only one those callers can attest today; it never guesses a layout.
+// Layout-free wrapper for callers and tests that carry no layout yet.
+#[allow(dead_code)]
+pub(super) fn cgroup_path(s: &str, id: &str) -> Result<String> {
+    cgroup_path_in(s, id, DockerCgroupLayout::SystemdScope)
 }
 #[derive(Clone, Copy)]
 struct MountId {
@@ -381,16 +525,34 @@ pub(super) struct PinnedProcess {
     artifact_identity: Identity,
     pid: u32,
     started_at: String,
+    layout: DockerCgroupLayout,
 }
 impl PinnedProcess {
+    // integration (WP-H/lib.rs): `open` / `open_query` keep the systemd-driver
+    // layout; pass the layout from `evidence::platform` to `open_in` /
+    // `open_query_in` to pin a container under the cgroupfs driver.
     pub(super) fn open(
         spec: &LaunchSpec,
         stage: &StagingEvidence,
         c: &LaunchContainer,
     ) -> Result<Self> {
-        Self::open_pid(spec, stage, c.state.pid, &c.state.started_at)
+        Self::open_in(spec, stage, c, DockerCgroupLayout::SystemdScope)
+    }
+    pub(super) fn open_in(
+        spec: &LaunchSpec,
+        stage: &StagingEvidence,
+        c: &LaunchContainer,
+        layout: DockerCgroupLayout,
+    ) -> Result<Self> {
+        Self::open_pid(spec, stage, c.state.pid, &c.state.started_at, layout)
     }
     pub(super) fn open_query(query: &super::kernel::docker_query::Accepted) -> Result<Self> {
+        Self::open_query_in(query, DockerCgroupLayout::SystemdScope)
+    }
+    pub(super) fn open_query_in(
+        query: &super::kernel::docker_query::Accepted,
+        layout: DockerCgroupLayout,
+    ) -> Result<Self> {
         query.require()?;
         let request = query.request();
         let pinned = Self::open_pid(
@@ -398,6 +560,7 @@ impl PinnedProcess {
             &request.staging,
             query.facts().pid,
             &request.spec.started_at,
+            layout,
         )?;
         query.require()?;
         Ok(pinned)
@@ -407,6 +570,7 @@ impl PinnedProcess {
         stage: &StagingEvidence,
         pid: u32,
         started_at: &str,
+        layout: DockerCgroupLayout,
     ) -> Result<Self> {
         if pid <= 1 || pid > i32::MAX as u32 || started_at != spec.started_at {
             return Err(Error::ProcessChanged);
@@ -476,7 +640,7 @@ impl PinnedProcess {
         if fs::major(cgst.dev) != mounted.major || fs::minor(cgst.dev) != mounted.minor {
             return Err(Error::CgroupMismatch);
         }
-        let cgpath = cgroup_path(&read_at(&proc, "cgroup", 4096)?, &spec.container_id)?;
+        let cgpath = cgroup_path_in(&read_at(&proc, "cgroup", 4096)?, &spec.container_id, layout)?;
         let cgroup = openat2(
             &cgroup_root,
             &cgpath[1..],
@@ -520,6 +684,7 @@ impl PinnedProcess {
             artifact_identity,
             pid,
             started_at: started_at.to_owned(),
+            layout,
         };
         let mut fds = vec![
             pinned.proc.as_fd(),
@@ -587,7 +752,7 @@ impl PinnedProcess {
             .map_err(|_| Error::DescriptorDuplicate)?;
         let system = openat2(
             &root,
-            "system.slice",
+            self.layout.parent(),
             DIR,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
@@ -611,7 +776,13 @@ impl PinnedProcess {
         check_directory(system)?;
         fs_type(root, CGROUP2)?;
         fs_type(system, CGROUP2)?;
-        verify_producer_links(root, system, self.cgroup.as_fd(), &spec.container_id)?;
+        verify_producer_links(
+            root,
+            system,
+            self.cgroup.as_fd(),
+            &spec.container_id,
+            self.layout,
+        )?;
         self.revalidate(spec, stage)
     }
     pub(super) fn launch_fds(&self) -> super::kernel::ContainerFds<'_> {
@@ -649,8 +820,12 @@ impl PinnedProcess {
         membership(&self.cgroup, pid).map_err(|_| Error::PlacementFailed)?;
         let dir =
             open(format!("/proc/{pid}"), DIR, Mode::empty()).map_err(|_| Error::PlacementFailed)?;
-        cgroup_path(&read_at(&dir, "cgroup", 4096)?, &spec.container_id)
-            .map_err(|_| Error::PlacementFailed)?;
+        cgroup_path_in(
+            &read_at(&dir, "cgroup", 4096)?,
+            &spec.container_id,
+            self.layout,
+        )
+        .map_err(|_| Error::PlacementFailed)?;
         alive(&self.pidfd)
     }
     pub(super) fn bind_container(&self, c: &LaunchContainer) -> Result<()> {
@@ -686,7 +861,11 @@ impl PinnedProcess {
             &read_at(&self.proc, "mountinfo", 1024 * 1024)?,
             self.root_identity,
         )?;
-        cgroup_path(&read_at(&self.proc, "cgroup", 4096)?, &s.container_id)?;
+        cgroup_path_in(
+            &read_at(&self.proc, "cgroup", 4096)?,
+            &s.container_id,
+            self.layout,
+        )?;
         if !same_cgroup_identity(self.cgroup_identity, identity(&self.cgroup)?)
             || identity(&self.cgroup_root)?.dev != self.cgroup_identity.dev
         {
@@ -875,11 +1054,12 @@ fn verify_producer_links(
     system: std::os::fd::BorrowedFd<'_>,
     scope: std::os::fd::BorrowedFd<'_>,
     container: &str,
+    layout: DockerCgroupLayout,
 ) -> Result<()> {
     for (parent, name, expected) in [
         (system, "..".to_owned(), root),
-        (root, "system.slice".to_owned(), system),
-        (system, format!("docker-{container}.scope"), scope),
+        (root, layout.parent().to_owned(), system),
+        (system, layout.leaf(container), scope),
     ] {
         let at = fs::statat(parent, &name, fs::AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| Error::CgroupMismatch)?;
@@ -896,6 +1076,8 @@ fn verify_producer_links(
 #[cfg(test)]
 mod descriptor_tests {
     use super::*;
+    const SYSTEMD: DockerCgroupLayout = DockerCgroupLayout::SystemdScope;
+    const CGROUPFS: DockerCgroupLayout = DockerCgroupLayout::Cgroupfs;
     use std::{fs, os::unix::fs::PermissionsExt};
     #[test]
     fn original_ancestry_uses_internal_parent_and_refuses_foreign_or_replaced_edges() {
@@ -921,50 +1103,100 @@ mod descriptor_tests {
         let group = std::fs::File::open(scope_path.join("health")).unwrap();
         let external = std::fs::File::open(path.parent().unwrap()).unwrap();
         assert!(!same_object(&root, &external).unwrap());
-        verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container).unwrap();
+        verify_producer_links(
+            root.as_fd(),
+            system.as_fd(),
+            scope.as_fd(),
+            &container,
+            SYSTEMD,
+        )
+        .unwrap();
         for (r, s, c) in [
             (external.as_fd(), system.as_fd(), scope.as_fd()),
             (root.as_fd(), scope.as_fd(), scope.as_fd()),
             (root.as_fd(), system.as_fd(), group.as_fd()),
         ] {
             assert_eq!(
-                verify_producer_links(r, s, c, &container),
+                verify_producer_links(r, s, c, &container, SYSTEMD),
                 Err(Error::CgroupMismatch)
             );
         }
         std::fs::rename(&scope_path, system_path.join("old.scope")).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
         std::fs::create_dir(&scope_path).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
         std::fs::remove_dir(&scope_path).unwrap();
         std::os::unix::fs::symlink("old.scope", &scope_path).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
         std::fs::remove_file(&scope_path).unwrap();
         std::fs::rename(system_path.join("old.scope"), &scope_path).unwrap();
-        verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container).unwrap();
+        verify_producer_links(
+            root.as_fd(),
+            system.as_fd(),
+            scope.as_fd(),
+            &container,
+            SYSTEMD,
+        )
+        .unwrap();
         std::fs::rename(&system_path, path.join("old.slice")).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
         std::fs::create_dir(&system_path).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
         std::fs::remove_dir(&system_path).unwrap();
         std::os::unix::fs::symlink("old.slice", &system_path).unwrap();
         assert_eq!(
-            verify_producer_links(root.as_fd(), system.as_fd(), scope.as_fd(), &container),
+            verify_producer_links(
+                root.as_fd(),
+                system.as_fd(),
+                scope.as_fd(),
+                &container,
+                SYSTEMD
+            ),
             Err(Error::CgroupMismatch)
         );
     }
@@ -1002,7 +1234,7 @@ mod descriptor_tests {
                 &status,
                 "0 0 4294967295",
                 "0 0 4294967295",
-                "unconfined",
+                LsmAttr::Unconfined,
                 HostRole::Guard
             )
             .is_ok()
@@ -1015,7 +1247,7 @@ mod descriptor_tests {
                 &status.replace("NoNewPrivs: 1", "NoNewPrivs: 0"),
                 "0 0 4294967295",
                 "0 0 4294967295",
-                "unconfined",
+                LsmAttr::Unconfined,
                 HostRole::Guard
             )
             .is_err()
@@ -1030,7 +1262,7 @@ mod descriptor_tests {
                     &changed,
                     "0 0 4294967295",
                     "0 0 4294967295",
-                    "unconfined",
+                    LsmAttr::Unconfined,
                     HostRole::Guard
                 )
                 .is_err()
@@ -1189,5 +1421,260 @@ mod descriptor_tests {
         assert!(root_mount(&(good.to_owned() + good), root).is_err());
         assert!(cgroup_mount("2 1 0:24 / /sys/fs/cgroup ro - cgroup2 cgroup rw\n").is_ok());
         assert!(cgroup_mount("2 1 0:24 /foreign /sys/fs/cgroup ro - cgroup2 cgroup rw\n").is_err());
+    }
+
+    #[test]
+    fn the_cgroup_path_matches_exactly_one_layout_and_nothing_adjacent() {
+        let id = "a".repeat(64);
+        let systemd = format!("0::/system.slice/docker-{id}.scope\n");
+        let cgroupfs = format!("0::/docker/{id}\n");
+        assert_eq!(
+            cgroup_path_in(&systemd, &id, SYSTEMD),
+            Ok(format!("/system.slice/docker-{id}.scope"))
+        );
+        assert_eq!(
+            cgroup_path_in(&cgroupfs, &id, CGROUPFS),
+            Ok(format!("/docker/{id}"))
+        );
+        // Each layout refuses the other's path: a cgroupfs placement can never
+        // be admitted by a systemd-driver projection, or the other way round.
+        assert_eq!(
+            cgroup_path_in(&cgroupfs, &id, SYSTEMD),
+            Err(Error::CgroupMismatch)
+        );
+        assert_eq!(
+            cgroup_path_in(&systemd, &id, CGROUPFS),
+            Err(Error::CgroupMismatch)
+        );
+        // The layout-free wrapper keeps exactly the systemd-driver layout.
+        assert_eq!(
+            cgroup_path(&systemd, &id),
+            Ok(format!("/system.slice/docker-{id}.scope"))
+        );
+        assert_eq!(cgroup_path(&cgroupfs, &id), Err(Error::CgroupMismatch));
+        for line in [
+            format!("0::/docker/{id}/x\n"),
+            format!("0::/docker/{id}x\n"),
+            format!("0::/docker/x{id}\n"),
+            format!("0::/docker-{id}\n"),
+            format!("0::/docker//{id}\n"),
+            format!("0::/sub/docker/{id}\n"),
+            format!("0::/user.slice/docker/{id}\n"),
+            format!("0::/docker/{id} \n"),
+            format!("0::/docker/{id}\n0::/docker/{id}\n"),
+            format!("1::/docker/{id}\n"),
+            format!("0:cpu:/docker/{id}\n"),
+            format!("/docker/{id}\n"),
+            format!("0::/docker/{}\n", "b".repeat(64)),
+            format!("0::docker/{id}\n"),
+            "0::/docker\n".to_owned(),
+            "0::/\n".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                cgroup_path_in(&line, &id, CGROUPFS),
+                Err(Error::CgroupMismatch),
+                "{line:?}"
+            );
+        }
+    }
+    #[test]
+    fn producer_links_follow_the_admitted_layout_and_not_a_fixed_slice() {
+        // Same borrowed-edge core as the systemd ancestry test, under the
+        // cgroupfs driver's /docker/<id> leaf.
+        let path =
+            std::env::temp_dir().join(format!("vprouter-cgroupfs-ancestry-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _remove = Remove(path.clone());
+        let container = "c".repeat(64);
+        let parent_path = path.join("docker");
+        let leaf_path = parent_path.join(&container);
+        std::fs::create_dir_all(leaf_path.join("health")).unwrap();
+        let root = std::fs::File::open(&path).unwrap();
+        let parent = std::fs::File::open(&parent_path).unwrap();
+        let leaf = std::fs::File::open(&leaf_path).unwrap();
+        let group = std::fs::File::open(leaf_path.join("health")).unwrap();
+        verify_producer_links(
+            root.as_fd(),
+            parent.as_fd(),
+            leaf.as_fd(),
+            &container,
+            CGROUPFS,
+        )
+        .unwrap();
+        // The systemd layout cannot be satisfied by this tree at all.
+        assert_eq!(
+            verify_producer_links(
+                root.as_fd(),
+                parent.as_fd(),
+                leaf.as_fd(),
+                &container,
+                SYSTEMD
+            ),
+            Err(Error::CgroupMismatch)
+        );
+        for (r, s, c) in [
+            (root.as_fd(), leaf.as_fd(), leaf.as_fd()),
+            (root.as_fd(), parent.as_fd(), group.as_fd()),
+            (parent.as_fd(), parent.as_fd(), leaf.as_fd()),
+        ] {
+            assert_eq!(
+                verify_producer_links(r, s, c, &container, CGROUPFS),
+                Err(Error::CgroupMismatch)
+            );
+        }
+        // A replaced leaf with the same name is a different object.
+        std::fs::rename(&leaf_path, parent_path.join("old")).unwrap();
+        std::fs::create_dir(&leaf_path).unwrap();
+        assert_eq!(
+            verify_producer_links(
+                root.as_fd(),
+                parent.as_fd(),
+                leaf.as_fd(),
+                &container,
+                CGROUPFS
+            ),
+            Err(Error::CgroupMismatch)
+        );
+        std::fs::remove_dir(&leaf_path).unwrap();
+        std::os::unix::fs::symlink("old", &leaf_path).unwrap();
+        assert_eq!(
+            verify_producer_links(
+                root.as_fd(),
+                parent.as_fd(),
+                leaf.as_fd(),
+                &container,
+                CGROUPFS
+            ),
+            Err(Error::CgroupMismatch)
+        );
+    }
+    #[test]
+    fn lsm_admission_accepts_only_unconfined_or_an_allowlisted_module_list() {
+        let text = |s: &str| AttrCurrent::Text(s.to_owned());
+        assert_eq!(
+            LsmAttr::classify(&text("unconfined\n"), None),
+            Ok(LsmAttr::Unconfined)
+        );
+        assert_eq!(
+            LsmAttr::classify(&text("unconfined"), Some("apparmor")),
+            Ok(LsmAttr::Unconfined)
+        );
+        for label in [
+            "docker-default (enforce)",
+            "",
+            "\n",
+            "unconfined (complain)",
+            "unconfined unconfined",
+            "system_u:system_r:unconfined_t:s0",
+        ] {
+            assert_eq!(
+                LsmAttr::classify(&text(label), None),
+                Err(Error::UnsupportedPlatform),
+                "{label:?}"
+            );
+        }
+        // EINVAL with an unreadable securityfs is not evidence of absence.
+        assert_eq!(
+            LsmAttr::classify(&AttrCurrent::Einval, None),
+            Err(Error::UnsupportedPlatform)
+        );
+        for list in [
+            "capability,landlock,lockdown,yama,bpf",
+            "capability\n",
+            "lockdown,capability,landlock,yama,bpf,integrity,ima,evm,safesetid,loadpin",
+        ] {
+            assert_eq!(
+                LsmAttr::classify(&AttrCurrent::Einval, Some(list)),
+                Ok(LsmAttr::NoAttrLsm),
+                "{list:?}"
+            );
+        }
+        for list in [
+            "apparmor",
+            "capability,apparmor",
+            "selinux,capability",
+            "smack",
+            "tomoyo,yama",
+            "",
+            ",",
+            "yama,yama",
+            "capability, yama",
+            "YAMA",
+            "landlock2",
+            "capability,",
+        ] {
+            assert_eq!(
+                LsmAttr::classify(&AttrCurrent::Einval, Some(list)),
+                Err(Error::UnsupportedPlatform),
+                "{list:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(LsmAttr::NoAttrLsm).unwrap(),
+            serde_json::json!("no_attr_lsm")
+        );
+    }
+    #[test]
+    fn this_host_is_admitted_through_exactly_one_lsm_state() {
+        // Same flags as `role_preflight`: /proc/self is a symlink, so the
+        // NOFOLLOW in `DIR` would refuse it with ENOTDIR.
+        let proc = open(
+            "/proc/self",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        match attr_current(&proc).unwrap() {
+            AttrCurrent::Einval => {
+                let list = securityfs_lsm_list().unwrap();
+                eprintln!("WPB_HOST_LSM no_attr_lsm list={:?}", list.trim());
+                assert!(no_attr_lsm_list(&list), "{list:?}");
+                assert_eq!(lsm_attr(&proc), Ok(LsmAttr::NoAttrLsm));
+            }
+            AttrCurrent::Text(label) => {
+                eprintln!("WPB_HOST_LSM attr_current={:?}", label.trim());
+                // A host with an attr LSM must still read back "unconfined".
+                assert_eq!(label.trim(), "unconfined");
+                assert_eq!(lsm_attr(&proc), Ok(LsmAttr::Unconfined));
+            }
+        }
+    }
+    #[test]
+    fn only_the_exact_char_device_is_admitted_as_the_tun_node() {
+        // /dev/null is char 1:3: the right type, a different device.
+        assert_eq!(device_identity("/dev/null", 1, 3), Ok(()));
+        assert_eq!(
+            device_identity("/dev/null", TUN_MAJOR, TUN_MINOR),
+            Err(Error::UnsupportedPlatform)
+        );
+        assert_eq!(
+            device_identity("/dev/zero", 1, 3),
+            Err(Error::UnsupportedPlatform)
+        );
+        for path in ["/proc/self/status", "/dev", "/dev/vprouter-absent"] {
+            assert_eq!(
+                device_identity(path, 1, 3),
+                Err(Error::UnsupportedPlatform),
+                "{path}"
+            );
+        }
+        // Host probe: if the node exists it must be exactly char 10:200.
+        match fs::metadata(TUN_PATH) {
+            Ok(_) => {
+                eprintln!("WPB_HOST_TUN present");
+                assert_eq!(tun_device_identity(), Ok(()));
+            }
+            Err(_) => {
+                eprintln!("WPB_HOST_TUN absent");
+                assert_eq!(tun_device_identity(), Err(Error::UnsupportedPlatform));
+            }
+        }
     }
 }

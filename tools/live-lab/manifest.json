@@ -1,0 +1,61 @@
+{
+  "schema": "vprlab-live-manifest/1",
+  "void": {
+    "repository": "https://repo-default.voidlinux.org/current",
+    "arch": "x86_64",
+    "kernel_package": "linux6.18",
+    "lock": "tools/live-lab/void-lock.json",
+    "packages": [
+      "base-minimal", "runit-void", "eudev", "linux6.18", "dracut", "kmod", "iproute2",
+      "iputils", "openssh", "bash", "curl", "nftables", "iptables-nft", "docker",
+      "wireguard-tools", "tcpdump", "e2fsprogs", "ca-certificates", "procps-ng",
+      "util-linux", "shadow", "coreutils"
+    ]
+  },
+  "debian": {
+    "pin_source": "docs/rust-v2/lab-image.json",
+    "url": "https://cloud.debian.org/images/cloud/trixie/20261021-2638/debian-13-genericcloud-amd64-20261021-2638.qcow2",
+    "file": "debian-13-genericcloud-amd64-20261021-2638.qcow2",
+    "bytes": 342294528,
+    "sha512": "16e0965312c56feb331049d45d2b1b5778f3f942a33d4300eedbb97527707f2bea87c0006f3e4cc7a25fadbff739c4e235a51fb9bcd1b66fd554f7f8e80ba45c",
+    "sha256": "d3a5c93cc98b34651421e0fa3a37db428f07355a3bc4cf46d6fbeb001f258e90"
+  },
+  "guests": {
+    "r1": {
+      "image": "void",
+      "role": "router (runit + Docker cgroupfs + iptables-nft)",
+      "ssh_port": 22041,
+      "mac": "52:54:00:76:72:01",
+      "vcpus": 2,
+      "memory_mib": 2048,
+      "rootfs_gib": 6,
+      "fs_uuid": "6c0a7e2e-3f4b-4f0e-9a51-7670726c0001",
+      "boot_timeout_s": 180
+    },
+    "r2": {
+      "image": "debian",
+      "role": "router (systemd + Docker systemd driver)",
+      "ssh_port": 22042,
+      "mac": "52:54:00:76:72:02",
+      "vcpus": 2,
+      "memory_mib": 2048,
+      "disk_gib": 12,
+      "boot_timeout_s": 300,
+      "apt": {
+        "snapshot": "20261021T120000Z",
+        "packages": ["docker.io", "nftables", "iptables", "wireguard-tools", "tcpdump", "curl"],
+        "docker_daemon": {"exec-opts": ["native.cgroupdriver=systemd"]}
+      }
+    },
+    "c1": {
+      "image": "debian",
+      "role": "disposable client",
+      "ssh_port": 22043,
+      "mac": "52:54:00:76:72:03",
+      "vcpus": 1,
+      "memory_mib": 768,
+      "disk_gib": 6,
+      "boot_timeout_s": 300
+    }
+  }
+}

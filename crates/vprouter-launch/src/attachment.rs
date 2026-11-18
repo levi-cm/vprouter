@@ -792,6 +792,9 @@ impl QueryKind {
 pub(crate) struct QueryFacts {
     pub(crate) pid: u32,
     pub(crate) security: super::evidence::DaemonSecurity,
+    /// Docker cgroup v2 layout from the same daemon projection as `security`
+    /// (`evidence::platform`). Initial and recheck facts must agree on it.
+    pub(crate) layout: super::evidence::DockerCgroupLayout,
 }
 impl InspectionRequest {
     fn after_mount(

@@ -273,7 +273,12 @@ fn uidmap_cgroup_paths_and_static_elf_are_exact() {
     assert!(!process::initial_map("0 0 4294967295\n1 1 1"));
     let id = "a".repeat(64);
     assert_eq!(
-        process::cgroup_path(&format!("0::/system.slice/docker-{id}.scope\n"), &id).unwrap(),
+        process::cgroup_path_in(
+            &format!("0::/system.slice/docker-{id}.scope\n"),
+            &id,
+            evidence::DockerCgroupLayout::SystemdScope
+        )
+        .unwrap(),
         format!("/system.slice/docker-{id}.scope")
     );
     for p in [
@@ -281,7 +286,9 @@ fn uidmap_cgroup_paths_and_static_elf_are_exact() {
         format!("0::/system.slice/docker-{id}.scope/extra"),
         format!("0::/system.slice/docker-{id}.scope\n1:x:/other"),
     ] {
-        assert!(process::cgroup_path(&p, &id).is_err());
+        assert!(
+            process::cgroup_path_in(&p, &id, evidence::DockerCgroupLayout::SystemdScope).is_err()
+        );
     }
     let mut b = vec![0; 120];
     b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

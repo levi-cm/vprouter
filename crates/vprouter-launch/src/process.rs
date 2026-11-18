@@ -427,15 +427,6 @@ pub(super) fn cgroup_path_in(s: &str, id: &str, layout: DockerCgroupLayout) -> R
     }
     Ok(path.to_owned())
 }
-// integration (WP-H/lib.rs, WP-E/kernel/docker_query.rs): callers that already
-// hold the daemon projection must pass its layout to `cgroup_path_in` /
-// `PinnedProcess::open_in`. This wrapper keeps the systemd-driver layout that
-// is the only one those callers can attest today; it never guesses a layout.
-// Layout-free wrapper for callers and tests that carry no layout yet.
-#[allow(dead_code)]
-pub(super) fn cgroup_path(s: &str, id: &str) -> Result<String> {
-    cgroup_path_in(s, id, DockerCgroupLayout::SystemdScope)
-}
 #[derive(Clone, Copy)]
 struct MountId {
     major: u32,
@@ -528,16 +519,8 @@ pub(super) struct PinnedProcess {
     layout: DockerCgroupLayout,
 }
 impl PinnedProcess {
-    // integration (WP-H/lib.rs): `open` / `open_query` keep the systemd-driver
-    // layout; pass the layout from `evidence::platform` to `open_in` /
-    // `open_query_in` to pin a container under the cgroupfs driver.
-    pub(super) fn open(
-        spec: &LaunchSpec,
-        stage: &StagingEvidence,
-        c: &LaunchContainer,
-    ) -> Result<Self> {
-        Self::open_in(spec, stage, c, DockerCgroupLayout::SystemdScope)
-    }
+    /// Pin the container's pid 1 under the layout read from the same daemon
+    /// projection that admitted it (`evidence::platform`).
     pub(super) fn open_in(
         spec: &LaunchSpec,
         stage: &StagingEvidence,
@@ -546,13 +529,10 @@ impl PinnedProcess {
     ) -> Result<Self> {
         Self::open_pid(spec, stage, c.state.pid, &c.state.started_at, layout)
     }
+    /// Pin the queried container under the layout the query child read from
+    /// the daemon projection (`QueryFacts::layout`); nothing here guesses one.
     pub(super) fn open_query(query: &super::kernel::docker_query::Accepted) -> Result<Self> {
-        Self::open_query_in(query, DockerCgroupLayout::SystemdScope)
-    }
-    pub(super) fn open_query_in(
-        query: &super::kernel::docker_query::Accepted,
-        layout: DockerCgroupLayout,
-    ) -> Result<Self> {
+        let layout = query.facts().layout;
         query.require()?;
         let request = query.request();
         let pinned = Self::open_pid(
@@ -827,6 +807,10 @@ impl PinnedProcess {
         )
         .map_err(|_| Error::PlacementFailed)?;
         alive(&self.pidfd)
+    }
+    /// The Docker cgroup layout this process was pinned under.
+    pub(super) fn layout(&self) -> DockerCgroupLayout {
+        self.layout
     }
     pub(super) fn bind_container(&self, c: &LaunchContainer) -> Result<()> {
         if c.state.pid != self.pid || c.state.started_at != self.started_at {
@@ -1446,12 +1430,6 @@ mod descriptor_tests {
             cgroup_path_in(&systemd, &id, CGROUPFS),
             Err(Error::CgroupMismatch)
         );
-        // The layout-free wrapper keeps exactly the systemd-driver layout.
-        assert_eq!(
-            cgroup_path(&systemd, &id),
-            Ok(format!("/system.slice/docker-{id}.scope"))
-        );
-        assert_eq!(cgroup_path(&cgroupfs, &id), Err(Error::CgroupMismatch));
         for line in [
             format!("0::/docker/{id}/x\n"),
             format!("0::/docker/{id}x\n"),

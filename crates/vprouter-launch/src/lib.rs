@@ -86,7 +86,7 @@ impl Admission {
             .launch_daemon()
             .await
             .map_err(|_| Error::DockerUnavailable)?;
-        let daemon_security = evidence::daemon(&daemon)?;
+        let (daemon_security, layout) = evidence::platform(&daemon)?;
         let image = docker
             .launch_image(&staging.content_id)
             .await
@@ -98,7 +98,7 @@ impl Admission {
             .map_err(|_| Error::DockerUnavailable)?;
         evidence::container(&spec, &staging, &container)?;
         daemon_security.bind_container(&container)?;
-        let process = process::PinnedProcess::open(&spec, &staging, &container)?;
+        let process = process::PinnedProcess::open_in(&spec, &staging, &container, layout)?;
         let admitted = Self {
             process,
             spec,
@@ -118,7 +118,7 @@ impl Admission {
             .launch_daemon()
             .await
             .map_err(|_| Error::DockerUnavailable)?;
-        if evidence::daemon(&daemon)? != self.daemon_security {
+        if evidence::platform(&daemon)? != (self.daemon_security, self.process.layout()) {
             return Err(Error::UnsupportedConfiguration);
         }
 

@@ -129,10 +129,9 @@ pub(crate) fn layout(d: &LaunchDaemon) -> std::result::Result<DockerCgroupLayout
         _ => Err(PlatformRefusal::UnsupportedCgroupDriver),
     }
 }
-// integration (WP-H/lib.rs, WP-E/kernel/docker_query.rs): call `platform` (or
-// `platform_for_manager`) and thread the layout into `PinnedProcess::open_in`
-// / `open_query_in`. This wrapper exists only so callers that cannot yet carry
-// a layout keep compiling; it drops the layout, it never invents one.
+/// Security profile only, for callers that never pin a process (the query
+/// child's readiness probe and the daemon-option tests). Anything that pins a
+/// container uses `platform`/`platform_for_manager` and carries the layout.
 pub(super) fn daemon(d: &LaunchDaemon) -> Result<DaemonSecurity> {
     platform(d).map(|(security, _)| security)
 }

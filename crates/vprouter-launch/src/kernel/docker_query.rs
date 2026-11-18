@@ -722,7 +722,7 @@ fn evaluate(request: &InspectionRequest, sockets: Vec<OwnedFd>) -> Result<QueryF
         vprouter_linux::docker::fixed::Query::new(sockets, request.deadline(), include_image)
             .map_err(|_| Error::DockerUnavailable)?;
     let daemon = query.daemon().map_err(|_| Error::DockerUnavailable)?;
-    let security = super::super::evidence::daemon(&daemon)?;
+    let (security, layout) = super::super::evidence::platform(&daemon)?;
     if include_image {
         let image = query
             .image(&request.staging.content_id)
@@ -743,6 +743,7 @@ fn evaluate(request: &InspectionRequest, sockets: Vec<OwnedFd>) -> Result<QueryF
     let facts = QueryFacts {
         pid: container.state.pid,
         security,
+        layout,
     };
     query.finish().map_err(|_| Error::DockerUnavailable)?;
     request.check_deadline()?;

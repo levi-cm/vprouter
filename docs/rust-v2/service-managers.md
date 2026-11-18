@@ -82,7 +82,7 @@ works in this order:
 3. It returns a 5 s backoff after an abnormal exit.
 4. It exits nonzero when cleanup was not verified.
 
-**ManagerWatchdog** (`runit::arm`, `ManagerWatchdog::{enter_leaf,run}`)
+**ManagerWatchdog** (`runit::feed_pair` in the owner; `ManagerWatchdog::{enter_leaf,adopt,run}` in the spawned watchdog, which receives the feed socket as stdin and pidfd-opens its parent, the owner; `runit::arm` for the in-process form)
 runs as a separate process in the `watchdog` leaf. It holds:
 
 - the owner leaf's `cgroup.kill`, opened at arm time;

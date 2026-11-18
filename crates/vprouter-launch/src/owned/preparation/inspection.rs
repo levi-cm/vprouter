@@ -1103,6 +1103,7 @@ mod movement_history_tests {
             host_link: Vec::new(),
             bootstrap_queries: [None, None, None],
             bootstrap: Vec::new(),
+            activation: None,
         }
     }
     #[test]

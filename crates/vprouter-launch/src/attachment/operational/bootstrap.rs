@@ -585,6 +585,52 @@ impl PendingBootstrap {
         }
     }
 }
+/// Delegating custody accessors for the activation continuation
+/// (P55 §1.3). They grant no new authority: the completed chain stays inside
+/// this one-pointer owner and is retained with it.
+impl BootstrappedOwner {
+    fn native(&self) -> Result<&Native> {
+        let n = self.native.as_deref().ok_or(Error::Interrupted)?;
+        if n.creator != std::process::id() {
+            return Err(Error::OwnershipMismatch);
+        }
+        Ok(n)
+    }
+    fn native_mut(&mut self) -> Result<&mut Native> {
+        let n = self.native.as_deref_mut().ok_or(Error::Interrupted)?;
+        if n.creator != std::process::id() {
+            return Err(Error::OwnershipMismatch);
+        }
+        Ok(n)
+    }
+    pub(super) fn require_complete(&self) -> Result<()> {
+        let n = self.native()?;
+        if let Some(e) = n.failure {
+            return Err(e);
+        }
+        if !matches!(n.step, Step::Complete) || n.completed.len() != 3 {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.input.require_complete()
+    }
+    pub(super) fn service_mut(&mut self) -> Result<&mut Server> {
+        self.require_complete()?;
+        self.native_mut()?.input.service_mut()
+    }
+    pub(super) fn fail(&mut self, e: Error) {
+        if let Some(n) = self.native.as_deref_mut() {
+            n.fail(e);
+        }
+    }
+    pub(super) fn collect(&mut self) {
+        if let Some(n) = self.native.as_deref_mut() {
+            n.collect();
+        }
+    }
+    pub(super) fn reaped(&self) -> bool {
+        self.native.as_deref().is_none_or(Native::reaped)
+    }
+}
 fn retain(mut n: Box<Native>) {
     if n.creator != std::process::id() {
         std::mem::forget(n);

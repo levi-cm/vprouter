@@ -8,6 +8,7 @@
 //! whose descriptors were closed. All C pointers below borrow live fixed strings
 //! or initialized buffers across synchronous syscalls only. No signal handlers
 //! access Rust state: blocked signals are synchronously consumed by PID1.
+pub(crate) mod activation;
 pub(crate) mod bootstrap;
 #[cfg(test)]
 mod capacity_lab;

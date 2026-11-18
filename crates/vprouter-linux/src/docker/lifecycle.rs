@@ -113,6 +113,11 @@ pub struct GatewayCreate {
     exit: LabelValue,
     generation: u64,
     tun: TunDevice,
+    /// Host policy for privileged tests on a shared daemon requires every
+    /// container to carry `vprouter.test=<nonce>`. Only the compiled test
+    /// harness can add a label; the production body stays exactly closed.
+    #[cfg(test)]
+    test_label: Option<(String, String)>,
 }
 impl GatewayCreate {
     pub fn new(
@@ -134,7 +139,14 @@ impl GatewayCreate {
             exit,
             generation,
             tun,
+            #[cfg(test)]
+            test_label: None,
         })
+    }
+    #[cfg(test)]
+    fn with_test_label(mut self, key: &str, value: &str) -> Self {
+        self.test_label = Some((key.to_owned(), value.to_owned()));
+        self
     }
     pub fn name(&self) -> &ContainerName {
         &self.name
@@ -148,12 +160,17 @@ impl GatewayCreate {
     /// Canonical request body. Field-for-field the shape
     /// `vprouter_launch::evidence::container` re-verifies from Docker.
     pub fn body(&self) -> Result<Vec<u8>> {
-        let labels = BTreeMap::from([
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut labels = BTreeMap::from([
             (LABEL_DEPLOYMENT, self.deployment.as_str().to_owned()),
             (LABEL_EXIT, self.exit.as_str().to_owned()),
             (LABEL_GENERATION, self.generation.to_string()),
             (LABEL_ROLE, ROLE_GATEWAY.to_owned()),
         ]);
+        #[cfg(test)]
+        if let Some((key, value)) = &self.test_label {
+            labels.insert(key.as_str(), value.clone());
+        }
         let wire = Create {
             image: self.image.as_str(),
             entrypoint: [ENTRYPOINT],
@@ -315,6 +332,11 @@ pub struct WriteRequest {
     method: &'static str,
     path: String,
     body: Option<Vec<u8>>,
+    /// Seconds the engine itself waits before SIGKILL on a stop, zero for
+    /// every other verb. The reply only arrives after that grace elapses, so
+    /// it is part of this request's time budget rather than slack in the
+    /// transport stage.
+    grace: u8,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Verb {
@@ -341,6 +363,7 @@ impl WriteRequest {
             method: "POST",
             path: format!("{API}/containers/create?name={}", request.name.as_str()),
             body: Some(request.body()?),
+            grace: 0,
         })
     }
     pub fn start(container: &ContainerId) -> Self {
@@ -349,6 +372,7 @@ impl WriteRequest {
             method: "POST",
             path: format!("{API}/containers/{}/start", container.as_str()),
             body: None,
+            grace: 0,
         }
     }
     pub fn stop(container: &ContainerId, seconds: u8) -> Result<Self> {
@@ -360,6 +384,7 @@ impl WriteRequest {
             method: "POST",
             path: format!("{API}/containers/{}/stop?t={seconds}", container.as_str()),
             body: None,
+            grace: seconds,
         })
     }
     /// Volumes are never removed (`v=0`) and a running container is never
@@ -370,6 +395,7 @@ impl WriteRequest {
             method: "DELETE",
             path: format!("{API}/containers/{}?v=0&force=0", container.as_str()),
             body: None,
+            grace: 0,
         }
     }
     pub fn verb(&self) -> Verb {
@@ -377,6 +403,13 @@ impl WriteRequest {
     }
     pub fn accept(&self) -> &'static [u16] {
         self.verb.accept()
+    }
+    /// Per-stage budget for this request. A stop reply is withheld until the
+    /// engine's own grace period has elapsed, so `t=30` with a 3s stage is a
+    /// guaranteed timeout unless the grace is added here. Callers in the
+    /// confined child derive their deadline from the same function.
+    pub fn budget(&self, stage: Duration) -> Duration {
+        stage.saturating_add(Duration::from_secs(self.grace.into()))
     }
     /// Complete request bytes. The path is built from static syntax plus
     /// validated IDs/names only; no response data is ever interpolated.
@@ -429,14 +462,13 @@ impl super::DockerClient {
     }
     async fn write(&self, request: &WriteRequest) -> Result<Vec<u8>> {
         self.version().await?;
-        tokio::time::timeout(Duration::from_secs(9), async {
-            let (_, bytes) = transport::exchange(
-                &self.socket,
-                &request.request()?,
-                self.stage,
-                request.accept(),
-            )
-            .await?;
+        // Two anchored stages inside plus connect; the outer bound stays the
+        // same multiple of the per-stage budget for every verb.
+        let stage = request.budget(self.stage);
+        tokio::time::timeout(stage.saturating_mul(3), async {
+            let (_, bytes) =
+                transport::exchange(&self.socket, &request.request()?, stage, request.accept())
+                    .await?;
             Ok(bytes.to_vec())
         })
         .await
@@ -634,5 +666,87 @@ mod tests {
         ] {
             assert!(WriteRequest::created(&serde_json::to_vec(&bad).unwrap()).is_err());
         }
+    }
+
+    /// Host-gated end-to-end exercise of all four write verbs against the
+    /// shared daemon. Opt-in only: it needs `VPROUTER_HOST_DOCKER_IMAGE`
+    /// (`sha256:<64hex>` of a locally built throwaway image whose entrypoint
+    /// stays alive) and `VPROUTER_HOST_DOCKER_NONCE`. Every container it
+    /// creates carries `vprouter.test=<nonce>` and `NetworkMode: none`, and is
+    /// removed by its own ID through the `remove` verb before returning.
+    /// Reading Docker bytes taints the process permanently, so the exchange
+    /// runs in a child and this process keeps its pristine boundary.
+    #[test]
+    fn host_lifecycle_verbs_create_start_stop_and_remove() {
+        const CHILD: &str = "VPROUTER_HOST_DOCKER_LIFECYCLE_CHILD";
+        const NAME: &str =
+            "docker::lifecycle::tests::host_lifecycle_verbs_create_start_stop_and_remove";
+        let (Ok(image), Ok(nonce)) = (
+            std::env::var("VPROUTER_HOST_DOCKER_IMAGE"),
+            std::env::var("VPROUTER_HOST_DOCKER_NONCE"),
+        ) else {
+            return;
+        };
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(vprouter_core::secret_boundary::pristine());
+        let create = GatewayCreate::new(
+            ContainerName::parse(&format!("vprouter-v2-test-{nonce}-verbs")).unwrap(),
+            ImageId::parse(&image).unwrap(),
+            LabelValue::parse(&format!("deployment-{nonce}")).unwrap(),
+            LabelValue::parse("primary").unwrap(),
+            1,
+            TunDevice::Absent,
+        )
+        .unwrap()
+        .with_test_label("vprouter.test", &nonce);
+        let client = super::super::DockerClient::default();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let id = client.create_gateway(&create).await.unwrap();
+                let result = async {
+                    client.start(&id).await?;
+                    // Idempotent reconciliation: the second start is a 304.
+                    client.start(&id).await?;
+                    let c = client.launch_container(id.as_str()).await?;
+                    assert!(c.state.running, "container is not running");
+                    assert_eq!(c.host_config.network_mode.as_str(), "none");
+                    assert!(c.host_config.devices.is_empty());
+                    assert_eq!(
+                        c.config
+                            .labels
+                            .get("vprouter.test")
+                            .map(InputString::as_str),
+                        Some(nonce.as_str())
+                    );
+                    assert_eq!(
+                        c.config.labels.get(LABEL_ROLE).map(InputString::as_str),
+                        Some(ROLE_GATEWAY)
+                    );
+                    client.stop(&id, 5).await?;
+                    client.stop(&id, 5).await
+                }
+                .await;
+                // Removal by ID runs even when an assertion above failed.
+                let removed = client.remove(&id).await;
+                result.unwrap();
+                removed.unwrap();
+                assert!(client.launch_container(id.as_str()).await.is_err());
+            });
     }
 }

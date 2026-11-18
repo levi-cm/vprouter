@@ -59,6 +59,11 @@ impl Writer {
             return Err(Error::DockerProtocol);
         }
         self.done = true;
+        // Fail closed before the write rather than abandoning one in flight:
+        // the caller's deadline must already cover the engine's stop grace.
+        if !covers(self.end, request) {
+            return Err(Error::DockerTimeout);
+        }
         self.version()?;
         let fd = self.next()?;
         let (_, body) = fixed::exchange(&fd, &request.request()?, self.end, request.accept())?;
@@ -97,10 +102,20 @@ impl Writer {
     }
 }
 
+/// A deadline that cannot hold this verb's own grace period is refused up
+/// front; `WriteRequest::budget` is the single definition of that grace.
+fn covers(end: f64, request: &WriteRequest) -> bool {
+    let now = vprouter_core::health::boot_seconds();
+    let budget = request.budget(std::time::Duration::ZERO).as_secs_f64();
+    now.is_finite() && end.is_finite() && now > 0. && end - now > budget
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docker::lifecycle::{ContainerName, ImageId, LabelValue, TunDevice};
+    use crate::docker::lifecycle::{
+        ContainerName, ImageId, LabelValue, MAX_STOP_SECONDS, TunDevice,
+    };
     use std::{
         io::{Read, Write},
         os::unix::net::UnixStream,
@@ -243,8 +258,23 @@ mod tests {
             reply("200 OK", VERSION),
             reply("204 No Content", br#"{"Id":"x"}"#),
         ]);
-        let mut writer = Writer::new(sockets, end()).unwrap();
+        let mut writer = Writer::new(sockets, end() + 5.).unwrap();
         assert_eq!(writer.stop(&id, 5), Err(Error::DockerProtocol));
+        drop(handle);
+    }
+    /// The engine withholds a stop reply until its own grace has elapsed, so a
+    /// deadline too short for that grace must refuse before the first byte.
+    #[test]
+    fn a_deadline_shorter_than_the_stop_grace_refuses_before_any_request() {
+        let id = ContainerId::parse(&"a".repeat(64)).unwrap();
+        let (sockets, handle) = peer(vec![reply("200 OK", VERSION), reply("204 No Content", b"")]);
+        let mut writer = Writer::new(sockets, end()).unwrap();
+        assert_eq!(
+            writer.stop(&id, MAX_STOP_SECONDS),
+            Err(Error::DockerTimeout)
+        );
+        // No socket was consumed, so `finish` still refuses the instance.
+        assert!(writer.finish().is_err());
         drop(handle);
     }
     #[test]

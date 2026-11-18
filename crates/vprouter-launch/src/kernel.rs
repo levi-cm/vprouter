@@ -12,6 +12,7 @@ pub(crate) mod bootstrap;
 #[cfg(test)]
 mod capacity_lab;
 pub(super) mod cleanup;
+pub(super) mod docker_lifecycle;
 pub(super) mod docker_query;
 pub(super) mod fresh_transport;
 pub(super) mod fresh_transport_mount;

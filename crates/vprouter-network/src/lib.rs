@@ -29,6 +29,8 @@ pub use native::{
 pub use plan::{MonitoringPlan, Plan};
 pub use project::{Address, Link, Peer, Route, Rule, Wireguard};
 pub use public::{MAX_PUBLIC_PEERS, PublicCounters, PublicSnapshot, PublicWireguard};
+#[cfg(feature = "lab")]
+pub use secret_role::observation_lab;
 pub use secret_role::{
     PendingSocketPreparation, PendingVethCreation, PendingVethHostMove, PendingWireguardMove,
     PendingWireguardObservation, PendingWireguardProvision, PendingWireguardQuery, SAMPLE_WINDOW,

@@ -2,6 +2,14 @@
 //! lower native receipt to the original network object and DOWN token. The
 //! ordinary parent never receives raw GetDevice frames or secret attributes.
 mod movement;
+/// Isolated observation regression. Public under the `lab` feature so a
+/// single-threaded harness can drive it; a libtest process cannot (observer
+/// module header).
+#[cfg(any(test, feature = "lab"))]
+// Without the feature only the admission half is reachable from tests; the
+// harness-facing evidence is unused by design.
+#[cfg_attr(not(feature = "lab"), allow(dead_code))]
+pub mod observation_lab;
 mod observer;
 mod profiles;
 mod provision;

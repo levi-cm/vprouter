@@ -351,4 +351,213 @@ pub(crate) mod tests {
             Some(Error::Drifted)
         );
     }
+
+    /// WP-D guard. Every tainting observation in the workspace is declared
+    /// here with the namespace it reads, so a NEW one cannot appear unnoticed
+    /// and a migrated one cannot be silently re-added. The classes:
+    ///
+    /// * `TEST_ONLY` - the call lives in a `#[cfg(test)]` module, so it is not
+    ///   on any product path and its taint dies with the test binary.
+    /// * `NO_WIREGUARD` - the host namespace, where the plan's device never
+    ///   exists, so `observe_with_wireguard` issues no GetDevice there and
+    ///   leaves its caller `pristine()`.
+    /// * `PENDING_A5` - a product path that reads a namespace that does hold
+    ///   the planned device. These are the WP-E A5 migration targets: each one
+    ///   must become `observe_public` + `WireguardObserver`. WP-D owns none of
+    ///   the files they live in, so this test records them instead of fixing
+    ///   them, and fails if the set grows.
+    const TEST_ONLY: &str = "test-only module, not a product path";
+    const NO_WIREGUARD: &str = "host namespace: the planned device is never here";
+    const PENDING_A5: &str = "WG-bearing product read, WP-E A5 migration target";
+    const DECLARED: &[(&str, &str, usize, &str)] = &[
+        (
+            "crates/vprouter-launch/src/transport_lab.rs",
+            "host",
+            2,
+            TEST_ONLY,
+        ),
+        ("crates/vprouter-network/src/lab.rs", "host", 1, TEST_ONLY),
+        (
+            "crates/vprouter-network/src/lab.rs",
+            "transport",
+            2,
+            TEST_ONLY,
+        ),
+        ("crates/vprouter-network/src/lab.rs", "data", 4, TEST_ONLY),
+        (
+            "crates/vprouter-network/src/guarded.rs",
+            "host",
+            9,
+            NO_WIREGUARD,
+        ),
+        (
+            "crates/vprouter-network/src/guarded.rs",
+            "transport",
+            5,
+            PENDING_A5,
+        ),
+        (
+            "crates/vprouter-network/src/guarded.rs",
+            "data",
+            6,
+            PENDING_A5,
+        ),
+        (
+            "crates/vprouter-worker/src/engine.rs",
+            "self.network",
+            1,
+            PENDING_A5,
+        ),
+    ];
+    /// The `#[cfg(test)]` gating that makes every `TEST_ONLY` row true.
+    const GATED: &[(&str, &str)] = &[
+        (
+            "crates/vprouter-launch/src/lib.rs",
+            "#[cfg(test)]\npub mod transport_lab;",
+        ),
+        (
+            "crates/vprouter-launch/src/lib.rs",
+            "#[cfg(test)]\npub mod lab;",
+        ),
+        (
+            "crates/vprouter-network/src/lib.rs",
+            "#[cfg(test)]\nmod lab;",
+        ),
+    ];
+    /// Files WP-D owns. Observation of a WG-bearing namespace from here is
+    /// always the confined child's job, never the owner's.
+    const SECRET_FREE: &[&str] = &[
+        "crates/vprouter-network/src/public.rs",
+        "crates/vprouter-network/src/secret_role/observer.rs",
+    ];
+    /// The needles are assembled at run time so that this guard's own text
+    /// cannot satisfy the inventory it enforces.
+    fn needles() -> [String; 4] {
+        [
+            format!(".observe{}()", "_with_wireguard"),
+            format!("fn observe{}(", "_with_wireguard"),
+            format!("secret_boundary::mark{}()", "_ingress"),
+            format!("device{}(", "_reply"),
+        ]
+    }
+
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable crate tree") {
+            let path = entry.expect("readable entry").path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    /// The receiver of a call ending at `at`: the dotted path immediately
+    /// before it, across the line breaks a multi-line builder introduces.
+    fn receiver(text: &str, at: usize) -> String {
+        let head = text[..at].trim_end();
+        let start = head
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .map_or(0, |i| i + 1);
+        head[start..].to_owned()
+    }
+    #[test]
+    fn declared_tainting_observations_stay_off_secret_free_paths() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root above crates/<crate>")
+            .to_owned();
+        let [call, definition, gate, primitive] = needles();
+        let mut files = Vec::new();
+        rust_sources(&root.join("crates"), &mut files);
+        assert!(files.len() > 50, "crate tree not found: {files:?}");
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut definitions = 0;
+        let mut ingress = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).expect("readable source");
+            let name = file
+                .strip_prefix(&root)
+                .expect("inside workspace")
+                .to_string_lossy()
+                .replace('\\', "/");
+            definitions += text.matches(definition.as_str()).count();
+            if name.starts_with("crates/vprouter-network/") {
+                for _ in 0..text.matches(gate.as_str()).count() {
+                    ingress.push(name.clone());
+                }
+            }
+            let mut rest = text.as_str();
+            let mut base = 0;
+            while let Some(hit) = rest.find(call.as_str()) {
+                found.push((name.clone(), receiver(&text, base + hit)));
+                base += hit + call.len();
+                rest = &text[base..];
+            }
+        }
+        // One tainting entry, one mark_ingress gate reached only through it.
+        assert_eq!(definitions, 1, "observe_with_wireguard is not unique");
+        assert_eq!(
+            ingress,
+            [
+                "crates/vprouter-network/src/secret_role/profiles.rs".to_owned(),
+                "crates/vprouter-network/src/native.rs".to_owned()
+            ],
+            "unexpected taint site in vprouter-network"
+        );
+        for (name, snippet) in GATED {
+            let text = std::fs::read_to_string(root.join(name)).expect("readable root");
+            assert!(text.contains(snippet), "{name} no longer gates {snippet:?}");
+        }
+        for name in SECRET_FREE {
+            assert!(
+                !found.iter().any(|(f, _)| f == name),
+                "{name} must never issue the tainting read"
+            );
+            assert!(
+                !std::fs::read_to_string(root.join(name))
+                    .expect("readable source")
+                    .contains(primitive.as_str()),
+                "{name} must not reach the raw device reply"
+            );
+        }
+        for (name, who) in &found {
+            let row = DECLARED
+                .iter()
+                .find(|(f, r, _, _)| f == name && r == who)
+                .unwrap_or_else(|| panic!("undeclared tainting read: {name} on `{who}`"));
+            let actual = found.iter().filter(|f| (&f.0, &f.1) == (name, who)).count();
+            assert_eq!(
+                actual, row.2,
+                "{name} on `{who}` drifted from its declaration"
+            );
+        }
+        for (name, who, count, class) in DECLARED {
+            assert_eq!(
+                found.iter().filter(|(f, r)| f == name && r == who).count(),
+                *count,
+                "declared {name} on `{who}` is gone or changed"
+            );
+            assert!(
+                *class == TEST_ONLY || *class == NO_WIREGUARD || *class == PENDING_A5,
+                "unknown class"
+            );
+        }
+        // The migration list itself: exactly the three product reads WP-E A5
+        // must convert. Any further WG-bearing product read fails above as
+        // undeclared, and converting one of these fails the row check.
+        let pending: Vec<_> = DECLARED
+            .iter()
+            .filter(|(_, _, _, class)| *class == PENDING_A5)
+            .map(|(f, r, c, _)| (*f, *r, *c))
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                ("crates/vprouter-network/src/guarded.rs", "transport", 5),
+                ("crates/vprouter-network/src/guarded.rs", "data", 6),
+                ("crates/vprouter-worker/src/engine.rs", "self.network", 1),
+            ]
+        );
+    }
 }

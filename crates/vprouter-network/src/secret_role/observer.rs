@@ -189,6 +189,24 @@ impl WireguardObserver {
         self.usable()?;
         digest(&self.link, self.samples)
     }
+    /// The secret-free read of this observer's namespace, taken with the same
+    /// retained sockets a sample uses. Pairing it with `sample` is the whole
+    /// secret-free observation pattern: this read, that sample, and
+    /// `PublicSnapshot::with_observed_wireguard` to join them.
+    pub fn read(&mut self) -> Result<PublicSnapshot> {
+        self.usable()?;
+        let read = self
+            .network
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .observe_public()?;
+        // The adopted identity is the observer's whole premise: an index reuse
+        // or rename means this is no longer the device that was adopted.
+        if read.wireguard_link.as_ref() != Some(&self.link) {
+            return Err(Error::Drifted);
+        }
+        Ok(read)
+    }
     /// Give the namespace's sockets back. Only an observer whose every sample
     /// was accepted can do this; a poisoned one never releases resources a
     /// child may still hold.
@@ -545,5 +563,137 @@ fn run_observation(original: &Sample, role: ConfinedWireguard) -> ! {
     match result {
         Ok(bytes) => role.finish(&bytes),
         Err(_) => role.fail(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret_role::observation_lab::{self, Failure};
+    use std::time::{Duration, Instant};
+
+    /// Sampling through a confined child is reachable only from the isolated
+    /// lab entry, and that entry refuses an ordinary test process. This is not
+    /// a limitation of the observer: `vprouter_native_role::linux::preflight`
+    /// (linux.rs:70-89) requires exactly one entry in `/proc/self/task` before
+    /// any role is prepared, and libtest runs every test body on a thread it
+    /// spawns, so no libtest process may fork a role at all.
+    #[test]
+    fn the_isolated_entry_refuses_an_ordinary_test_process() {
+        let refusal = observation_lab::sampled_observation(1).expect_err("no role under libtest");
+        assert!(
+            matches!(
+                refusal,
+                Failure::NotRoot | Failure::HostNamespace | Failure::Threaded
+            ),
+            "{refusal}"
+        );
+        assert!(
+            observation_lab::tasks().expect("tasks") > 1,
+            "libtest is expected to run this body on a spawned thread"
+        );
+    }
+
+    /// Disposable-namespace admission for the privileged half. Deliberately
+    /// NOT `lab::admit`: this test creates only its own WireGuard device inside
+    /// an already unshared network namespace and needs no persistent host
+    /// marker. It refuses to run in PID 1's namespace, so it can never touch
+    /// host networking.
+    fn admit() {
+        assert_eq!(
+            rustix::process::geteuid().as_raw(),
+            0,
+            "run as: sudo -n nice -n 10 unshare -n -- <test binary> --ignored --exact <name>"
+        );
+        let own = rustix::fs::stat("/proc/self/ns/net").expect("own netns");
+        let init = rustix::fs::stat("/proc/1/ns/net").expect("pid1 netns");
+        assert_ne!(
+            (own.st_dev, own.st_ino),
+            (init.st_dev, init.st_ino),
+            "refusing to create links in the host network namespace"
+        );
+    }
+    const READS: usize = 1000;
+    fn quantile(sorted: &[Duration], q: f64) -> Duration {
+        sorted[((sorted.len() - 1) as f64 * q) as usize]
+    }
+
+    /// The half of the WP-D claim that libtest can carry on a live device: a
+    /// thousand secret-free reads of a real WireGuard-bearing namespace leave
+    /// the owner `secret_boundary::pristine()`, an observer adopts that device,
+    /// and a multi-threaded owner's sample attempt fails closed instead of
+    /// producing an unconfined read. The thousand-sample measurement itself is
+    /// `observation_lab::sampled_observation`, run from a single-threaded
+    /// harness (see `docs/rust-v2/network.md`).
+    #[test]
+    #[ignore = "privileged: euid 0 inside a disposable network namespace"]
+    fn pristine_owner_reads_a_live_device_a_thousand_times() {
+        admit();
+        assert!(vprouter_core::secret_boundary::pristine());
+        let device = observation_lab::synthetic_device().expect("synthetic device");
+        assert!(vprouter_core::secret_boundary::pristine());
+        let namespace = std::fs::File::open("/proc/self/ns/net").expect("own netns");
+        let mut slot = Some(NativeNetwork::open(device.plan.clone()).expect("open sockets"));
+        let mut durations = Vec::with_capacity(READS);
+        let mut last = None;
+        for index in 0..READS {
+            let started = Instant::now();
+            let read = slot
+                .as_mut()
+                .expect("slot")
+                .observe_public()
+                .expect("secret-free read");
+            durations.push(started.elapsed());
+            assert!(read.wireguard_link.is_some());
+            assert!(
+                vprouter_core::secret_boundary::pristine(),
+                "read {index} tainted the owner"
+            );
+            last = Some(read);
+        }
+        durations.sort_unstable();
+        let (p50, p99) = (quantile(&durations, 0.5), quantile(&durations, 0.99));
+        println!(
+            "{{\"observe_public\":{},\"p50_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3}}}",
+            durations.len(),
+            p50.as_secs_f64() * 1e3,
+            p99.as_secs_f64() * 1e3,
+            durations[durations.len() - 1].as_secs_f64() * 1e3
+        );
+        // The WP-D per-sample budget is a release-build claim measured by
+        // `observation_lab` (docs/rust-v2/network.md); this debug-build bound
+        // only catches a pathological regression such as a per-read timeout.
+        assert!(p50 < Duration::from_millis(200), "p50 {p50:?}");
+        assert!(p99 < Duration::from_millis(500), "p99 {p99:?}");
+
+        let read = last.expect("read");
+        let mut observer =
+            WireguardObserver::adopt(&mut slot, namespace.as_fd(), &read).expect("adopt");
+        assert!(slot.is_none());
+        assert_eq!(observer.namespace_identity(), {
+            let stat = rustix::fs::fstat(&namespace).expect("stat");
+            (stat.st_dev, stat.st_ino)
+        });
+        assert_eq!(observer.link().expect("link").kind, "wireguard");
+        // Fail closed: this process has two tasks, so the gate's own preflight
+        // refuses before any child exists, and no unconfined device read is
+        // ever attempted instead.
+        assert_eq!(observer.sample(), Err(Error::NamespaceUnverified));
+        assert_eq!(observer.samples(), 0);
+        assert_eq!(
+            observation_lab::sampled_observation(1).err(),
+            Some(Failure::Threaded)
+        );
+        // A refusal at the gate is not a poisoning: the observer still holds
+        // the namespace's sockets and still reads.
+        let read = observer.read().expect("secret-free read");
+        assert_eq!(read.wireguard_link.as_ref(), Some(observer.link().unwrap()));
+        assert!(vprouter_core::secret_boundary::pristine());
+        let mut network = observer.retire().expect("retire");
+        assert!(network.observe_public().is_ok());
+        crate::poll_retained_secret_roles();
+        assert!(crate::retained_secret_children_reaped());
+        assert!(vprouter_core::secret_boundary::pristine());
+        // `Device::drop` deletes the link it created.
     }
 }

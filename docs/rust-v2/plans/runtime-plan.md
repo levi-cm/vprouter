@@ -77,6 +77,11 @@ so you must police yourself:
   - cgroups under `/sys/fs/cgroup/vprouter-v2-test-<nonce>/` (no root `subtree_control` writes);
   - Docker containers labelled `vprouter.test=<nonce>` with `NetworkMode none`, cleaned up by
     label + ID only. Never restart dockerd, never edit `/etc/docker`, never prune.
+- Kernel module autoload can leak into the host netns: loading `dummy` with its default
+  `numdummies=1` creates a host `dummy0`, and dhcpcd then gives it `169.254/16` (this happened
+  in wave 1). Before the first `type dummy` link after a reboot, run
+  `sudo modprobe dummy numdummies=0`. After any privileged test, check that `ip -br link` in the host
+  netns is unchanged.
 - No runit service other than `/etc/sv/vprouter-v2-test-*` (linked into `/var/service` only while
   the test runs). Never touch `/var/service/{tailscaled,t3code,docker}` or anything else.
 - Kill only PIDs you started. Never open the user's `/var/run/tailscale/tailscaled.sock`.

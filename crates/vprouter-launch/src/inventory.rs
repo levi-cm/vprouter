@@ -807,8 +807,14 @@ mod tests {
             fs::Mode::empty(),
         )
         .unwrap();
-        // A deliberately high FD avoids reuse by other ordinary libtest tasks.
-        let real = rustix::io::fcntl_dupfd_cloexec(real, 10000).unwrap();
+        // A deliberately high FD avoids reuse by other ordinary libtest tasks. It stays below the
+        // soft RLIMIT_NOFILE: hosts without systemd's 524288 hard limit (e.g. runit at 4096)
+        // reject a 10000 floor with EINVAL.
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+            .current
+            .unwrap_or(u64::MAX);
+        let floor = i32::try_from(limit.saturating_sub(64).min(10000)).unwrap();
+        let real = rustix::io::fcntl_dupfd_cloexec(real, floor).unwrap();
         let real_number = real.as_raw_fd();
         let scan = fs::openat(
             fs::CWD,

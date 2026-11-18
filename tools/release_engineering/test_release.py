@@ -12,27 +12,177 @@ if SPEC.loader:
         pass
 
 
-class Services(unittest.TestCase):
-    def test_no_generated_service_can_activate_and_order_is_explicit(self):
-        self.assertTrue(hasattr(r, 'services'), 'missing service generator')
-        for manager in ('systemd', 'runit'):
-            files = r.services(manager, 'max-vprouter', 'candidate-1')
-            self.assertEqual(files, r.services(manager, 'max-vprouter', 'candidate-1'))
-            self.assertTrue(all(f['uid'] == 0 and f['gid'] == 0 for f in files))
-            self.assertTrue(all('state' not in f['path'] for f in files))
-            text = '\n'.join(f.get('content', '') for f in files)
-            self.assertNotIn('ExecStop=', text)
-            if manager == 'systemd':
-                self.assertIn('NoNewPrivileges=yes', text)
-                self.assertIn('CapabilityBoundingSet=\n', text)
-                self.assertIn('ProtectSystem=strict', text)
-                self.assertIn('PrivateTmp=yes', text)
-                self.assertIn('ExecStart=/usr/bin/false', text)
-                self.assertIn('After=network-online.target', text)
-            else:
-                self.assertTrue(any(f['path'].endswith('/down') for f in files))
-                self.assertIn('exec /usr/bin/false', text)
+# Pinned owner digest for deployment 'max-vprouter'. Must stay equal to
+# `Domains::owner_digest` (crates/vprouter-launch/src/supervision.rs:425-429)
+# and `vprouter_core::status_document::deployment_digest`.
+DIGEST = '1cfa5181bd840efc0cf6f355542ad301e05270f6ef1688d940cd7b4c2f48c2f3'
+OWNER = '/opt/vprouter/releases/candidate-1/vprouter-owner'
+# Golden systemd template. One owner unit per deployment digest, instantiated
+# as vprouter-v2-owner@<digest>.service.
+GOLDEN_UNIT = (
+    '# vprouter v2 deployment owner. UNRELEASED: native readiness and\n'
+    '# watchdog acceptance is still OPEN. This deployment instantiates\n'
+    '# vprouter-v2-owner@' + DIGEST + '.service.\n'
+    '[Unit]\n'
+    'Description=vprouter v2 deployment owner %i\n'
+    'Wants=network-online.target\n'
+    'After=network-online.target\n'
+    'StartLimitIntervalSec=60\n'
+    'StartLimitBurst=3\n'
+    '[Service]\n'
+    'Type=notify\n'
+    'NotifyAccess=main\n'
+    'WatchdogSec=90\n'
+    'ExecStart=' + OWNER + ' run --manager systemd --deployment %i\n'
+    'ExecStopPost=' + OWNER + ' finish --manager systemd --deployment %i\n'
+    'User=root\n'
+    'Group=root\n'
+    'Restart=on-failure\n'
+    'RestartSec=5\n'
+    'TimeoutStartSec=30\n'
+    'TimeoutStopSec=30\n'
+    'KillMode=control-group\n'
+    'CPUAccounting=yes\n'
+    'MemoryAccounting=yes\n'
+    'TasksAccounting=yes\n')
+# Golden runit service directory /etc/sv/vprouter-v2-owner-<digest>/.
+SV = '/etc/sv/vprouter-v2-owner-' + DIGEST
+LOG = '/var/log/vprouter-v2-' + DIGEST
+GOLDEN_RUNIT = {
+    SV: ('directory', 0o755, None),
+    SV + '/down': ('file', 0o644, ''),
+    SV + '/run': ('file', 0o755, '#!/bin/sh\nexec 2>&1\nexec ' + OWNER +
+                  ' run --manager runit --deployment ' + DIGEST + '\n'),
+    SV + '/finish': ('file', 0o755, '#!/bin/sh\nexec ' + OWNER +
+                     ' finish --manager runit --deployment ' + DIGEST + ' "$1" "$2"\n'),
+    SV + '/check': ('file', 0o755, '#!/bin/sh\nexec ' + OWNER +
+                    ' check --manager runit --deployment ' + DIGEST + '\n'),
+    SV + '/log': ('directory', 0o755, None),
+    SV + '/log/run': ('file', 0o755, '#!/bin/sh\nexec svlogd -tt ' + LOG + '\n'),
+    LOG: ('directory', 0o700, None),
+}
 
+
+class Services(unittest.TestCase):
+    """Exactly one owner service per deployment digest, per manager."""
+
+    def generated(self, manager):
+        self.assertTrue(hasattr(r, 'services'), 'missing service generator')
+        files = r.services(manager, 'max-vprouter', 'candidate-1')
+        # Pure: same inputs, same bytes, no clock and no host lookup.
+        self.assertEqual(files, r.services(manager, 'max-vprouter', 'candidate-1'))
+        self.assertTrue(all(f['uid'] == 0 and f['gid'] == 0 for f in files))
+        self.assertTrue(all(f['owner'] == 'vprouter:max-vprouter' for f in files))
+        # No generated path may name identity, credentials or state.
+        self.assertTrue(all('state' not in f['path'] for f in files))
+        for f in files:
+            with self.subTest(path=f['path']):
+                self.assertEqual(f['sha256'], None if f['kind'] == 'directory'
+                                 else r.digest(f['content'].encode()))
+        return {f['path']: f for f in files}
+
+    def test_owner_digest_matches_the_pinned_rust_preimage(self):
+        import hashlib
+        self.assertTrue(hasattr(r, 'owner_digest'), 'missing owner digest')
+        self.assertEqual(r.owner_digest('max-vprouter'), DIGEST)
+        self.assertEqual(hashlib.sha256(
+            b'vprouter-v2-deployment-owner-v1:max-vprouter').hexdigest(), DIGEST)
+        self.assertNotEqual(r.owner_digest('other-vprouter'), DIGEST)
+        for bad in ('x%u', 'x$HOME', '../x', 'x/y', 'MAX', 'é', 'x\x00', '', 'x' * 49):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                r.owner_digest(bad)
+
+    def test_systemd_generates_exactly_the_golden_owner_template(self):
+        files = self.generated('systemd')
+        self.assertEqual(list(files), ['/etc/systemd/system/vprouter-v2-owner@.service'])
+        unit = files['/etc/systemd/system/vprouter-v2-owner@.service']
+        self.assertEqual((unit['kind'], unit['mode']), ('file', 0o644))
+        self.assertEqual(unit['content'], GOLDEN_UNIT)
+
+    def test_systemd_owner_unit_cannot_activate_itself_or_contradict_setup_credentials(self):
+        text = self.generated('systemd')['/etc/systemd/system/vprouter-v2-owner@.service']['content']
+        # Supervision contract: notify readiness, a 90 s host watchdog, the
+        # control-group kill mode `verify_owner_service` requires, and the
+        # owner's own run/finish verbs for this instance.
+        for present in ('Type=notify', 'NotifyAccess=main', 'WatchdogSec=90',
+                        'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=30',
+                        'KillMode=control-group', 'After=network-online.target',
+                        'ExecStart=' + OWNER + ' run --manager systemd --deployment %i',
+                        'ExecStopPost=' + OWNER + ' finish --manager systemd --deployment %i'):
+            with self.subTest(present=present):
+                self.assertIn(present, text)
+        # No [Install] section, so `systemctl enable` has nothing to link and
+        # nothing starts without an explicit operator `systemctl start`.
+        for absent in ('[Install]', 'WantedBy=', 'RequiredBy=', 'Alias='):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+        # `role_credentials` for `HostRole::Setup` (process.rs) demands
+        # NoNewPrivs 0, Seccomp 0, one thread and the full host capability
+        # set, so every privilege-dropping or seccomp-implying directive is
+        # forbidden here.
+        for absent in ('NoNewPrivileges=', 'CapabilityBoundingSet=', 'AmbientCapabilities=',
+                       'RestrictSUIDSGID=', 'LockPersonality=', 'SystemCallFilter=',
+                       'SystemCallArchitectures=', 'RestrictAddressFamilies=',
+                       'RestrictNamespaces=', 'MemoryDenyWriteExecute=', 'ProtectHostname=',
+                       'RestrictRealtime=', 'PrivateDevices=', 'ProtectKernelTunables=',
+                       'DynamicUser='):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+        # A private mount namespace or a 0077 umask would break the published
+        # 0644 status.json, /var/lib/vprouter-v2/<d>/ and operator-chosen
+        # absolute state directories.
+        for absent in ('ProtectSystem=', 'ProtectHome=', 'PrivateTmp=', 'UMask='):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+        # ProtectControlGroups= would break WP-A's cgroupfs removal probe;
+        # Slice= would move the owner out of /system.slice/<unit>, which
+        # `verify_owner_service` requires; KillSignal=SIGKILL and Delegate=
+        # belong to the transient role scopes only (P55 §3.3); and stopping
+        # is reported by ExecStopPost, never by an ExecStop= command.
+        for absent in ('ProtectControlGroups=', 'Slice=', 'KillSignal=', 'Delegate=',
+                       'ExecStop=', '/usr/bin/false'):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+
+    def test_runit_generates_exactly_the_golden_owner_service_directory(self):
+        files = self.generated('runit')
+        self.assertEqual(set(files), set(GOLDEN_RUNIT))
+        for path, (kind, mode, content) in GOLDEN_RUNIT.items():
+            with self.subTest(path=path):
+                f = files[path]
+                self.assertEqual(f['kind'], kind)
+                self.assertEqual(f['mode'], mode)
+                if content is not None:
+                    self.assertEqual(f['content'], content)
+        # `down` keeps runsv from starting the owner the moment the service
+        # directory is linked into /var/service.
+        self.assertEqual(files[SV + '/down']['content'], '')
+        # ./finish receives exactly two arguments; `parse_finish_args`
+        # (supervision/runit.rs) refuses any other arity.
+        self.assertTrue(files[SV + '/finish']['content'].endswith(' "$1" "$2"\n'))
+        self.assertNotIn('$3', files[SV + '/finish']['content'])
+        # Every script is a root-owned 0755 /bin/sh exec, never a shell loop.
+        for leaf in ('/run', '/finish', '/check', '/log/run'):
+            with self.subTest(leaf=leaf):
+                script = files[SV + leaf]
+                self.assertEqual(script['mode'], 0o755)
+                self.assertTrue(script['content'].startswith('#!/bin/sh\n'))
+                self.assertEqual(script['content'].count('exec '),
+                                 2 if leaf == '/run' else 1)
+                self.assertNotIn('/usr/bin/false', script['content'])
+
+    def test_each_deployment_digest_gets_its_own_names(self):
+        for manager in ('systemd', 'runit'):
+            mine = r.services(manager, 'max-vprouter', 'candidate-1')
+            other = r.services(manager, 'other-vprouter', 'candidate-1')
+            with self.subTest(manager=manager):
+                # systemd shares one template path; runit has a per-digest
+                # directory. Either way the generated bytes differ, so two
+                # deployments can never collide on one owner.
+                self.assertNotEqual([f['content'] for f in mine],
+                                    [f['content'] for f in other])
+                self.assertTrue(all(DIGEST not in f['path'] + (f['content'] or '')
+                                    for f in other))
 
 
 # Removing path validation, owner/content comparison, or readiness refusal must fail these.

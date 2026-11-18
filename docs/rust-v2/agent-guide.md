@@ -47,8 +47,10 @@ Every ordinary success and failure writes JSON to stdout. Parser failures use
 write ordinary static text. Schema/profile validation exits 0 when no observed
 preflight check fails; unknown checks remain visible and prevent host support
 and readiness confirmation. Failed checks and incomplete inspections exit 2.
-`status`, `probe`, `diagnose` and all current plans exit 2 because required
-verification or runtime implementation remains incomplete. Machine-readable
+`diagnose` and all current plans exit 2 because required verification or
+runtime implementation remains incomplete. `status` and `probe` exit 2
+whenever the answer is not a fresh, verified READY, which includes every case
+where no owner is running. Machine-readable
 `capabilities` includes `guard_runtime:false`, the implemented command list and
 the exact missing command list.
 
@@ -105,9 +107,15 @@ labels. It drops environment variables, raw Config/State, foreign label values
 and external error text. Invalid names are redacted. Observing an existing name
 does not prove container or namespace ownership.
 
-## Observational status
+## Retained legacy snapshot reader
 
-`status` and `probe` perform the same observational work. They never quarantine,
+This section describes `vprouter_linux::status::status`, the health-snapshot
+reader retained from the pre-owner design. No command calls it any more:
+`status` and `probe` behave as [Operating the deployment owner](#operating-the-deployment-owner)
+describes. It is documented here because the snapshot format it validates is
+still the one the worker publishes.
+
+It performs observational work only. It never quarantines,
 stop, rebind, select a node, run an active provider test or write allocation
 records. They read only an optional root-owned 0600 health snapshot at
 `/run/vprouter-v2/<deployment>/<exit>/health.json`; its per-exit directory must be
@@ -184,6 +192,150 @@ positive capture controls, fault matrix, boot-capture reboot, 24-hour soak,
 performance comparison, second local legacy deployment, independent unsafe-launcher
 review and architecture artifacts/SBOM/provenance remain unperformed. Tests of
 synthetic profiles and mock APIs provide no runtime or performance claims.
+
+## Operating the deployment owner
+
+One deployment is one owner service, named after the deployment digest
+`sha256("vprouter-v2-deployment-owner-v1:" + <deployment-id>)`, 64 lowercase hex
+characters, written `<d>` below. `tools/release_engineering/release.py`
+generates exactly one owner service per digest per manager; `owner_digest()`
+there is the only place that preimage is spelled, and it must stay
+byte-identical to `vprouter_core::status_document::deployment_digest` and
+`Domains::owner_digest`, or the generated names are not the ones the owner
+verifies at runtime.
+
+### Install
+
+Both managers install the same release tree, `/opt/vprouter/releases/<release>/`
+(0700 root) holding `release.json` (0444) and each binary at mode 0555.
+`ownership_manifest(manager, deployment, release, state_format, hashes)` lists
+every owned path with its mode, owner and content hash, and `plan('install', …)`
+is a hypothetical transaction only. Nothing in this repository installs,
+enables, starts or migrates anything: `release_ready` is false everywhere,
+`install_allowed` is false, and `preflight()` still blocks.
+
+systemd gets one template unit:
+
+```text
+/etc/systemd/system/vprouter-v2-owner@.service    0644 root:root
+```
+
+It carries no `[Install]` section, so `systemctl enable` has nothing to link and
+nothing starts at boot. The instance is the digest, so the owner's control group
+is `/system.slice/vprouter-v2-owner@<d>.service` — exactly what
+`verify_owner_service` demands, and why the unit sets no `Slice=`. The unit also
+sets no `NoNewPrivileges=`, no empty `CapabilityBoundingSet=`, no seccomp-implying
+directive and no `ProtectSystem=`/`ProtectHome=`/`PrivateTmp=`/`UMask=`: the
+owner's `HostRole::Setup` credentials require `NoNewPrivs: 0`, `Seccomp: 0`, one
+thread and the full host setup capability set, and it must publish a 0644
+`status.json` and reach operator-chosen absolute state directories.
+`ProtectControlGroups=` is never set, because the removal probe writes cgroupfs.
+
+runit gets one service directory:
+
+```text
+/etc/sv/vprouter-v2-owner-<d>/            0755 root:root
+/etc/sv/vprouter-v2-owner-<d>/down        0644   nothing starts until `sv up`
+/etc/sv/vprouter-v2-owner-<d>/run         0755
+/etc/sv/vprouter-v2-owner-<d>/finish      0755
+/etc/sv/vprouter-v2-owner-<d>/check       0755
+/etc/sv/vprouter-v2-owner-<d>/log/run     0755
+/var/log/vprouter-v2-<d>/                 0700 root:root
+```
+
+The operator links that directory into `/var/service`; the `down` file means the
+link alone starts nothing.
+
+### Start, readiness and stop
+
+| Concern | systemd | runit |
+| --- | --- | --- |
+| start | `systemctl start vprouter-v2-owner@<d>` | `sv up vprouter-v2-owner-<d>` |
+| wait for readiness | `Type=notify`, active on `READY=1` | `sv -w 90 up vprouter-v2-owner-<d>`, which polls `./check` |
+| readiness probe | `systemctl is-active vprouter-v2-owner@<d>` | `sv check vprouter-v2-owner-<d>` |
+| watchdog | `WatchdogSec=90`; `WATCHDOG=1` only while the owner's own clock and the guard heartbeat are fresh | a separate watchdog process in `vprouter-v2/<d>/watchdog` kills `…/owner` through `cgroup.kill` after 90 s |
+| restart | `Restart=on-failure`, `RestartSec=5` | runsv re-runs `run`; `finish` sleeps 5 s after a nonzero exit |
+| stop | `systemctl stop …`, SIGTERM then `TimeoutStopSec=30` then SIGKILL | `sv down vprouter-v2-owner-<d>` |
+| stop verification | `ExecStopPost=vprouter-owner finish --manager systemd --deployment %i` | `./finish` → `vprouter-owner finish --manager runit --deployment <d> "$1" "$2"` |
+| logs | journald, `journalctl -u vprouter-v2-owner@<d>` | `svlogd -tt`, so `/var/log/vprouter-v2-<d>/current` plus its rotated `@…` files |
+
+runsv calls `./finish` with exactly two arguments, the exit code (or `-1`) and
+the wait-status low byte; `parse_finish_args` refuses any other arity. Stopping
+is not finished just because the process is gone: `vprouter-owner finish`
+re-reads the host-scope quarantine table, checks that no owned veth is still up
+and that the journal is terminal, and otherwise publishes `FAILED` with reason
+`stop_quarantine_unverified` and exits 1.
+
+### SUPERVISED is not READY
+
+Service readiness means **supervised and contained**: owner provenance verified,
+executors registered, three-scope quarantine read back. That is phase
+`SUPERVISED`, and it is what `systemctl is-active` and `sv check` answer. It says
+nothing about egress.
+
+Exit readiness is only `status.json` `phase=READY` with fresh, verified per-exit
+fields. `READY` can legitimately take minutes, and it can stay `BLOCKED`
+indefinitely — on `enrollment_required`, `host_firewall_legacy_unsupported` or
+`ambiguous_resources`, for example. An operator who needs to know whether
+traffic may flow reads the phase, never the service manager.
+
+### status, probe and exit enroll
+
+```console
+vprouter status --config /etc/vprouter-v2/debdev.json [--json]
+vprouter probe --config /etc/vprouter-v2/debdev.json [--json]
+vprouter exit enroll --config /etc/vprouter-v2/debdev.json --exit primary --auth-key-file /etc/vprouter-v2/primary.authkey [--json]
+```
+
+These three are public-only by construction. They load the configuration with
+`load_public_configuration`, which validates shape and never opens a Mullvad
+profile, so the process never crosses the secret boundary; the CLI's own tests
+assert `secret_boundary::pristine()` after each one. They report no host
+preflight, because that needs the profile-validated configuration — `validate`
+and `diagnose` remain the commands that report it.
+
+`status` is passive. It reads `/run/vprouter-v2/<d>/status.json` (0644, written
+by the owner) and judges it: a document whose `expires_at` has passed, or whose
+`boot_id` is not this boot's, is `not_tested` everywhere and is never reported
+READY. With no owner running there is nothing to read, and the command says so
+honestly — phase unknown, every per-exit field `not_tested`, a typed reason such
+as `status_unavailable`, and a nonzero exit.
+
+`probe` is exactly one round trip on the root-only `control.sock`
+(`SOCK_SEQPACKET`, `SO_PEERCRED` uid 0, one request per connection) under a
+bounded five-second deadline, asking the owner for one fresh sample. A refusal is
+reported as a refusal with its typed reason; anything that is not exactly one
+`Sample` is a protocol violation, not an observation.
+
+`exit enroll` never reads the auth key. The CLI checks the file by `fstat` only —
+regular file, not a symlink, uid 0, mode 0600 or 0400, exactly one hard link,
+size 1 to 1024 bytes — and then hands the open descriptor to the owner with
+`SCM_RIGHTS`. The owner does not read it either; it forwards the descriptor to a
+confined one-shot enrollment role, so the owner parent stays pristine. The key
+therefore cannot appear in argv, the environment, the logs or any output. Only
+the path appears in argv.
+
+Exit codes follow the rest of the CLI: 0 only for a fresh, verified READY answer
+or an accepted enrollment, 2 otherwise. Every failure is machine-readable JSON
+with a typed snake_case reason, even when `--json` was not requested.
+
+### What remains NOT_TESTED
+
+- No live supervision of either manager has been run. No unit or service
+  directory was installed, enabled, started or stopped on a real host, and
+  `./check`, `./finish`, `sd_notify` readiness and the 90 s watchdog have never
+  been exercised by systemd or runsv. `preflight()` keeps
+  `runit_native_cgroup_watchdog_readiness` blocked; it is lifted only after R1
+  live evidence, never on the strength of these templates.
+- `vprouter-owner` and `vprouter-worker-enroll` are declared in `BINARIES` but
+  are built by other work packages, so the generated templates currently name
+  binaries that do not exist.
+- Every per-exit field of `status.json` is `not_tested` until a live owner
+  verifies it. This bare host runs iptables 1.8.11 in legacy mode and is refused
+  with `host_firewall_legacy_unsupported`, so no READY document has ever been
+  observed here.
+- Release artifacts remain unsigned and the ELF packaging is fixture-only;
+  nothing here certifies a reproducible build, ARM support or release readiness.
 
 ## Unreleased service and artifact drafts (Task13)
 

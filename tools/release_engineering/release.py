@@ -8,8 +8,9 @@ import re
 import stat
 
 TARGETS = ('x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl')
-BINARIES = ('vprouter', 'vprouter-gateway-init', 'vprouter-worker-observe',
-            'vprouter-worker-monitor', 'vprouter-launch-admit')
+BINARIES = ('vprouter', 'vprouter-owner', 'vprouter-gateway-init',
+            'vprouter-worker-observe', 'vprouter-worker-monitor',
+            'vprouter-worker-enroll', 'vprouter-launch-admit')
 MAX_JSON = 4 * 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 BUNDLE_NAMES = {t + '--' + b for t in TARGETS for b in BINARIES} | {
@@ -38,57 +39,110 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def services(manager, instance, release):
-    """Generate inert drafts only. No caller-supplied command, environment or path."""
-    identifier(instance)
+# Pinned preimage. Must stay byte-identical to `Domains::owner_digest`
+# (crates/vprouter-launch/src/supervision.rs:425-429) and
+# `vprouter_core::status_document::deployment_digest`, or the unit, service and
+# log names generated here are not the ones the owner verifies at runtime.
+OWNER_DIGEST_PREIMAGE = 'vprouter-v2-deployment-owner-v1:'
+
+
+def owner_digest(deployment):
+    """The deployment-stable owner digest used in unit, service and log names."""
+    return digest((OWNER_DIGEST_PREIMAGE + identifier(deployment)).encode('ascii'))
+
+
+def services(manager, deployment, release):
+    """Exactly one owner service per deployment digest. No caller-supplied
+    command, environment or path.
+
+    Nothing generated here can start by itself: the systemd template carries no
+    `[Install]` section, so `systemctl enable` has nothing to link, and the
+    runit directory ships a `down` file, so linking it into `/var/service`
+    starts nothing. The owner runs only after an explicit `systemctl start`
+    or `sv up`.
+    """
+    identifier(deployment)
     identifier(release)
     require(manager in ('systemd', 'runit'))
+    d = owner_digest(deployment)
+    owner = '/opt/vprouter/releases/' + release + '/vprouter-owner'
     files = []
 
     def add(path, content='', mode=0o644, kind='file'):
         files.append({'path': path, 'content': content, 'mode': mode, 'kind': kind,
-                      'uid': 0, 'gid': 0, 'owner': 'vprouter:' + instance,
+                      'uid': 0, 'gid': 0, 'owner': 'vprouter:' + deployment,
                       'sha256': digest(content.encode()) if kind == 'file' else None})
 
-    roles = ('quarantine', 'capture', 'router')
     if manager == 'systemd':
-        for role in roles:
-            name = instance if role == 'router' else instance + '-' + role
-            previous = ('network-online.target' if role == 'quarantine' else
-                        instance + ('-quarantine.service' if role == 'capture' else '-capture.service'))
-            unit = ('# UNRELEASED inert draft; native readiness/watchdog acceptance OPEN\n'
-                    '[Unit]\nDescription=vprouter offline preparation\n'
-                    'Wants=network-online.target\nAfter=' + previous + '\n'
-                    'Before=' + instance + '-clients.target\n'
-                    'StartLimitIntervalSec=60\nStartLimitBurst=3\n')
-            if role != 'quarantine':
-                unit += 'Requires=' + instance + '-quarantine.service\n'
-            if role == 'router':
-                unit += 'Requires=' + instance + '-capture.service\n'
-            unit += ('[Service]\nType=notify\nNotifyAccess=main\n'
-                     'ExecStart=/usr/bin/false\nUser=root\nGroup=root\n'
-                     'NoNewPrivileges=yes\nCapabilityBoundingSet=\nAmbientCapabilities=\n'
-                     'ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n'
-                     'RestrictSUIDSGID=yes\nLockPersonality=yes\nUMask=0077\n'
-                     'Restart=on-failure\nRestartSec=5\nTimeoutStartSec=30\n'
-                     'TimeoutStopSec=15\nKillMode=control-group\n'
-                     'CPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n')
-            if role == 'quarantine':
-                unit += 'WatchdogSec=90\n'
-            add('/etc/systemd/system/' + name + '.service', unit)
+        # `%i` is the owner digest, so this deployment instantiates exactly
+        # `vprouter-v2-owner@<d>.service`. `verify_owner_service`
+        # (crates/vprouter-launch/src/supervision/systemd.rs:43-76) requires
+        # that unit's control group to be `/system.slice/<unit>`, so there is
+        # deliberately no `Slice=`, and it requires `KillMode=control-group`.
+        #
+        # Deliberately absent, because `role_credentials` for `HostRole::Setup`
+        # (crates/vprouter-launch/src/process.rs) demands `NoNewPrivs: 0`,
+        # `Seccomp: 0`, one thread and the full host setup capability set:
+        # `NoNewPrivileges=`, an empty `CapabilityBoundingSet=`, and every
+        # seccomp-implying directive (`RestrictSUIDSGID=`, `LockPersonality=`,
+        # `SystemCallFilter=`, `RestrictAddressFamilies=`,
+        # `RestrictNamespaces=`, `MemoryDenyWriteExecute=`, `ProtectHostname=`,
+        # `RestrictRealtime=`). `ProtectSystem=`, `ProtectHome=`,
+        # `PrivateTmp=` and `UMask=` are out too: the owner publishes a 0644
+        # `status.json`, owns `/var/lib/vprouter-v2/<d>/` and must reach
+        # operator-chosen absolute state directories, none of which survives a
+        # private mount namespace with a 0077 umask. `ProtectControlGroups=`
+        # is never set, because the WP-A removal probe writes cgroupfs.
+        # `KillSignal=SIGKILL` belongs to the transient role scopes
+        # (P55 §3.3, docs/rust-v2/plans/runtime-plan-opus55.md:172-173,210),
+        # not to the owner unit.
+        unit = ('# vprouter v2 deployment owner. UNRELEASED: native readiness and\n'
+                '# watchdog acceptance is still OPEN. This deployment instantiates\n'
+                '# vprouter-v2-owner@' + d + '.service.\n'
+                '[Unit]\nDescription=vprouter v2 deployment owner %i\n'
+                'Wants=network-online.target\nAfter=network-online.target\n'
+                'StartLimitIntervalSec=60\nStartLimitBurst=3\n'
+                '[Service]\nType=notify\nNotifyAccess=main\nWatchdogSec=90\n'
+                'ExecStart=' + owner + ' run --manager systemd --deployment %i\n'
+                'ExecStopPost=' + owner + ' finish --manager systemd --deployment %i\n'
+                'User=root\nGroup=root\n'
+                'Restart=on-failure\nRestartSec=5\n'
+                'TimeoutStartSec=30\nTimeoutStopSec=30\nKillMode=control-group\n'
+                'CPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n')
+        add('/etc/systemd/system/vprouter-v2-owner@.service', unit)
     else:
-        add('/etc/sv/' + instance, mode=0o755, kind='directory')
-        for role in roles:
-            base = '/etc/sv/' + instance + '/' + role
-            add(base, mode=0o755, kind='directory')
-            add(base + '/down')
-            add(base + '/run', '#!/bin/sh\n# UNRELEASED: no native readiness/cgroup/watchdog driver\nexec /usr/bin/false\n', 0o755)
-            add(base + '/finish', '#!/bin/sh\n# Retain quarantine; never remove policy on stop.\nexit 0\n', 0o755)
+        # `RunitPaths::product` (crates/vprouter-launch/src/supervision/runit.rs:61-65)
+        # fixes the service directory, the run directory and the cgroup subtree
+        # for this digest; the owner refuses a parent runsv that supervises any
+        # other directory, so this name is load-bearing.
+        service = '/etc/sv/vprouter-v2-owner-' + d
+        log = '/var/log/vprouter-v2-' + d
+        add(service, mode=0o755, kind='directory')
+        # Without `down`, runsv starts the service the moment the directory is
+        # linked into /var/service.
+        add(service + '/down')
+        add(service + '/run', '#!/bin/sh\nexec 2>&1\nexec ' + owner +
+            ' run --manager runit --deployment ' + d + '\n', 0o755)
+        # runsv calls ./finish with exactly two arguments, the exit code (or
+        # -1) and the wait status low byte; `parse_finish_args`
+        # (supervision/runit.rs:551) accepts no other arity.
+        add(service + '/finish', '#!/bin/sh\nexec ' + owner +
+            ' finish --manager runit --deployment ' + d + ' "$1" "$2"\n', 0o755)
+        # runit has no readiness protocol: `sv check` asks the owner, which
+        # answers from its own supervision.json stamp.
+        add(service + '/check', '#!/bin/sh\nexec ' + owner +
+            ' check --manager runit --deployment ' + d + '\n', 0o755)
+        add(service + '/log', mode=0o755, kind='directory')
+        add(service + '/log/run', '#!/bin/sh\nexec svlogd -tt ' + log + '\n', 0o755)
+        add(log, mode=0o700, kind='directory')
     return sorted(files, key=lambda f: f['path'])
 
-
 def ownership_manifest(manager, instance, release, state_format, artifact_hashes=None):
-    """Every draft-installed leaf/owned dir; shared ancestors are preconditions."""
+    """Every draft-installed leaf/owned dir; shared ancestors are preconditions.
+
+    `instance` is the deployment id: `services` derives the owner digest from it,
+    so one manifest describes exactly one deployment's owner service.
+    """
     identifier(state_format)
     artifact_hashes = {} if artifact_hashes is None else artifact_hashes
     require(isinstance(artifact_hashes, dict) and
@@ -131,7 +185,7 @@ def plan(operation, current, desired, observed):
     require(isinstance(observed, dict) and len(observed) <= 1024)
     for path in observed:
         require(isinstance(path, str) and len(path) <= 512 and
-                re.fullmatch(r'/[A-Za-z0-9_./-]+', path) and
+                re.fullmatch(r'/[A-Za-z0-9_@./-]+', path) and
                 all(c not in ('', '.', '..') for c in path.split('/')[1:]), 'unsafe observed path')
     require((current is None) == (operation == 'install'))
     require((desired is None) == (operation == 'uninstall'))
@@ -773,6 +827,13 @@ def preflight(host):
                'independent_quarantine', 'capture_ready_before_traffic',
                'authenticated_ownership_and_same_identity', 'service_runtime_acceptance']
     if host['manager'] == 'runit':
+        # runit has no readiness, cgroup or watchdog protocol of its own: the
+        # generated service directory proves nothing by itself. The owner
+        # supplies all three (an owner-minted invocation id, a private
+        # `vprouter-v2/<digest>/{owner,watchdog}` subtree, a 90 s watchdog
+        # process and the `supervision.json` stamp `./check` reads), and that
+        # substitute is unproved on a live host. Lifted only after R1 live
+        # evidence; never on the strength of these templates.
         blocked.append('runit_native_cgroup_watchdog_readiness')
     return {'status': 'UNVERIFIED_NATIVE_GATES', 'release_ready': False,
             'declaration_eligible': True, 'install_allowed': False, 'blocked_on': blocked}

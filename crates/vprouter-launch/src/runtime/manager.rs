@@ -1,0 +1,835 @@
+//! `run`, `check`, `finish` over WP-A supervision.
+//!
+//! Start order (P55 §3.3), each step only after the previous one succeeded:
+//! 1. `Manager::detect` / `install` / `probe_removal`;
+//! 2. runit only: fork the ManagerWatchdog first (its death is fatal);
+//! 3. `OwnerDomain::capture` + verify;
+//! 4. host admission in a confined child ([`super::admission`]);
+//! 5. host quarantine install + readback;
+//! 6. journal replay, then [`super::reconcile`];
+//! 7. `PendingOwner` + three expiry executors;
+//! 8. `SupervisedContained::attest`, then `READY=1` / runit supervised stamp;
+//! 9. the lifecycle ([`super::lifecycle`]).
+//!
+//! Steps 4–9 are the pure [`advance`] over a [`Start`] implementation, so the
+//! ordering rules are unit-tested: an admission refusal stops before any
+//! host-netns write (step 5), and readiness is only ever sent after attest,
+//! which itself is only reached after quarantine read back. Product steps 5–7
+//! have no product producer today and report `Unavailable`, so the product
+//! owner publishes BLOCKED (`guard_unavailable`), stays up, keeps feeding its
+//! watchdog and re-probes admission on [`super::admission::Backoff`].
+use super::super::supervision::{Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain};
+use super::super::{Error, Result};
+use super::admission::{Backoff, Probe, Verdict};
+use super::argv::{Argv, FinishArgs};
+use super::control::{self, Listener, PeerPolicy};
+use super::dir::RuntimeDir;
+use super::lifecycle;
+use super::reconcile::{self, Outcome};
+use super::status::{self, Blocked, Clock, Condition, Identity};
+use super::stop;
+use super::watchdog::{Cadence, Feed, Guard, Timing};
+use super::{Seam, Unavailable};
+use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
+use vprouter_core::status_document::{ExitStatus, ManagerName, StatusDocument, StatusReason};
+
+/// Operator public configuration (schema 2). Profiles are never opened.
+pub(crate) const CONFIG: &str = "/etc/vprouter/v2/config.json";
+const TICK: Duration = Duration::from_millis(250);
+
+// ---------------------------------------------------------------------------
+// Pure start order (steps 5-9).
+
+/// What a start step reports.
+pub(crate) trait Start {
+    /// Step 5. Only called after admission said `Admitted`.
+    fn quarantine(&mut self) -> std::result::Result<(), Unavailable>;
+    /// Step 6: replay + gather reconciliation inputs.
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable>;
+    /// Step 7.
+    fn executors(&mut self) -> std::result::Result<(), Unavailable>;
+    /// Step 8: attest and send `READY=1` / the supervised stamp. `false` if
+    /// attestation failed (nothing was sent).
+    fn attest_and_notify(&mut self) -> bool;
+    /// Step 9.
+    fn lifecycle(&mut self) -> lifecycle::Outcome;
+}
+
+/// Where the start sequence settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// Not supervised; keep re-probing on backoff.
+    Blocked(Blocked),
+    /// Reconciliation is waiting for old scopes; retry soon.
+    Waiting,
+    /// Attested and notified; `None` only once the lifecycle activated.
+    Supervised(Option<Blocked>),
+    /// Quarantine was lost after being read back.
+    Failed,
+}
+impl Settled {
+    pub(crate) fn condition(self) -> Condition {
+        match self {
+            Self::Blocked(b) => Condition::Blocked(b),
+            Self::Waiting => Condition::Starting,
+            Self::Supervised(b) => Condition::Supervised(b),
+            Self::Failed => Condition::Failed(StatusReason::GuardUnavailable),
+        }
+    }
+}
+
+/// Steps 4 (verdict already known) to 9.
+pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
+    match verdict {
+        Verdict::Admitted => {}
+        Verdict::Refused(refusal) => return Settled::Blocked(Blocked::Host(refusal)),
+        Verdict::Unknown => return Settled::Blocked(Blocked::AdmissionUnknown),
+    }
+    if let Err(u) = start.quarantine() {
+        return Settled::Blocked(u.blocked());
+    }
+    let inputs = match start.replay() {
+        Ok(inputs) => inputs,
+        Err(u) => return Settled::Blocked(u.blocked()),
+    };
+    match reconcile::reconcile(inputs) {
+        Outcome::Blocked => return Settled::Blocked(Blocked::Ambiguous),
+        Outcome::WaitOldScopes { .. } => return Settled::Waiting,
+        Outcome::Fresh | Outcome::TerminalByReboot | Outcome::RestartContainer => {}
+    }
+    if let Err(u) = start.executors() {
+        return Settled::Blocked(u.blocked());
+    }
+    if !start.attest_and_notify() {
+        return Settled::Blocked(Blocked::Seam(Seam::GuardExecutors));
+    }
+    match start.lifecycle() {
+        lifecycle::Outcome::Activated => Settled::Supervised(None),
+        lifecycle::Outcome::Blocked { seam, .. } => {
+            Settled::Supervised(Some(Unavailable(seam).blocked()))
+        }
+        lifecycle::Outcome::Failed { .. } => Settled::Failed,
+    }
+}
+
+/// Product start: nothing after admission has a product producer yet.
+struct ProductStart;
+impl Start for ProductStart {
+    fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
+        Err(Unavailable(Seam::HostQuarantine))
+    }
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
+        Err(Unavailable(Seam::JournalReplay))
+    }
+    fn executors(&mut self) -> std::result::Result<(), Unavailable> {
+        Err(Unavailable(Seam::GuardExecutors))
+    }
+    fn attest_and_notify(&mut self) -> bool {
+        false
+    }
+    fn lifecycle(&mut self) -> lifecycle::Outcome {
+        lifecycle::drive(&mut lifecycle::Product {
+            quarantine: || false,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inputs that never touch a profile or a secret.
+
+struct Deployment {
+    rows: Vec<ExitStatus>,
+    enabled: Vec<(String, bool)>,
+    domains: Domains,
+}
+
+fn load(argv: &Argv) -> Result<Deployment> {
+    let bytes = vprouter_linux::storage::read(
+        std::path::Path::new(CONFIG),
+        vprouter_linux::storage::Kind::PublicFile,
+        vprouter_core::config::MAX_PUBLIC_CONFIGURATION_BYTES,
+    )
+    .map_err(|_| Error::InvalidSpec)?;
+    deployment(argv, &bytes)
+}
+
+fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
+    let structured = vprouter_core::config::Configuration::parse(bytes)
+        .and_then(|c| c.validate_structure())
+        .map_err(|_| Error::InvalidSpec)?;
+    let config = structured.configuration();
+    if vprouter_core::status_document::deployment_digest(&config.deployment_id) != argv.deployment {
+        return Err(Error::OwnershipMismatch);
+    }
+    // Generation 0 is invalid by construction; the owner only needs the
+    // deterministic per-exit names, which do not depend on the generation.
+    let allocation = vprouter_core::allocation::AllocationRecord::from_structure(&structured, 1)
+        .map_err(|_| Error::InvalidSpec)?;
+    let first = config.exits.first().ok_or(Error::InvalidSpec)?;
+    // `Domains` has no digest-only constructor (report request); the
+    // lifecycle slot names this owner invocation, never a member lifecycle.
+    let lifecycle = vprouter_worker::bootstrap::digest(
+        format!(
+            "vprouter-v2-owner-invocation-v1:{}:{}",
+            status::boot_id()?,
+            std::process::id()
+        )
+        .as_bytes(),
+    );
+    let domains = Domains::from_record(&allocation, &first.id, &lifecycle)?;
+    Ok(Deployment {
+        rows: status::exit_rows(config),
+        enabled: config
+            .exits
+            .iter()
+            .map(|e| (e.id.clone(), e.enabled))
+            .collect(),
+        domains,
+    })
+}
+
+const fn manager_name(kind: ManagerKind) -> ManagerName {
+    match kind {
+        ManagerKind::Systemd => ManagerName::Systemd,
+        ManagerKind::Runit => ManagerName::Runit,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The owner loop.
+
+struct Owner {
+    identity: Identity,
+    rows: Vec<ExitStatus>,
+    enabled: Vec<(String, bool)>,
+    dir: RuntimeDir,
+    condition: Condition,
+    document: Option<StatusDocument>,
+    stopping: bool,
+}
+impl Owner {
+    fn publish(&mut self, condition: Condition) -> Result<()> {
+        let document = status::document(&self.identity, &self.rows, condition, Clock::now())?;
+        let bytes = document.encode().map_err(|_| Error::InvalidSpec)?;
+        self.dir.write_status(&bytes)?;
+        self.condition = condition;
+        self.document = Some(document);
+        Ok(())
+    }
+}
+impl control::Context for Owner {
+    fn document(&self) -> Option<StatusDocument> {
+        self.document.clone()
+    }
+    fn exit_enabled(&self, exit: &str) -> Option<bool> {
+        self.enabled
+            .iter()
+            .find(|(id, _)| id == exit)
+            .map(|(_, enabled)| *enabled)
+    }
+    fn stopping(&self) -> bool {
+        self.stopping
+    }
+    fn enroll(&mut self, exit: &str, key: OwnedFd) -> std::result::Result<(), Unavailable> {
+        control::enroll(exit, key)
+    }
+}
+
+/// `STATUS=` / runit status text: `phase` or `phase reason`.
+fn status_line(condition: Condition) -> String {
+    let (phase, reason) = match condition {
+        Condition::Starting => ("starting", None),
+        Condition::Blocked(b) | Condition::Supervised(Some(b)) => ("blocked", Some(b.reason())),
+        Condition::Supervised(None) => ("supervised", None),
+        Condition::Stopping => ("stopping", None),
+        Condition::Failed(r) => ("failed", Some(r)),
+    };
+    match reason.and_then(|r| serde_json::to_value(r).ok()) {
+        Some(serde_json::Value::String(r)) => format!("{phase} {r}"),
+        _ => phase.into(),
+    }
+}
+
+fn fail(stage: &str, error: Error) -> i32 {
+    eprintln!("vprouter-owner: {stage}: {error:?}");
+    1
+}
+
+/// Runit step 2: fork the ManagerWatchdog into its own leaf.
+fn fork_watchdog(manager: &Manager) -> Result<(Feed, super::child::Child)> {
+    let Manager::Runit(runit) = manager else {
+        return Err(Error::UnsupportedPlatform);
+    };
+    let paths = runit.paths().clone();
+    let (feed, watcher) = Feed::pair()?;
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::getpid(),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .map_err(|_| Error::ChildFailed)?;
+    // The child inherits a copy of the feeder end; the watchdog detects
+    // owner death through the pidfd, so that copy is harmless.
+    let child = super::child::fork(super::child::Confine::DeathBound, move || {
+        let run = || -> Result<()> {
+            super::super::supervision::ManagerWatchdog::enter_leaf(&paths)?;
+            super::super::supervision::ManagerWatchdog::adopt(&paths, watcher, pidfd)?.run()?;
+            Ok(())
+        };
+        i32::from(run().is_err())
+    })?;
+    Ok((feed, child))
+}
+
+pub(super) fn run(argv: &Argv) -> i32 {
+    let deployment = match load(argv) {
+        Ok(d) => d,
+        Err(e) => return fail("configuration", e),
+    };
+    // Step 1.
+    let manager = match Manager::detect(argv.manager, &deployment.domains) {
+        Ok(m) => m,
+        Err(e) => return fail("detect", e),
+    };
+    if let Err(e) = manager.clone().install() {
+        return fail("install", e);
+    }
+    let domains = deployment.domains.clone().with_manager(manager.clone());
+    if let Err(e) = manager.probe_removal(&domains) {
+        return fail("probe_removal", e);
+    }
+    // Timing is captured before `SdNotify::from_env` strips the env.
+    let timing = match argv.manager {
+        ManagerKind::Systemd => Timing::systemd(std::env::var_os("WATCHDOG_USEC").as_deref()),
+        ManagerKind::Runit => Timing::Exact,
+    };
+    // Step 2 (runit): the watchdog exists before anything else can wedge.
+    let mut watchdog = match argv.manager {
+        ManagerKind::Runit => match fork_watchdog(&manager) {
+            Ok(pair) => Some(pair),
+            Err(e) => return fail("watchdog", e),
+        },
+        ManagerKind::Systemd => None,
+    };
+    let mut notify = match manager.notifier(None) {
+        Ok(n) => n,
+        Err(e) => return fail("notifier", e),
+    };
+    // Step 3.
+    let owner_domain = match OwnerDomain::capture(&domains) {
+        Ok(o) => o,
+        Err(e) => return fail("owner_domain", e),
+    };
+    if let Err(e) = owner_domain.verify(&domains) {
+        return fail("owner_domain", e);
+    }
+    let invocation = match &manager {
+        Manager::Runit(runit) => runit.invocation().to_owned(),
+        Manager::Systemd(_) => match owner_domain.record(&domains) {
+            Ok(record) => record.invocation,
+            Err(e) => return fail("invocation", e),
+        },
+    };
+    let signals = match super::super::kernel::OwnerSignals::new() {
+        Ok(s) => s,
+        Err(e) => return fail("signals", e),
+    };
+    let dir = match RuntimeDir::product(&argv.deployment) {
+        Ok(d) => d,
+        Err(e) => return fail("runtime_dir", e),
+    };
+    let boot_id = match status::boot_id() {
+        Ok(b) => b,
+        Err(e) => return fail("boot_id", e),
+    };
+    let mut owner = Owner {
+        identity: Identity {
+            deployment: argv.deployment.clone(),
+            invocation,
+            boot_id,
+            manager: manager_name(argv.manager),
+        },
+        rows: deployment.rows,
+        enabled: deployment.enabled,
+        dir,
+        condition: Condition::Starting,
+        document: None,
+        stopping: false,
+    };
+    if let Err(e) = owner.publish(Condition::Starting) {
+        return fail("publish", e);
+    }
+    let listener = match Listener::bind(&owner.dir) {
+        Ok(l) => l,
+        Err(e) => return fail("control", e),
+    };
+    let mut cadence = Cadence::new(Instant::now());
+    let mut seq = 0u64;
+    let mut backoff = Backoff::new();
+    let mut probe: Option<Probe> = None;
+    let mut next_probe = Instant::now();
+    let mut lifecycle_started = false;
+    loop {
+        let now = Instant::now();
+        // Runit: the watchdog's death is fatal.
+        if let Some((_, child)) = watchdog.as_mut()
+            && !matches!(child.try_wait(), Ok(None))
+        {
+            eprintln!("vprouter-owner: watchdog exited");
+            return 1;
+        }
+        if signals.stop_requested().unwrap_or(true) {
+            break;
+        }
+        // Step 4 and onwards: one admission probe at a time.
+        if probe.is_none()
+            && now >= next_probe
+            && !matches!(owner.condition, Condition::Supervised(_))
+        {
+            if super::pristine_single_threaded().is_err() {
+                return fail("pristine", Error::ConfinementPolicy);
+            }
+            probe = Probe::start().ok();
+            if probe.is_none() {
+                next_probe = now + backoff.next_delay();
+                let _ = owner.publish(Condition::Blocked(Blocked::AdmissionUnknown));
+            }
+        }
+        if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
+            probe = None;
+            let settled = advance(verdict, &mut ProductStart);
+            lifecycle_started |= matches!(settled, Settled::Supervised(_));
+            match settled {
+                Settled::Waiting => next_probe = now + Duration::from_secs(5),
+                Settled::Supervised(_) => backoff.reset(),
+                Settled::Blocked(_) | Settled::Failed => next_probe = now + backoff.next_delay(),
+            }
+            let condition = settled.condition();
+            if condition != owner.condition {
+                let _ = notify.send(Notification::Status(&status_line(condition)));
+            }
+            if let Err(e) = owner.publish(condition) {
+                return fail("publish", e);
+            }
+            if matches!(settled, Settled::Failed) {
+                break;
+            }
+        }
+        listener.serve_pending(PeerPolicy::Root, &mut owner);
+        cadence.progress(Instant::now());
+        // Watchdog gating: no guard is forked by the product owner yet.
+        if cadence.should_feed(now, Guard::NotStarted, timing) {
+            seq += 1;
+            let fed = match watchdog.as_mut() {
+                Some((feed, _)) => feed.feed().map(drop),
+                None => Ok(()),
+            };
+            if fed.is_err() || notify.send(Notification::Watchdog { seq }).is_err() {
+                eprintln!("vprouter-owner: watchdog feed failed");
+                return 1;
+            }
+            cadence.fed(now);
+            // Re-publish so the document never expires while the owner lives.
+            if let Err(e) = owner.publish(owner.condition) {
+                return fail("publish", e);
+            }
+        }
+        let _ = rustix::event::poll(
+            &mut [rustix::event::PollFd::new(
+                &listener.fd(),
+                rustix::event::PollFlags::IN,
+            )],
+            rustix::time::Timespec::try_from(TICK).ok().as_ref(),
+        );
+    }
+    stop_sequence(&mut owner, &mut notify, lifecycle_started)
+}
+
+fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool) -> i32 {
+    let mut latch = || {
+        owner.stopping = true;
+        owner.publish(Condition::Stopping).is_ok()
+    };
+    let mut notify_stop = || notify.send(Notification::Stopping).is_ok();
+    let report = stop::run(&mut stop::Product {
+        lifecycle_started,
+        latch: &mut latch,
+        notify: &mut notify_stop,
+    });
+    if let Ok(line) = serde_json::to_string(&report) {
+        eprintln!("vprouter-owner: stop {line}");
+    }
+    report.exit_code()
+}
+
+// ---------------------------------------------------------------------------
+// check / finish (read-only verifiers).
+
+pub(super) fn check(argv: &Argv) -> i32 {
+    match argv.manager {
+        // WP-A's `runit::check` is private to `supervision::runit`.
+        ManagerKind::Runit => {
+            eprintln!(
+                "vprouter-owner: check: {}",
+                status_line(Condition::Blocked(
+                    Unavailable(Seam::RunitVerifier).blocked()
+                ))
+            );
+            1
+        }
+        ManagerKind::Systemd => {
+            let verdict = RuntimeDir::product(&argv.deployment)
+                .and_then(|dir| dir.read_status())
+                .ok()
+                .flatten()
+                .and_then(|bytes| StatusDocument::decode(&bytes).ok())
+                .zip(status::boot_id().ok())
+                .is_some_and(|(document, boot)| {
+                    supervised_now(&document, Clock::now().realtime, &boot, &argv.deployment)
+                });
+            i32::from(!verdict)
+        }
+    }
+}
+
+/// `check` succeeds only for a fresh, same-boot, same-deployment document
+/// that says the owner was attested supervised.
+pub(crate) fn supervised_now(
+    document: &StatusDocument,
+    now: f64,
+    boot_id: &str,
+    deployment: &str,
+) -> bool {
+    let assessment = vprouter_core::status_document::assess(document, now, boot_id, deployment);
+    assessment.fresh && assessment.supervised
+}
+
+pub(super) fn finish(argv: &Argv, exit: Option<FinishArgs>) -> i32 {
+    let _ = exit;
+    let seam = match argv.manager {
+        ManagerKind::Runit => Seam::RunitVerifier,
+        ManagerKind::Systemd => Seam::StopVerifier,
+    };
+    eprintln!("vprouter-owner: finish: unverified ({seam:?})");
+    if let Ok(dir) = RuntimeDir::product(&argv.deployment) {
+        let _ = write_failed(&dir, Clock::now());
+    }
+    1
+}
+
+/// Rewrite the last document as `FAILED/stop_quarantine_unverified`, keeping
+/// its identity and exit rows. Absent or unreadable: nothing is written.
+pub(crate) fn write_failed(dir: &RuntimeDir, clock: Clock) -> Result<()> {
+    let bytes = dir.read_status()?.ok_or(Error::InvalidSpec)?;
+    let previous = StatusDocument::decode(&bytes).map_err(|_| Error::InvalidSpec)?;
+    let identity = Identity {
+        deployment: previous.deployment.clone(),
+        invocation: previous.invocation.clone(),
+        boot_id: previous.boot_id.clone(),
+        manager: previous.manager,
+    };
+    let rows: Vec<ExitStatus> = previous
+        .exits
+        .iter()
+        .map(|e| ExitStatus::unknown(e.exit_id.clone(), e.display_name.clone(), e.mode, e.enabled))
+        .collect();
+    let document = status::document(
+        &identity,
+        &rows,
+        Condition::Failed(StatusReason::StopQuarantineUnverified),
+        clock,
+    )?;
+    dir.write_status(&document.encode().map_err(|_| Error::InvalidSpec)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::reconcile::{Boot, Container, Inputs, Journal, Scopes};
+    use super::*;
+    use vprouter_linux::platform::Refusal;
+
+    #[derive(Default)]
+    struct Fake {
+        calls: Vec<&'static str>,
+        quarantine: Option<Unavailable>,
+        inputs: Option<Inputs>,
+        executors: Option<Unavailable>,
+        attest: bool,
+        lifecycle: Option<lifecycle::Outcome>,
+    }
+    const FRESH: Inputs = Inputs {
+        journal: Journal::None,
+        boot: Boot::Same,
+        scopes: Scopes::Absent,
+        container: Container::Absent,
+        deadline_passed: false,
+    };
+    impl Start for Fake {
+        fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
+            self.calls.push("quarantine");
+            self.quarantine.map_or(Ok(()), Err)
+        }
+        fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
+            self.calls.push("replay");
+            self.inputs.ok_or(Unavailable(Seam::JournalReplay))
+        }
+        fn executors(&mut self) -> std::result::Result<(), Unavailable> {
+            self.calls.push("executors");
+            self.executors.map_or(Ok(()), Err)
+        }
+        fn attest_and_notify(&mut self) -> bool {
+            self.calls.push("attest");
+            self.attest
+        }
+        fn lifecycle(&mut self) -> lifecycle::Outcome {
+            self.calls.push("lifecycle");
+            self.lifecycle.unwrap_or(lifecycle::Outcome::Blocked {
+                at: lifecycle::Step::Activation,
+                seam: Seam::Activation,
+            })
+        }
+    }
+    fn happy() -> Fake {
+        Fake {
+            inputs: Some(FRESH),
+            attest: true,
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn admission_refusal_stops_before_any_host_write() {
+        for refusal in [
+            Refusal::HostFirewallLegacyUnsupported,
+            Refusal::HostIpv4ForwardingDisabled,
+            Refusal::HostFirewallUnknown,
+        ] {
+            let mut fake = happy();
+            let settled = advance(Verdict::Refused(refusal), &mut fake);
+            assert_eq!(settled, Settled::Blocked(Blocked::Host(refusal)));
+            assert!(fake.calls.is_empty(), "no step after a refusal");
+            assert!(!matches!(settled.condition(), Condition::Supervised(_)));
+        }
+        let mut fake = happy();
+        assert_eq!(
+            advance(Verdict::Unknown, &mut fake),
+            Settled::Blocked(Blocked::AdmissionUnknown)
+        );
+        assert!(fake.calls.is_empty());
+        assert_eq!(
+            Blocked::Host(Refusal::HostFirewallLegacyUnsupported).reason(),
+            StatusReason::HostFirewallLegacyUnsupported
+        );
+    }
+
+    #[test]
+    fn readiness_is_only_sent_after_quarantine_and_attest() {
+        // Product today: quarantine unavailable -> BLOCKED, never attested.
+        let settled = advance(Verdict::Admitted, &mut ProductStart);
+        assert_eq!(
+            settled,
+            Settled::Blocked(Blocked::Seam(Seam::HostQuarantine))
+        );
+        assert_eq!(
+            Blocked::Seam(Seam::HostQuarantine).reason(),
+            StatusReason::GuardUnavailable
+        );
+        for (fake, expect, calls) in [
+            (
+                Fake {
+                    quarantine: Some(Unavailable(Seam::HostQuarantine)),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::HostQuarantine)),
+                &["quarantine"][..],
+            ),
+            (
+                Fake {
+                    inputs: None,
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::JournalReplay)),
+                &["quarantine", "replay"][..],
+            ),
+            (
+                Fake {
+                    executors: Some(Unavailable(Seam::GuardExecutors)),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
+                &["quarantine", "replay", "executors"][..],
+            ),
+            (
+                Fake {
+                    attest: false,
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
+                &["quarantine", "replay", "executors", "attest"][..],
+            ),
+            (
+                happy(),
+                Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
+                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+            ),
+            (
+                Fake {
+                    lifecycle: Some(lifecycle::Outcome::Activated),
+                    ..happy()
+                },
+                Settled::Supervised(None),
+                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+            ),
+            (
+                Fake {
+                    lifecycle: Some(lifecycle::Outcome::Failed {
+                        at: lifecycle::Step::Staging,
+                    }),
+                    ..happy()
+                },
+                Settled::Failed,
+                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+            ),
+        ] {
+            let mut fake = fake;
+            assert_eq!(advance(Verdict::Admitted, &mut fake), expect);
+            assert_eq!(fake.calls, calls);
+        }
+        // Activation pending is supervised (attested) but BLOCKED, not READY.
+        let doc = status::document(
+            &status::tests::identity(),
+            &status::exit_rows(&status::tests::config()),
+            Settled::Supervised(Some(Blocked::Seam(Seam::Activation))).condition(),
+            status::tests::CLOCK,
+        )
+        .unwrap();
+        assert_eq!(doc.phase, vprouter_core::status_document::Phase::Blocked);
+        assert_eq!(doc.reason, Some(StatusReason::ActivationPending));
+        assert!(doc.supervised);
+        assert!(vprouter_core::secret_boundary::pristine());
+    }
+
+    #[test]
+    fn reconciliation_gates_the_executors() {
+        let mut fake = Fake {
+            inputs: Some(Inputs {
+                journal: Journal::Ambiguous,
+                ..FRESH
+            }),
+            ..happy()
+        };
+        assert_eq!(
+            advance(Verdict::Admitted, &mut fake),
+            Settled::Blocked(Blocked::Ambiguous)
+        );
+        assert_eq!(fake.calls, ["quarantine", "replay"]);
+        let mut fake = Fake {
+            inputs: Some(Inputs {
+                journal: Journal::Live,
+                scopes: Scopes::Populated,
+                ..FRESH
+            }),
+            ..happy()
+        };
+        assert_eq!(advance(Verdict::Admitted, &mut fake), Settled::Waiting);
+        assert_eq!(fake.calls, ["quarantine", "replay"]);
+        assert_eq!(Settled::Waiting.condition(), Condition::Starting);
+    }
+
+    #[test]
+    fn status_lines_are_valid_manager_text() {
+        for condition in [
+            Condition::Starting,
+            Condition::Blocked(Blocked::Host(Refusal::HostFirewallLegacyUnsupported)),
+            Condition::Supervised(None),
+            Condition::Supervised(Some(Blocked::Seam(Seam::Activation))),
+            Condition::Stopping,
+            Condition::Failed(StatusReason::StopQuarantineUnverified),
+        ] {
+            let line = status_line(condition);
+            assert!(Notification::Status(&line).encode().is_ok(), "{line}");
+        }
+        assert_eq!(
+            status_line(Condition::Blocked(Blocked::Seam(Seam::HostQuarantine))),
+            "blocked guard_unavailable"
+        );
+    }
+
+    #[test]
+    fn configuration_must_match_the_argv_digest() {
+        let config = status::tests::config();
+        let json = serde_json::to_vec(&config).unwrap();
+        let bytes = json.as_slice();
+        let id = config.deployment_id;
+        let good = Argv {
+            command: super::super::argv::Command::Run,
+            manager: ManagerKind::Systemd,
+            deployment: vprouter_core::status_document::deployment_digest(&id),
+        };
+        let d = deployment(&good, bytes).unwrap();
+        assert_eq!(d.rows.len(), 3);
+        assert_eq!(d.domains.owner_digest(), good.deployment);
+        let bad = Argv {
+            deployment: super::super::dir::tests::D.into(),
+            ..good
+        };
+        assert!(matches!(
+            deployment(&bad, bytes),
+            Err(Error::OwnershipMismatch)
+        ));
+        assert!(deployment(&bad, b"{}").is_err());
+    }
+
+    #[test]
+    fn check_and_finish_verifiers() {
+        let rows = status::exit_rows(&status::tests::config());
+        let identity = status::tests::identity();
+        let clock = status::tests::CLOCK;
+        let doc = |c| status::document(&identity, &rows, c, clock).unwrap();
+        let now = clock.realtime + 1.;
+        let (boot, dep) = (identity.boot_id.as_str(), identity.deployment.as_str());
+        assert!(supervised_now(
+            &doc(Condition::Supervised(None)),
+            now,
+            boot,
+            dep
+        ));
+        assert!(supervised_now(
+            &doc(Condition::Supervised(Some(Blocked::Seam(Seam::Activation)))),
+            now,
+            boot,
+            dep
+        ));
+        for c in [
+            Condition::Starting,
+            Condition::Blocked(Blocked::Seam(Seam::HostQuarantine)),
+            Condition::Stopping,
+        ] {
+            assert!(!supervised_now(&doc(c), now, boot, dep));
+        }
+        let sup = doc(Condition::Supervised(None));
+        assert!(!supervised_now(&sup, now + status::LIFETIME, boot, dep));
+        assert!(!supervised_now(
+            &sup,
+            now,
+            "00000000-0000-0000-0000-000000000000",
+            dep
+        ));
+        let foreign = "f".repeat(64);
+        assert!(!supervised_now(&sup, now, boot, &foreign));
+
+        // finish rewrites FAILED/stop_quarantine_unverified, keeping identity.
+        let scratch = super::super::dir::tests::Scratch::new("fin");
+        let dir = RuntimeDir::at(&scratch.runtime(), super::super::dir::tests::D).unwrap();
+        assert!(write_failed(&dir, clock).is_err(), "nothing to rewrite");
+        dir.write_status(&sup.encode().unwrap()).unwrap();
+        write_failed(&dir, clock).unwrap();
+        let after = StatusDocument::decode(&dir.read_status().unwrap().unwrap()).unwrap();
+        assert_eq!(after.phase, vprouter_core::status_document::Phase::Failed);
+        assert_eq!(after.reason, Some(StatusReason::StopQuarantineUnverified));
+        assert_eq!(after.invocation, sup.invocation);
+        assert!(!after.supervised);
+        assert_eq!(after.exits.len(), sup.exits.len());
+        assert!(vprouter_core::secret_boundary::pristine());
+    }
+}

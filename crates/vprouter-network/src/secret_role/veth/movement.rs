@@ -520,6 +520,17 @@ impl PendingVethHostMove {
     }
 }
 impl VerifiedVethHostMove {
+    /// Read-only (HOST, TRANSPORT) receipts: the moved DOWN host end and its
+    /// DOWN transport peer, each bound to its verified namespace. Borrowed, so
+    /// custody stays here (WP-K).
+    pub fn down_links(&self) -> Result<(&DownLink, &DownLink)> {
+        self.observation()?;
+        let n = self.inner.as_ref().ok_or(Error::Interrupted)?;
+        Ok((
+            n.moved.as_ref().ok_or(Error::Interrupted)?,
+            n.peer.as_ref().ok_or(Error::Interrupted)?,
+        ))
+    }
     /// Historical whole-HOST read from this operation's actual original parent
     /// readback. It is public evidence, not a renewed admission or mutation grant.
     pub fn host_observation(&self) -> Result<&HostObservation> {

@@ -92,6 +92,84 @@ pub struct BoundReceipts<'a> {
     pub wireguard: &'a DownLink,
 }
 
+impl<'a> BoundReceipts<'a> {
+    /// The chain's moved DOWN receipts, borrowed from the verified moves that
+    /// keep custody of them. Same-plan pairing is checked again by A4.
+    pub fn from_moves(
+        veth: &'a crate::VerifiedVethHostMove,
+        wireguard: &'a crate::VerifiedWireguardMove,
+    ) -> Result<Self> {
+        let (host, transport) = veth.down_links()?;
+        Ok(Self {
+            host,
+            transport,
+            wireguard: wireguard.down_link()?,
+        })
+    }
+    /// (HOST, TRANSPORT, DATA) namespace identities and (host veth, transport
+    /// veth, DATA WireGuard) indices: the facts journalled by A1.
+    pub fn identities(&self) -> ([(u64, u64); 3], [u32; 3]) {
+        (
+            [
+                self.host.namespace,
+                self.transport.namespace,
+                self.wireguard.namespace,
+            ],
+            [
+                self.host.link.index,
+                self.transport.link.index,
+                self.wireguard.link.index,
+            ],
+        )
+    }
+}
+
+/// The real three-scope Offline witness over retained netfilter enforcement:
+/// `restore_offline` installs full quarantine on every scope (each attempted
+/// even when another fails) and `verify_offline` is a fresh emergency-policy
+/// readback of all three scopes bound to this plan and these namespaces.
+pub struct EnforcementOffline<'a> {
+    enforcement: &'a mut Enforcement,
+    plan: crate::Plan,
+    namespaces: [(u64, u64); 3],
+}
+impl<'a> EnforcementOffline<'a> {
+    pub fn new(
+        enforcement: &'a mut Enforcement,
+        host: &NativeNetwork,
+        transport: &NativeNetwork,
+        data: &NativeNetwork,
+    ) -> Result<Self> {
+        if host.plan != transport.plan || host.plan != data.plan {
+            return Err(Error::NamespaceUnverified);
+        }
+        Ok(Self {
+            enforcement,
+            plan: host.plan.clone(),
+            namespaces: [host.namespace, transport.namespace, data.namespace],
+        })
+    }
+}
+impl OfflineWitness for EnforcementOffline<'_> {
+    fn verify_offline(&mut self, _step: ActivationStep) -> Result<()> {
+        let [h, t, d] = self.namespaces;
+        self.enforcement
+            .verify(
+                self.plan.ownership_alias(),
+                self.plan.endpoint(),
+                h,
+                t,
+                d,
+                Stage::Offline,
+            )
+            .map_err(|_| Error::Drifted)
+    }
+    fn restore_offline(&mut self) -> Result<()> {
+        self.enforcement.offline().map_err(|_| Error::Drifted)?;
+        self.verify_offline(ActivationStep::Baseline)
+    }
+}
+
 /// Exact post-activation metadata shapes. No tokens, no readiness boolean, no
 /// public constructor. WireGuard peer/key identity is NOT covered (A5).
 pub struct BoundLinks {

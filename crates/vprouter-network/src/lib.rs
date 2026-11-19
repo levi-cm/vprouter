@@ -14,7 +14,9 @@ mod secret_role;
 mod socket;
 
 pub use audit::{Audit, Snapshot};
-pub use guarded::{ActivationStep, BoundLinks, BoundReceipts, ObservedData, OfflineWitness};
+pub use guarded::{
+    ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
+};
 pub use guarded::{
     ActiveLinks, DaemonDeclaration, DaemonLinks, DaemonPeer, HostAdditionPlan, HostAuditTicket,
     HostAuthority, HostRemovalPlan, NativeRemovalPlan, PendingHostAdmission,

@@ -7,7 +7,9 @@ use crate::{
     audit::{expected_rules, same},
     socket::{Completion, deadline},
 };
-pub use activation::{ActivationStep, BoundLinks, BoundReceipts, ObservedData, OfflineWitness};
+pub use activation::{
+    ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
+};
 pub use host_addition::{HostAdditionPlan, planned_host_link_index};
 pub use host_admission::PendingHostAdmission;
 use netlink_packet_route::{

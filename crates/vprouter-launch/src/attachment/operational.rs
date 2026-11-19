@@ -4,6 +4,7 @@
 pub(crate) mod activation;
 pub(crate) mod bootstrap;
 mod producer;
+pub(crate) mod running;
 use super::super::{
     kernel::ResourceTransfer, owned::preparation::assembly::OperationalReservation,
 };

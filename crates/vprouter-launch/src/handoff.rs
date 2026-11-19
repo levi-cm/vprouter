@@ -134,7 +134,7 @@ pub(super) struct Handoff<'g> {
     worker_launched: bool,
     enrollment: Option<super::enrollment::AuthorizedEnrollment>,
     executors: Option<super::expiry::Executors>,
-    audit: super::transport::ObservationAudit<'g>,
+    audit: super::audit::ActiveAudit<'g>,
 }
 #[derive(Default)]
 struct OneUse {
@@ -240,7 +240,7 @@ impl<'g> Handoff<'g> {
         plan: &vprouter_network::Plan,
         resolver: std::net::Ipv4Addr,
         bundle: &ReviewedBundle,
-        audit: super::transport::ObservationAudit<'g>,
+        audit: super::audit::ActiveAudit<'g>,
         health_binding: Option<vprouter_core::health::Binding>,
         enrollment: Option<super::enrollment::AuthorizedEnrollment>,
     ) -> Result<Self> {
@@ -591,22 +591,8 @@ impl<'g> Handoff<'g> {
         if self.config.health_binding.is_none() || self.worker_launched || self.attempt.consumed {
             return Err(Error::DescriptorPolicy);
         }
-        if self.enrollment.is_some() {
-            if self.executors.is_some() {
-                return Err(Error::Interrupted);
-            }
-            self.executors = Some(
-                self.audit.expiry(
-                    self.transaction,
-                    self.spec(),
-                    self.namespaces,
-                    self.config
-                        .health_binding
-                        .clone()
-                        .ok_or(Error::DescriptorPolicy)?,
-                    &self.config.nonce,
-                )?,
-            );
+        if self.enrollment.is_some() && self.executors.is_none() {
+            self.install_executors()?;
         }
         // Duplicate only this already verified placement directory, so the
         // parent can mutably audit while launch retains its fixed mount input.
@@ -642,6 +628,73 @@ impl<'g> Handoff<'g> {
         )?;
         self.worker_launched = true;
         Ok(child)
+    }
+    /// O2 (runtime-plan.md §1 "Operation"): install the three independent
+    /// expiry executors, one per scope, before anything can reach Ready.
+    ///
+    /// The Registered ordering is structural, not a convention. `Executors::spawn`
+    /// records the durable PID/start intent and then blocks for each scope's
+    /// `Ack::Registered` for this exact lifecycle before it returns
+    /// (`expiry.rs` `spawn_inner`), and `Enforcement::ready` is reachable only
+    /// through `ReadyLease` (`audit::ready_with_executors`), which borrows these
+    /// same `Executors`. A Ready before three acks is therefore unrepresentable.
+    ///
+    /// Refuses a second install: the lease clock of the first set is the only
+    /// deadline the exit is allowed to publish against.
+    pub fn install_executors(&mut self) -> Result<()> {
+        if self.enrollment.is_none() || self.worker_launched || self.attempt.consumed {
+            return Err(Error::DescriptorPolicy);
+        }
+        if self.executors.is_some() {
+            return Err(Error::Interrupted);
+        }
+        let result = self.audit.expiry(
+            self.config
+                .health_binding
+                .clone()
+                .ok_or(Error::DescriptorPolicy)?,
+            &self.config.nonce,
+        );
+        match result {
+            Ok(executors) => {
+                self.executors = Some(executors);
+                Ok(())
+            }
+            Err(error) => {
+                self.audit.offline()?;
+                Err(error)
+            }
+        }
+    }
+    /// True once O2 has completed, for the operational continuation's ordering.
+    pub fn executors_registered(&self) -> bool {
+        self.executors.is_some()
+    }
+    /// Quarantine on demand, for a failure the operational continuation
+    /// detected outside a session. Offline first, executor stop second: a
+    /// stopped executor set can no longer be relied on to quarantine, so the
+    /// policy transition must already have happened when it goes.
+    ///
+    /// Nothing is released and there is no path back to Bootstrap: recovery
+    /// needs a fresh lifecycle with a new lease clock.
+    pub fn enter_offline(&mut self) -> Result<()> {
+        let offline = self.audit.offline();
+        if let Some(executors) = &mut self.executors {
+            executors.stop();
+        }
+        offline
+    }
+    /// The policy stage read back through the retained namespace sockets,
+    /// mapped onto the public phase. Never a cached claim: the readback runs
+    /// inside this call, and a stage that does not read back is an error
+    /// rather than a phase.
+    pub fn operational_phase(&mut self) -> Result<vprouter_core::status_document::Phase> {
+        use vprouter_core::status_document::Phase;
+        Ok(match self.audit.verified_stage()? {
+            vprouter_netfilter::Stage::Ready => Phase::Ready,
+            vprouter_netfilter::Stage::Bootstrap => Phase::Supervised,
+            vprouter_netfilter::Stage::Offline => Phase::Blocked,
+        })
     }
     fn verify_before_release(
         &mut self,
@@ -1023,7 +1076,7 @@ impl<'g> Handoff<'g> {
         struct Pending {
             message: HealthMessage,
             persisted: bool,
-            proof: Option<super::transport::ReadyPublication>,
+            proof: Option<super::audit::ReadyPublication>,
             end: Instant,
         }
         let mut sequence = 0u64;
@@ -1173,8 +1226,6 @@ impl<'g> Handoff<'g> {
                     if snapshot.state == HealthState::Ready {
                         let proof = self.audit.ready_publication(
                             self.executors.as_mut().ok_or(Error::Interrupted)?,
-                            self.transaction,
-                            &self.admission.spec,
                             snapshot,
                         )?;
                         operational_check(end)?;
@@ -1237,8 +1288,6 @@ impl<'g> Handoff<'g> {
                     }
                     self.audit.apply_health(
                         self.executors.as_mut().ok_or(Error::Interrupted)?,
-                        self.transaction,
-                        &self.admission.spec,
                         snapshot,
                     )?;
                     operational_check(end)?;

@@ -8,6 +8,8 @@ pub mod actual_lab;
 #[allow(dead_code)]
 mod attachment;
 #[allow(dead_code)]
+mod audit;
+#[allow(dead_code)]
 mod daemon;
 #[allow(dead_code)]
 mod enrollment;

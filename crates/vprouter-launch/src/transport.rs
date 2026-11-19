@@ -10,79 +10,14 @@ use std::{net::Ipv4Addr, os::fd::AsFd};
 use vprouter_core::profile::Profile;
 use vprouter_netfilter::{Actuator, Endpoint, Enforcement, Policy, Scope, Stage};
 use vprouter_network::{ActiveLinks, NamespaceTarget, NativeNetwork, Plan};
+// The audit itself lives in `audit.rs`: the lab transport and the operational
+// continuation must run ONE implementation of the ordering rules.
+use super::audit::{ActiveAudit, AuditAuthority, ready_with_executors};
 
 // Explicit ignored-harness crash checkpoint. Absent from production builds.
 #[cfg(test)]
 static INTERRUPT_ACTIVATION: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-enum AuditAuthority {
-    Local,
-    Remote(super::owner::HostAuditClient),
-}
-#[derive(Clone)]
-enum HostEvidence {
-    Local(f64),
-    Remote(super::owner::HostAuditReceipt),
-}
-impl HostEvidence {
-    fn checked_at(&self) -> f64 {
-        match self {
-            Self::Local(at) => *at,
-            Self::Remote(receipt) => receipt.checked_at(),
-        }
-    }
-    fn expires_at(&self) -> f64 {
-        match self {
-            Self::Local(at) => *at + 2.,
-            Self::Remote(receipt) => receipt.expires_at(),
-        }
-    }
-}
-impl AuditAuthority {
-    fn expiry(
-        &self,
-        transaction: &Transaction,
-        spec: &LaunchSpec,
-        binding: vprouter_core::health::Binding,
-        lifecycle: &str,
-        scopes: [(Policy, std::os::fd::BorrowedFd<'_>); 3],
-    ) -> Result<super::expiry::Executors> {
-        match self {
-            Self::Local => {
-                super::expiry::Executors::spawn(transaction, spec, binding, lifecycle, scopes)
-            }
-            Self::Remote(client) => super::expiry::Executors::spawn_remote(
-                transaction,
-                spec,
-                binding,
-                lifecycle,
-                scopes,
-                client,
-            ),
-        }
-    }
-    fn begin(&self, spec: &LaunchSpec) -> Result<HostEvidence> {
-        match self {
-            Self::Local => Ok(HostEvidence::Local(vprouter_core::health::boot_seconds())),
-            Self::Remote(client) => Ok(HostEvidence::Remote(client.audit(spec)?)),
-        }
-    }
-    fn check(&self, evidence: &HostEvidence, spec: &LaunchSpec) -> Result<()> {
-        match (self, evidence) {
-            (Self::Remote(client), HostEvidence::Remote(receipt)) => client.check(spec, receipt),
-            (Self::Local, HostEvidence::Local(at)) => {
-                let now = vprouter_core::health::boot_seconds();
-                if !at.is_finite() || !now.is_finite() || *at < 0. || now < *at || now >= *at + 2. {
-                    Err(Error::Deadline)
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Err(Error::OwnershipMismatch),
-        }
-    }
-}
 
 pub(super) struct GuardTransport<'a> {
     authority: AuditAuthority,
@@ -137,329 +72,6 @@ impl TerminalWitness {
             })?;
         }
         Ok(())
-    }
-}
-/// Private proof minted only AFTER native Ready and independent lease readback.
-/// It binds exact snapshot bytes and the original executor deadline.
-#[derive(Clone)]
-pub(super) struct ReadyPublication {
-    digest: String,
-    expires_at: f64,
-}
-impl ReadyPublication {
-    pub(super) fn expires_at(&self) -> f64 {
-        self.expires_at
-    }
-    pub(super) fn check_time(&self) -> Result<()> {
-        let now = vprouter_core::health::boot_seconds();
-        if !self.expires_at.is_finite() || !now.is_finite() || now >= self.expires_at {
-            Err(Error::Deadline)
-        } else {
-            Ok(())
-        }
-    }
-    pub(super) fn check(&self, snapshot: &vprouter_core::health::Snapshot) -> Result<()> {
-        self.check_time()?;
-        if snapshot.state != vprouter_core::state::HealthState::Ready
-            || vprouter_core::health::boot_seconds() >= self.expires_at
-            || vprouter_worker::bootstrap::digest(
-                &serde_json::to_vec(snapshot).map_err(|_| Error::DescriptorPolicy)?,
-            ) != self.digest
-        {
-            return Err(Error::DescriptorPolicy);
-        }
-        Ok(())
-    }
-}
-pub(super) struct ObservationAudit<'g> {
-    authority: &'g AuditAuthority,
-    spec: &'g LaunchSpec,
-    structural_host: Option<HostEvidence>,
-    host: &'g mut NativeNetwork,
-    transport: &'g mut NativeNetwork,
-    data: &'g mut NativeNetwork,
-    enforcement: &'g mut Enforcement,
-    active: &'g ActiveLinks,
-    plan: &'g Plan,
-    stage: Stage,
-}
-impl ObservationAudit<'_> {
-    fn host_evidence(&self) -> Result<&HostEvidence> {
-        let evidence = self
-            .structural_host
-            .as_ref()
-            .ok_or(Error::OwnershipMismatch)?;
-        self.authority.check(evidence, self.spec)?;
-        Ok(evidence)
-    }
-
-    fn policy(&mut self) -> Result<()> {
-        self.enforcement
-            .verify(
-                self.plan.ownership_alias(),
-                self.plan.endpoint(),
-                self.host.namespace_identity(),
-                self.transport.namespace_identity(),
-                self.data.namespace_identity(),
-                self.stage,
-            )
-            .map_err(|_| Error::NetworkPolicy)
-    }
-    #[cfg(test)]
-    pub(super) fn assert_offline(&mut self) -> Result<()> {
-        self.enforcement
-            .verify(
-                self.plan.ownership_alias(),
-                self.plan.endpoint(),
-                self.host.namespace_identity(),
-                self.transport.namespace_identity(),
-                self.data.namespace_identity(),
-                Stage::Offline,
-            )
-            .map_err(|_| Error::NetworkPolicy)
-    }
-    pub(super) fn offline(&mut self) -> Result<()> {
-        self.enforcement
-            .offline()
-            .map_err(|_| Error::NetworkPolicy)?;
-        self.stage = Stage::Offline;
-        self.policy()
-    }
-    /// Report only the policy read back through retained namespace sockets.
-    /// The serializable receipt itself grants no policy transition authority.
-    pub(super) fn policy_receipt(
-        &mut self,
-        binding: &vprouter_core::health::Binding,
-    ) -> Result<vprouter_worker::operation::PolicyReceipt> {
-        self.policy()?;
-        use vprouter_worker::operation::{PolicyReceipt, PolicyState};
-        let state = match self.stage {
-            Stage::Offline => PolicyState::Offline,
-            Stage::Bootstrap => PolicyState::Bootstrap,
-            Stage::Ready => PolicyState::Ready,
-        };
-        Ok(PolicyReceipt {
-            binding: binding.clone(),
-            state,
-        })
-    }
-    pub(super) fn expiry(
-        &self,
-        transaction: &Transaction,
-        spec: &LaunchSpec,
-        namespaces: &OwnedNamespaces,
-        binding: vprouter_core::health::Binding,
-        lifecycle: &str,
-    ) -> Result<super::expiry::Executors> {
-        let host = kernel::network()?;
-        let _inventory = super::inventory::Registration::owned(&[host.as_fd()])?;
-        let [h, t, d] = self.enforcement.terminal_policies();
-        self.authority.expiry(
-            transaction,
-            spec,
-            binding,
-            lifecycle,
-            [
-                (h, host.as_fd()),
-                (t, namespaces.transport.as_fd()),
-                (d, namespaces.data.as_fd()),
-            ],
-        )
-    }
-    pub(super) fn apply_health(
-        &mut self,
-        executors: &mut super::expiry::Executors,
-        transaction: &Transaction,
-        spec: &LaunchSpec,
-        snapshot: &vprouter_core::health::Snapshot,
-    ) -> Result<()> {
-        use vprouter_worker::operation::PolicyState;
-        let state = PolicyState::publication(snapshot);
-        let result = (|| {
-            executors.check(transaction, spec)?;
-            if state == PolicyState::Ready {
-                self.host_evidence()?;
-                let mut lease = executors.ready(transaction, spec)?;
-                lease.check()?;
-                self.host_evidence()?;
-                if self.stage != Stage::Ready {
-                    self.enforcement.ready().map_err(|_| Error::NetworkPolicy)?;
-                    self.stage = Stage::Ready;
-                }
-                self.policy()?;
-                self.host_evidence()?;
-                lease.check()?;
-            } else if state == PolicyState::Bootstrap {
-                self.enforcement
-                    .bootstrap()
-                    .map_err(|_| Error::NetworkPolicy)?;
-                self.stage = Stage::Bootstrap;
-                self.policy()?;
-            } else {
-                self.offline()?;
-            }
-            executors.check(transaction, spec)?;
-            if state == PolicyState::Ready {
-                self.host_evidence()?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.offline()?;
-        }
-        result
-    }
-    pub(super) fn ready_publication(
-        &mut self,
-        executors: &mut super::expiry::Executors,
-        transaction: &Transaction,
-        spec: &LaunchSpec,
-        snapshot: &vprouter_core::health::Snapshot,
-    ) -> Result<ReadyPublication> {
-        if snapshot.state != vprouter_core::state::HealthState::Ready {
-            return Err(Error::DescriptorPolicy);
-        }
-        self.apply_health(executors, transaction, spec, snapshot)?;
-        let mut lease = executors.ready(transaction, spec)?;
-        lease.check()?;
-        let proof = ReadyPublication {
-            digest: vprouter_worker::bootstrap::digest(
-                &serde_json::to_vec(snapshot).map_err(|_| Error::DescriptorPolicy)?,
-            ),
-            expires_at: lease.expires_at().min(self.host_evidence()?.expires_at()),
-        };
-        proof.check(snapshot)?;
-        lease.check()?;
-        Ok(proof)
-    }
-    pub(super) fn pin(&mut self) -> Result<vprouter_network::DaemonLinks> {
-        let result = (|| {
-            let host_evidence = self.authority.begin(self.spec)?;
-            self.policy()?;
-            let metadata = network(
-                "pin_actual_daemon_shape",
-                match self.authority {
-                    AuditAuthority::Local => {
-                        self.active
-                            .pin_daemon_metadata(self.host, self.transport, self.data)
-                    }
-                    AuditAuthority::Remote(_) => self.active.pin_daemon_namespaces(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        None,
-                    ),
-                },
-            )?;
-            self.policy()?;
-            self.authority.check(&host_evidence, self.spec)?;
-            Ok(metadata)
-        })();
-        if result.is_err() {
-            self.offline()?;
-        }
-        result
-    }
-    pub(super) fn pin_operational(
-        &mut self,
-        declaration: vprouter_network::DaemonDeclaration,
-    ) -> Result<vprouter_network::DaemonLinks> {
-        let result = (|| {
-            let host_evidence = self.authority.begin(self.spec)?;
-            self.policy()?;
-            let metadata = network(
-                "pin_operational_daemon",
-                match self.authority {
-                    AuditAuthority::Local => self.active.pin_operational_metadata(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        declaration,
-                    ),
-                    AuditAuthority::Remote(_) => self.active.pin_daemon_namespaces(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        Some(declaration),
-                    ),
-                },
-            )?;
-            self.policy()?;
-            self.authority.check(&host_evidence, self.spec)?;
-            Ok(metadata)
-        })();
-        if result.is_err() {
-            self.offline()?;
-        }
-        result
-    }
-    pub(super) fn structural(
-        &mut self,
-        daemon: &vprouter_network::DaemonLinks,
-    ) -> Result<vprouter_worker::operation::StructuralEvidence> {
-        let result = (|| {
-            let host_evidence = self.authority.begin(self.spec)?;
-            self.policy()?;
-            let (checked_at, handshake_age) = network(
-                "operational_structure",
-                match self.authority {
-                    AuditAuthority::Local => self.active.audit_daemon_health(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        daemon,
-                    ),
-                    AuditAuthority::Remote(_) => self.active.audit_daemon_namespace_health(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        daemon,
-                    ),
-                },
-            )?;
-            self.policy()?;
-            self.authority.check(&host_evidence, self.spec)?;
-            let checked_at = checked_at.min(host_evidence.checked_at());
-            self.structural_host = Some(host_evidence);
-            Ok(vprouter_worker::operation::StructuralEvidence {
-                checked_at,
-                handshake_age,
-            })
-        })();
-        if result.is_err() {
-            self.offline()?;
-        }
-        result
-    }
-    pub(super) fn verify(&mut self, daemon: &vprouter_network::DaemonLinks) -> Result<()> {
-        let result = (|| {
-            let host_evidence = self.authority.begin(self.spec)?;
-            self.policy()?;
-            self.authority.check(&host_evidence, self.spec)?;
-            network(
-                "audit_actual_daemon_shape",
-                match self.authority {
-                    AuditAuthority::Local => self.active.audit_daemon_metadata(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        daemon,
-                    ),
-                    AuditAuthority::Remote(_) => self.active.audit_daemon_namespaces(
-                        self.host,
-                        self.transport,
-                        self.data,
-                        daemon,
-                    ),
-                },
-            )?;
-            self.policy()?;
-            self.authority.check(&host_evidence, self.spec)
-        })();
-        if result.is_err() {
-            self.offline()?;
-        }
-        result
     }
 }
 fn network<T>(stage: &'static str, result: vprouter_network::Result<T>) -> Result<T> {
@@ -975,58 +587,46 @@ impl<'a> GuardTransport<'a> {
             ],
         )
     }
+    /// One ActiveAudit over the retained privileged `ActiveLinks`.
+    ///
+    /// Lab-only evidence source: every `ActiveLinks` dump reaches
+    /// `NativeNetwork::observe_with_wireguard` and taints its caller for life.
+    /// `ActiveAudit` records `pristine()` at construction, so the SAME code
+    /// refuses this structure in the operational parent, which must stay able
+    /// to fork confined roles (see `audit.rs`).
+    fn active_audit(&mut self, stage: Stage) -> Result<ActiveAudit<'_>> {
+        let active = self.active.as_ref().ok_or(Error::Interrupted)?;
+        Ok(ActiveAudit::over_links(
+            &self.authority,
+            self.spec,
+            &self.producer,
+            &self.transaction,
+            &self.namespaces,
+            &mut self.host,
+            &mut self.transport,
+            &mut self.data,
+            &mut self.enforcement,
+            active,
+            &self.plan,
+            stage,
+        ))
+    }
     pub fn lease_health(
         &mut self,
         executors: &mut super::expiry::Executors,
         message: &vprouter_core::health::HealthMessage,
     ) -> Result<()> {
-        let blocked = message
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.state == vprouter_core::state::HealthState::Blocked);
-        if blocked {
-            // Ordinary provider failure is recoverable within the ORIGINAL
-            // lifetime. Quarantine first; restore only health/control bootstrap.
-            self.enforcement
-                .offline()
-                .map_err(|_| Error::NetworkPolicy)?;
-        }
-        let result = executors.health(&self.transaction, self.spec, message);
-        if result.is_err() {
-            self.enforcement
-                .offline()
-                .map_err(|_| Error::NetworkPolicy)?;
-        } else if blocked {
-            self.producer.verify(&self.transaction, self.spec)?;
-            self.enforcement
-                .bootstrap()
-                .map_err(|_| Error::NetworkPolicy)?;
-        }
-        result
+        super::audit::lease_health(
+            &mut self.active_audit(Stage::Bootstrap)?,
+            executors,
+            message,
+        )
     }
     pub fn finish_terminal(&self, executors: &mut super::expiry::Executors) -> Result<()> {
         executors.finish_terminal(&self.transaction, self.spec)
     }
     pub fn ready_with_executors(&mut self, executors: &mut super::expiry::Executors) -> Result<()> {
-        let result = (|| {
-            let evidence = self.authority.begin(self.spec)?;
-            self.audit()?;
-            self.authority.check(&evidence, self.spec)?;
-            let mut lease = executors.ready(&self.transaction, self.spec)?;
-            lease.check()?;
-            self.authority.check(&evidence, self.spec)?;
-            self.enforcement.ready().map_err(|_| Error::NetworkPolicy)?;
-            lease.check()?;
-            self.audit_stage(Stage::Ready)?;
-            lease.check()?;
-            self.authority.check(&evidence, self.spec)
-        })();
-        if result.is_err() {
-            self.enforcement
-                .offline()
-                .map_err(|_| Error::NetworkPolicy)?;
-        }
-        result
+        ready_with_executors(&mut self.active_audit(Stage::Bootstrap)?, executors)
     }
     #[cfg(test)]
     pub fn lab_operational_ready_publication(
@@ -1035,22 +635,10 @@ impl<'a> GuardTransport<'a> {
         snapshot: &vprouter_core::health::Snapshot,
     ) -> Result<()> {
         self.audit_stage(Stage::Ready)?;
-        let evidence = self.authority.begin(self.spec)?;
-        let mut audit = ObservationAudit {
-            authority: &self.authority,
-            spec: self.spec,
-            structural_host: Some(evidence),
-            host: &mut self.host,
-            transport: &mut self.transport,
-            data: &mut self.data,
-            enforcement: &mut self.enforcement,
-            active: self.active.as_ref().ok_or(Error::Interrupted)?,
-            plan: &self.plan,
-            stage: Stage::Ready,
-        };
+        let mut audit = self.active_audit(Stage::Ready)?;
+        audit.lab_begin_host_evidence()?;
         for _ in 0..2 {
-            let proof =
-                audit.ready_publication(executors, &self.transaction, self.spec, snapshot)?;
+            let proof = audit.ready_publication(executors, snapshot)?;
             proof.check(snapshot)?;
             let mut substituted = snapshot.clone();
             substituted.sequence += 1;
@@ -1165,18 +753,20 @@ impl<'a> GuardTransport<'a> {
             &self.plan,
             resolver,
             bundle,
-            ObservationAudit {
-                authority: &self.authority,
-                spec: self.spec,
-                structural_host: None,
-                host: &mut self.host,
-                transport: &mut self.transport,
-                data: &mut self.data,
-                enforcement: &mut self.enforcement,
-                active: self.active.as_ref().ok_or(Error::Interrupted)?,
-                plan: &self.plan,
-                stage: Stage::Bootstrap,
-            },
+            ActiveAudit::over_links(
+                &self.authority,
+                self.spec,
+                &self.producer,
+                &self.transaction,
+                &self.namespaces,
+                &mut self.host,
+                &mut self.transport,
+                &mut self.data,
+                &mut self.enforcement,
+                self.active.as_ref().ok_or(Error::Interrupted)?,
+                &self.plan,
+                Stage::Bootstrap,
+            ),
             binding,
             enrollment,
         )
@@ -1198,44 +788,7 @@ impl<'a> GuardTransport<'a> {
         self.audit_stage(Stage::Offline)
     }
     fn audit_stage(&mut self, stage: Stage) -> Result<()> {
-        let result = (|| {
-            let evidence = self.authority.begin(self.spec)?;
-            let active = self.active.as_ref().ok_or(Error::Interrupted)?;
-            let h = self.host.namespace_identity();
-            self.producer.verify(&self.transaction, self.spec)?;
-            self.transaction.verify_links(
-                self.spec,
-                &self.namespaces,
-                Identity { dev: h.0, ino: h.1 },
-                active.indices(),
-            )?;
-            match self.authority {
-                AuditAuthority::Local => {
-                    active.audit(&mut self.host, &mut self.transport, &mut self.data)
-                }
-                AuditAuthority::Remote(_) => {
-                    active.audit_namespaces(&mut self.host, &mut self.transport, &mut self.data)
-                }
-            }
-            .map_err(|_| Error::NetworkOperation)?;
-            self.enforcement
-                .verify(
-                    self.plan.ownership_alias(),
-                    self.plan.endpoint(),
-                    self.host.namespace_identity(),
-                    self.transport.namespace_identity(),
-                    self.data.namespace_identity(),
-                    stage,
-                )
-                .map_err(|_| Error::NetworkPolicy)?;
-            self.authority.check(&evidence, self.spec)
-        })();
-        if result.is_err() {
-            self.enforcement
-                .offline()
-                .map_err(|_| Error::NetworkPolicy)?;
-        }
-        result
+        self.active_audit(stage)?.audit_stage(stage)
     }
     #[cfg(test)]
     pub(super) fn lab_ready(&mut self) -> Result<()> {

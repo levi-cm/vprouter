@@ -242,7 +242,7 @@ pub(super) struct LiveDaemon<'g> {
     transaction: &'g Transaction,
     owned: &'g OwnedNamespaces,
     producer: &'g ProducerGroup,
-    shape: Option<vprouter_network::DaemonLinks>,
+    shape: Option<super::audit::Shape>,
     revoked: bool,
 }
 enum DaemonState {
@@ -363,7 +363,7 @@ impl<'g> LiveDaemon<'g> {
     pub(super) fn pid(&self) -> u32 {
         self.pid
     }
-    pub(super) fn bind_shape(&mut self, shape: vprouter_network::DaemonLinks) -> Result<()> {
+    pub(super) fn bind_shape(&mut self, shape: super::audit::Shape) -> Result<()> {
         if self.revoked || self.shape.is_some() {
             self.revoke();
             return Err(Error::PlacementFailed);
@@ -371,7 +371,7 @@ impl<'g> LiveDaemon<'g> {
         self.shape = Some(shape);
         Ok(())
     }
-    pub(super) fn shape(&self) -> Result<&vprouter_network::DaemonLinks> {
+    pub(super) fn shape(&self) -> Result<&super::audit::Shape> {
         if self.revoked {
             return Err(Error::PlacementFailed);
         }

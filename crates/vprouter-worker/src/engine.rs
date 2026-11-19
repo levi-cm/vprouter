@@ -18,7 +18,7 @@ use vprouter_core::{
     reason::Reason,
     state::{Evidence, HealthMachine, HealthState, VerificationResult},
 };
-use vprouter_network::{Audit, NativeNetwork, Plan};
+use vprouter_network::{Audit, Plan, WireguardObserver};
 /// 34s outer bound leaves margin for a native5s synchronous dump completing
 /// after cancellation becomes ready. Never reaches the45s freshness boundary.
 pub(crate) const OPERATION: Duration = Duration::from_secs(34);
@@ -39,9 +39,14 @@ trait Inputs {
     async fn withdraw(&mut self) -> Result<()>;
     fn cancel(&mut self);
 }
+/// Namespace-local native monitoring. The handle is a `WireguardObserver`, not
+/// a bare `NativeNetwork`: this process must stay `secret_boundary::pristine()`
+/// so it remains eligible to fork the confined role each sample needs
+/// (`vprouter_native_role` preflight). The observer owns the namespace's
+/// retained sockets between samples.
 struct Native {
     placed: Rc<Placed>,
-    network: NativeNetwork,
+    observer: WireguardObserver,
     plan: Plan,
     index: u32,
     local: LocalApi,
@@ -55,9 +60,25 @@ impl Inputs for Native {
     async fn initialize(&mut self) -> Result<()> {
         self.local.initialize().await
     }
+    /// Secret-free structural evidence (runtime-plan.md §1 "Activation"; WP-D).
+    /// The ROUTE dump is taken here with the observer's retained sockets, and
+    /// the device/peer projection comes from one confined one-shot child that
+    /// zeroizes the private key (device attribute 3) and every preshared key
+    /// (peer attribute 2) before any typed decode. This process never issues a
+    /// GetDevice, so `observe_with_wireguard` must not appear on this path: it
+    /// would taint the monitor for life and make every later confined fork
+    /// refuse. `with_observed_wireguard` joins the two reads and refuses if the
+    /// sampled device is not the exact link the dump saw.
     async fn structure(&mut self) -> Result<Structural> {
         self.placed.check()?;
-        let snapshot = self.network.observe_with_wireguard().map_err(|_| Error::Structural)?;
+        let read = self.observer.read().map_err(|_| Error::Structural)?;
+        let observed = self.observer.sample().map_err(|_| Error::Structural)?;
+        if observed.index() != self.index || !vprouter_core::secret_boundary::pristine() {
+            return Err(Error::Structural);
+        }
+        let snapshot = read
+            .with_observed_wireguard(&observed)
+            .map_err(|_| Error::Structural)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Structural)?

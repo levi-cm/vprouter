@@ -7,15 +7,18 @@
 | Step | What | Where | Product state |
 | --- | --- | --- | --- |
 | A1 | journal `ActivationIntent{lifecycle, namespace identities, link indices}` (durable before any change) | `owned/preparation/activation.rs` | wired to the journal service |
-| A2 | three-scope Offline + readback | `kernel/activation.rs::enter_offline` | `Unavailable` (netfilter_role job) |
-| A3 | read-only forwarding/IPv6 admission | `kernel/activation.rs::admit_forwarding` | `Unavailable` (WP-B) |
-| A4 | `NativeNetwork::activate_bound` over chain receipts | `vprouter-network/src/guarded/activation.rs` | implemented; launch wiring `Unavailable` (WP-D receipts) |
-| A5 | secret-free public audit | `kernel/activation.rs::audit_public` | `Unavailable` (WP-D `observe_public` + `PublicWireguard`) |
-| A6 | fresh three-scope Bootstrap, then journal `ActivationResult` | `kernel/activation.rs::rebootstrap` | `Unavailable` (kernel/bootstrap.rs) |
+| A2 | three-scope Offline + readback | `kernel/activation.rs::enter_offline` over `Parts::offline` | real: `restore_offline` then `verify_offline(Baseline)`; product witness is `vprouter_network::EnforcementOffline` |
+| A3 | read-only forwarding/IPv6 admission | `kernel/activation.rs::admit_forwarding` | real: host `ip_forward == 1`, DATA `ip_forward == 1`, DATA IPv6 disabled; never writes a sysctl |
+| A4 | `NativeNetwork::activate_bound` over chain receipts | `kernel/activation.rs::bind_links` | real: receipts must equal the journalled A1 identities, else `Refused` |
+| A5 | secret-free public audit | `kernel/activation.rs::audit_public` | real: `ObservedData` (adopted on first audit) + `BoundLinks::audit_public`, `pristine()` asserted before and after |
+| A6 | fresh three-scope Bootstrap, then journal `ActivationResult` | `Custody::fresh_bootstrap` | **not wired**: the release-gated fresh lifecycle and its journal slot are still missing (see NOT_TESTED) |
 
-The receipts themselves (`kernel/activation.rs::chain_receipts`) are also
-`Unavailable` until WP-D exposes the moved `DownLink`s. So the product
-continuation refuses before A1 and changes nothing.
+The producers borrow everything through `Custody::parts()`
+(`attachment/operational/activation.rs`): move receipts
+(`BoundReceipts::from_moves`), the three scope networks, DATA's namespace fd,
+the Offline witness and the `HostAuthority`. The custody chain's owner must
+implement `Custody`; until it does, nothing constructs a product
+`PendingActivation`.
 
 ## Invariants
 
@@ -39,21 +42,47 @@ continuation refuses before A1 and changes nothing.
 - Privileged (disposable user+net namespaces only):
   `unshare -Urn <test binary> guarded::activation --ignored --test-threads=1`.
   These cover the ordering, a fault at all 17 steps with rollback, kernel
-  refusal naming the step, and foreign receipts.
+  refusal naming the step, and foreign receipts (fake witness).
 - `cargo test -p vprouter-launch --lib activation`: fake-driver ordering,
-  pending and fault-at-every-step tests, journal schema and validation, and
-  seam refusal.
+  pending and fault-at-every-step tests, journal schema and validation, seam
+  tests (foreign receipts refused, Offline restore failure is `OfflineLost`,
+  forwarding refusals mapped and the producer has no write path, error
+  mapping).
+- Activation chain lab (`vprouter-network`, `harness = false`, prints
+  `ignored` unless given `--ignored`):
+
+  ```sh
+  cargo test -p vprouter-network --features lab --test activation_lab --no-run
+  sudo unshare -Un --map-users=0:$(id -u):1 --map-groups=0:$(id -g):1 \
+       --setgroups=allow -S 0 -G 0 <activation_lab binary> --ignored
+  ```
+
+  Three child namespaces are created and killed in the lab. Confined role
+  children call `setgroups(0, NULL)`, which `unshare -Ur` forbids
+  (`setgroups` = `deny`), so the lab refuses under plain `unshare -Urn`.
+  Recorded 2026-11-19, all `pass`, host `ip -br link` unchanged:
+  `chain_down`, `a2_offline`, `a3_forwarding`, `a4_activate_bound` (18 real
+  netfilter readbacks), `a5_public_audit` (2 bounded samples),
+  `a5_drift_detected`, `a6_bootstrap`, `cleanup`.
 
 ## NOT_TESTED
 
-- A real netfilter Offline witness (the network tests use a fake witness).
-- Product receipt wiring from `VerifiedWireguardMove`/`VerifiedVethHostMove`.
-- A5 public audit (`observe_public`, `PublicWireguard`).
-- A6 fresh Bootstrap. The journal currently caps `bootstrap` at 3 entries, so
-  a fresh lifecycle needs its own slot.
+- The product `Custody` implementation. No owner of the custody chain
+  implements it yet, so the launch producers have never run against a live
+  chain. The lab drives the same network calls directly.
+- The launch `admit_forwarding` producer in a live namespace. Its verdict
+  mapping is unit-tested; the lab's A3 is an equivalent read-only procfs
+  readback in the network crate (refused at 0, admitted at 1).
+- A6 product path. The lab proves `Enforcement::bootstrap` plus
+  `verify(Stage::Bootstrap)` after A5 on the same three scopes. The
+  release-gated fresh lifecycle (`kernel/bootstrap.rs`) and its journal slot
+  do not exist: the journal still caps `bootstrap` at 3 entries.
+- A dedicated netfilter Offline job (`netfilter_role` `Pending::Offline`).
+  `EnforcementOffline` re-installs and reads back through `Enforcement`
+  directly.
 - `start/poll_activation_{intent,result}` against a live journal writer. Only
   the history schema and validation are unit-tested.
-- A veth born in TRANSPORT. The network test creates it in HOST via
+- A veth born in TRANSPORT. The tests create it in HOST via
   `create_veth_pair_down`. WireGuard is created in TRANSPORT and moved to DATA,
   as in the chain.
 - The old `activate_quarantined` has the same linkwatch readback race; it was

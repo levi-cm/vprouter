@@ -444,6 +444,13 @@ impl PendingWireguardMove {
     }
 }
 impl VerifiedWireguardMove {
+    /// Read-only DATA receipt: the moved DOWN WireGuard link bound to the
+    /// verified target namespace. Borrowed, so custody stays here (WP-K).
+    pub fn down_link(&self) -> Result<&DownLink> {
+        self.observation()?;
+        let n = self.inner.as_ref().ok_or(Error::Interrupted)?;
+        n.moved.as_ref().ok_or(Error::Interrupted)
+    }
     pub fn observation(&self) -> Result<(&Link, &Wireguard)> {
         let n = self.inner.as_ref().ok_or(Error::Interrupted)?;
         n.creator()?;

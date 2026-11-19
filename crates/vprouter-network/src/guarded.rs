@@ -7,7 +7,11 @@ use crate::{
     audit::{expected_rules, same},
     socket::{Completion, deadline},
 };
-pub use activation::{ActivationStep, BoundLinks, BoundReceipts, OfflineWitness};
+#[cfg(feature = "lab")]
+pub use activation::lab as activation_lab;
+pub use activation::{
+    ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
+};
 pub use host_addition::{HostAdditionPlan, planned_host_link_index};
 pub use host_admission::PendingHostAdmission;
 use netlink_packet_route::{
@@ -424,6 +428,9 @@ impl HostModel {
         }
         exact(actual, &self.expected(None, None)).map_err(|_| Error::HostDrift)
     }
+    /// Model-invariant fixture only since WP-K: the keyed `activate_quarantined`
+    /// was its last product caller; `promote` is the A4 path.
+    #[cfg(test)]
     fn add(&mut self, owner: &str, delta: Snapshot, actual: &Snapshot) -> Result<()> {
         self.owner(owner)?;
         if self.removing.is_some()
@@ -699,8 +706,6 @@ pub struct ActiveLinks {
     wg: DownLink,
     pair: VethPair,
     host_authority: HostAuthority,
-    transport_expected: Snapshot,
-    data_expected: Snapshot,
 }
 /// Retained fixed daemon metadata, not process authorization or readiness.
 /// Only native observations against an existing ActiveLinks can construct it.
@@ -860,12 +865,10 @@ impl ActiveLinks {
         data: &mut NativeNetwork,
     ) -> Result<()> {
         self.bind(host, transport, data)?;
-        let t = transport.observe_with_wireguard()?;
-        let d = data.observe_with_wireguard()?;
-        exact(&t, &self.transport_expected).map_err(|_| Error::TransportDrift)?;
-        exact(&d, &self.data_expected).map_err(|_| Error::DataDrift)?;
-        data.configuration(self.wg.index(), deadline())?;
-        data.plan.bootstrap_structure(&d, self.wg.index())
+        // WP-K: the WG-bearing DATA read here was a tainting GetDevice. The
+        // secret-free product path is `BoundLinks::*_public` over
+        // `ObservedData`; this keyed handle refuses before any device read.
+        Err(Error::Foreign)
     }
     pub fn pin_daemon_metadata(
         &self,
@@ -891,59 +894,26 @@ impl ActiveLinks {
         host: &mut NativeNetwork,
         transport: &mut NativeNetwork,
         data: &mut NativeNetwork,
-        declaration: Option<DaemonDeclaration>,
+        _declaration: Option<DaemonDeclaration>,
     ) -> Result<DaemonLinks> {
         self.bind(host, transport, data)?;
-        exact(
-            &transport.observe_with_wireguard()?,
-            &self.transport_expected,
-        )
-        .map_err(|_| Error::TransportDrift)?;
-        let first = data.observe_with_wireguard()?;
-        let tun = daemon_data_authorized(&first, &self.data_expected, None, declaration.as_ref())?;
-        // Transitional DOWN or changing shapes cannot become the baseline.
-        let second = data.observe_with_wireguard()?;
-        daemon_data_authorized(
-            &second,
-            &self.data_expected,
-            Some(&tun),
-            declaration.as_ref(),
-        )?;
-        data.configuration(self.wg.index(), deadline())?;
-        Ok(DaemonLinks {
-            namespace: data.namespace,
-            wg_index: self.wg.index(),
-            alias: self.wg.link.alias.clone(),
-            tun,
-            declaration,
-        })
+        // WP-K: the WG-bearing DATA read here was a tainting GetDevice. The
+        // secret-free product path is `BoundLinks::*_public` over
+        // `ObservedData`; this keyed handle refuses before any device read.
+        Err(Error::Foreign)
     }
     pub fn audit_daemon_namespaces(
         &self,
         host: &mut NativeNetwork,
         transport: &mut NativeNetwork,
         data: &mut NativeNetwork,
-        daemon: &DaemonLinks,
+        _daemon: &DaemonLinks,
     ) -> Result<()> {
         self.bind(host, transport, data)?;
-        if daemon.namespace != data.namespace
-            || daemon.wg_index != self.wg.index()
-            || daemon.alias != self.wg.link.alias
-        {
-            return Err(Error::NamespaceUnverified);
-        }
-        exact(
-            &transport.observe_with_wireguard()?,
-            &self.transport_expected,
-        )
-        .map_err(|_| Error::TransportDrift)?;
-        daemon_data_authorized(
-            &data.observe_with_wireguard()?,
-            &self.data_expected,
-            Some(&daemon.tun),
-            daemon.declaration.as_ref(),
-        )?;
-        data.configuration(self.wg.index(), deadline())
+        // WP-K: the WG-bearing DATA read here was a tainting GetDevice. The
+        // secret-free product path is `BoundLinks::*_public` over
+        // `ObservedData`; this keyed handle refuses before any device read.
+        Err(Error::Foreign)
     }
     /// Fresh privileged native evidence; original check start remains the age
     /// anchor across all dumps and any later serialization/acknowledgement.
@@ -952,29 +922,13 @@ impl ActiveLinks {
         host: &mut NativeNetwork,
         transport: &mut NativeNetwork,
         data: &mut NativeNetwork,
-        daemon: &DaemonLinks,
+        _daemon: &DaemonLinks,
     ) -> Result<(f64, f64)> {
-        let checked_at = vprouter_core::health::boot_seconds();
-        self.audit_daemon_namespaces(host, transport, data, daemon)?;
-        let wg = data.checked_wireguard(self.wg.index(), deadline())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| Error::Drifted)?
-            .as_secs_f64();
-        let handshake = wg
-            .peers
-            .first()
-            .and_then(|peer| peer.handshake_unix)
-            .ok_or(Error::Drifted)?;
-        let age = now - handshake;
-        if !handshake.is_finite()
-            || handshake <= 0.
-            || !age.is_finite()
-            || !(0.0..180.).contains(&age)
-        {
-            return Err(Error::Drifted);
-        }
-        Ok((checked_at, age))
+        self.bind(host, transport, data)?;
+        // WP-K: the WG-bearing DATA read here was a tainting GetDevice. The
+        // secret-free product path is `BoundLinks::*_public` over
+        // `ObservedData`; this keyed handle refuses before any device read.
+        Err(Error::Foreign)
     }
     /// Fixed native half of consuming retirement. The caller retains original
     /// ownership and supplies its native no-producer fence before EACH deletion.
@@ -1258,143 +1212,12 @@ impl NativeNetwork {
         enforcement: &mut Enforcement,
         authority: &HostAuthority,
     ) -> Result<ActiveLinks> {
-        let result = (|| {
-            verify(enforcement, host, transport, data, Stage::Offline)?;
-            if host.plan != transport.plan
-                || host.plan != data.plan
-                || host.namespace != pair.host.namespace
-                || transport.namespace != pair.transport.namespace
-                || data.namespace != wg.namespace
-                || pair.host.link.peer_index != Some(pair.transport.index())
-                || pair.transport.link.peer_index != Some(pair.host.index())
-            {
-                return Err(Error::NamespaceUnverified);
-            }
-            let end = deadline();
-            host.owned_down(&pair.host, end)?;
-            transport.owned_down(&pair.transport, end)?;
-            data.owned_down(&wg, end)?;
-            data.configuration(wg.index(), end)?;
-            let mut hb = host.observe_with_wireguard()?;
-            hb.links.retain(|l| l.index != pair.host.index());
-            authority.bind(host)?;
-            exact(
-                &hb,
-                &authority
-                    .model
-                    .try_borrow()
-                    .map_err(|_| Error::Interrupted)?
-                    .expected(None, None),
-            )
-            .map_err(|_| Error::HostDrift)?;
-            let tb = transport.observe_with_wireguard()?;
-            let db = data.observe_with_wireguard()?;
-            let tl = pristine(&tb, &pair.transport.link)?;
-            let dl = pristine(&db, &wg.link)?;
-            let (hip, tip) = host.plan.transport_addresses();
-            macro_rules! step {
-                ($stage:literal,$op:expr) => {{
-                    verify(enforcement, host, transport, data, Stage::Offline)?;
-                    $op.map_err(|e| match e {
-                        Error::KernelErrno(errno) => Error::ActivationKernel {
-                            step: $stage,
-                            errno,
-                        },
-                        other => other,
-                    })?;
-                }};
-            }
-            // Every usable operation is behind a fresh three-scope audit.
-            step!(
-                "host_ipv6_autoconf_none",
-                host.no_ipv6_autoconf(pair.host.index(), end)
-            );
-            step!(
-                "transport_ipv6_autoconf_none",
-                transport.no_ipv6_autoconf(pair.transport.index(), end)
-            );
-            step!(
-                "data_ipv6_autoconf_none",
-                data.no_ipv6_autoconf(wg.index(), end)
-            );
-            step!(
-                "host_address",
-                host.add_address(pair.host.index(), hip, end)
-            );
-            step!(
-                "transport_address",
-                transport.add_address(pair.transport.index(), tip, end)
-            );
-            step!(
-                "data_address",
-                data.add_address(wg.index(), data.plan.address(), end)
-            );
-            step!("data_loopback_up", data.up(dl, end));
-            step!("transport_loopback_up", transport.up(tl, end));
-            step!("data_wg_up", data.up(wg.index(), end));
-            step!(
-                "transport_veth_up",
-                transport.up(pair.transport.index(), end)
-            );
-            step!("host_veth_up", host.up(pair.host.index(), end));
-            step!(
-                "host_peer_route",
-                host.add_route(tip, 32, pair.host.index(), Some(hip), None, end)
-            );
-            step!(
-                "transport_host_route",
-                transport.add_route(hip, 32, pair.transport.index(), Some(tip), None, end)
-            );
-            step!(
-                "transport_endpoint_route",
-                transport.add_route(
-                    *transport.plan.endpoint().ip(),
-                    32,
-                    pair.transport.index(),
-                    Some(tip),
-                    Some(hip),
-                    end
-                )
-            );
-            step!(
-                "data_default",
-                data.add_route(
-                    Ipv4Addr::UNSPECIFIED,
-                    0,
-                    wg.index(),
-                    Some(data.plan.address()),
-                    None,
-                    end
-                )
-            );
-            verify(enforcement, host, transport, data, Stage::Offline)?;
-            let hs = host.observe_with_wireguard()?;
-            let ts = transport.observe_with_wireguard()?;
-            let ds = data.observe_with_wireguard()?;
-            data.plan.bootstrap_structure(&ds, wg.index())?;
-            transport_shape(&ts, &transport.plan, &pair.transport.link, tl)?;
-            host_shape(&hs, &hb, &pair.host.link, hip, tip)?;
-            authority
-                .model
-                .try_borrow_mut()
-                .map_err(|_| Error::Interrupted)?
-                .add(
-                    host.plan.ownership_alias(),
-                    host_delta(&pair.host.link, hip, tip),
-                    &hs,
-                )?;
-            Ok(ActiveLinks {
-                wg,
-                pair,
-                host_authority: authority.clone(),
-                transport_expected: ts,
-                data_expected: ds,
-            })
-        })();
-        if result.is_err() {
-            enforcement.offline().map_err(|_| Error::Drifted)?;
-        }
-        result
+        // WP-K: superseded by `activate_bound` (A4) + `BoundLinks::audit_public`
+        // (A5). This keyed path verified the device with GetDevice, which taints
+        // the guard, so it refuses before any mutation or read. The receipts
+        // are dropped unused, exactly as an early error always dropped them.
+        let _ = (host, transport, data, pair, wg, enforcement, authority);
+        Err(Error::Foreign)
     }
     fn no_ipv6_autoconf(&mut self, index: u32, end: Instant) -> Result<()> {
         let mut m = LinkMessage::default();

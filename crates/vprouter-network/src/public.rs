@@ -387,20 +387,8 @@ pub(crate) mod tests {
         (
             "crates/vprouter-network/src/guarded.rs",
             "host",
-            9,
+            7,
             NO_WIREGUARD,
-        ),
-        (
-            "crates/vprouter-network/src/guarded.rs",
-            "transport",
-            5,
-            PENDING_A5,
-        ),
-        (
-            "crates/vprouter-network/src/guarded.rs",
-            "data",
-            6,
-            PENDING_A5,
         ),
         (
             "crates/vprouter-worker/src/engine.rs",
@@ -429,6 +417,8 @@ pub(crate) mod tests {
     const SECRET_FREE: &[&str] = &[
         "crates/vprouter-network/src/public.rs",
         "crates/vprouter-network/src/secret_role/observer.rs",
+        // WP-K: the A4/A5 activation product path.
+        "crates/vprouter-network/src/guarded/activation.rs",
     ];
     /// The needles are assembled at run time so that this guard's own text
     /// cannot satisfy the inventory it enforces.
@@ -543,8 +533,9 @@ pub(crate) mod tests {
                 "unknown class"
             );
         }
-        // The migration list itself: exactly the three product reads WP-E A5
-        // must convert. Any further WG-bearing product read fails above as
+        // The migration list itself: the one product read still to convert
+        // (WP-F's worker engine). WP-K moved guarded.rs transport/data onto
+        // `ObservedData`. Any further WG-bearing product read fails above as
         // undeclared, and converting one of these fails the row check.
         let pending: Vec<_> = DECLARED
             .iter()
@@ -553,11 +544,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             pending,
-            [
-                ("crates/vprouter-network/src/guarded.rs", "transport", 5),
-                ("crates/vprouter-network/src/guarded.rs", "data", 6),
-                ("crates/vprouter-worker/src/engine.rs", "self.network", 1),
-            ]
+            [("crates/vprouter-worker/src/engine.rs", "self.network", 1)]
         );
     }
 }

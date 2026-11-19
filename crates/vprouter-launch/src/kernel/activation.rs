@@ -1,24 +1,39 @@
-//! Product seams for the activation continuation (P55 §1.3 A2–A6). Safe code
-//! only: no fork, descriptor or namespace entry happens here yet.
+//! Product producers for the activation continuation (P55 §1.3 A1–A5).
 //!
-//! Each seam whose product wiring lives in another work package returns
-//! `Err(ActivationError::Unavailable)`, so the product continuation keeps
-//! refusing before any Offline transition or link change. The parent stays
-//! `secret_boundary::pristine()`: no seam may call `NativeNetwork::observe`,
-//! `configuration` or `wireguard` on a namespace that holds WireGuard
+//! Every producer here works on borrowed custody: the chain's verified move
+//! receipts, the three scope networks, the DATA observer and an Offline
+//! witness. Nothing here creates, deletes or releases a resource. The parent
+//! stays `secret_boundary::pristine()`: DATA is read only through
+//! `ObservedData` (a confined, bounded `WireguardObserver` sample), never
+//! through `NativeNetwork::observe`, `configuration` or `wireguard`
 //! (runtime-plan.md "Activation"; native.rs GetDevice marks ingress).
 use super::super::{Error, owned::Identity};
+use std::os::fd::AsFd;
+use vprouter_linux::platform::{ForwardingAdmission, Refusal};
+use vprouter_network::{
+    ActivationStep, BoundLinks, BoundReceipts, HostAuthority, NativeNetwork, ObservedData,
+    OfflineWitness,
+};
 
 /// Typed activation failure. Carries no external payload or key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivationError {
-    /// Product wiring for this seam is owned by another work package.
+    /// Product wiring for this step is owned by another work package.
     Unavailable,
     /// Ordering or custody refusal inside the continuation.
     Refused,
     /// Three-scope Offline could not be restored after a failure. Every
     /// resource stays retained and the lifecycle must be treated as drifted.
     OfflineLost,
+    /// A3 read-only forwarding admission refused (`scope`: 0 host, 2 DATA).
+    Forwarding {
+        scope: u8,
+        refusal: Refusal,
+    },
+    /// A3: DATA IPv6 is not disabled (kernel.rs `data_ipv6_disabled`).
+    DataIpv6,
+    /// A5 ran but the parent is no longer `pristine()`.
+    Tainted,
     Network(vprouter_network::Error),
     Launch(Error),
 }
@@ -30,7 +45,10 @@ impl ActivationError {
         match self {
             ActivationError::Unavailable => Error::LaunchUnavailable,
             ActivationError::Refused => Error::OwnershipMismatch,
-            ActivationError::OfflineLost => Error::NetworkPolicy,
+            ActivationError::OfflineLost
+            | ActivationError::Forwarding { .. }
+            | ActivationError::DataIpv6 => Error::NetworkPolicy,
+            ActivationError::Tainted => Error::UnsafeInput,
             ActivationError::Network(_) => Error::NetworkOperation,
             ActivationError::Launch(e) => e,
         }
@@ -47,7 +65,7 @@ pub(crate) struct Receipts {
 }
 
 /// A5 result: a digest over the secret-free public observation of all three
-/// scopes plus the projected `PublicWireguard` of DATA.
+/// scopes plus the stable projection of DATA's `PublicWireguard`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PublicAudit {
     digest: [u8; 32],
@@ -69,78 +87,268 @@ impl PublicAudit {
     }
 }
 
-/// Receipts for A1/A4 from the chain's verified moves.
-pub(crate) fn chain_receipts() -> Result<Receipts, ActivationError> {
-    // integration (WP-D): VerifiedWireguardMove / VerifiedVethHostMove
-    // accessors for the moved DownLink and its verified namespace.
-    Err(ActivationError::Unavailable)
+fn network(e: vprouter_network::Error) -> ActivationError {
+    ActivationError::Network(e)
 }
 
-/// A2: leave Bootstrap for three-scope Offline via the fixed netfilter_role
-/// child, then read Offline back. `Ok(true)` only after the readback.
-pub(crate) fn enter_offline() -> Result<bool, ActivationError> {
-    // integration (netfilter_role): fixed Offline job + Offline readback.
-    Err(ActivationError::Unavailable)
+/// A1 receipts from the chain's verified moves (`BoundReceipts::from_moves`):
+/// three distinct namespaces and three nonzero indices, or a refusal.
+pub(crate) fn chain_receipts(links: &BoundReceipts<'_>) -> Result<Receipts, ActivationError> {
+    receipts_from(links.identities())
+}
+type Identities = ([(u64, u64); 3], [u32; 3]);
+fn receipts_from((namespaces, indices): Identities) -> Result<Receipts, ActivationError> {
+    let [h, t, d] = namespaces;
+    if h == t || h == d || t == d || indices.contains(&0) {
+        return Err(ActivationError::Refused);
+    }
+    Ok(Receipts {
+        namespaces: namespaces.map(|(dev, ino)| Identity { dev, ino }),
+        links: indices,
+    })
 }
 
-/// Rollback for every failure at or after A2. Must be idempotent.
-pub(crate) fn restore_offline() -> Result<(), ActivationError> {
-    // integration (netfilter_role): same fixed Offline job, readback only.
-    Err(ActivationError::Unavailable)
+/// A2: leave Bootstrap for three-scope Offline (quarantine reinstalled on
+/// every scope), then a fresh Offline readback. `Ok(true)` only after it.
+pub(crate) fn enter_offline(
+    w: &mut (impl OfflineWitness + ?Sized),
+) -> Result<bool, ActivationError> {
+    w.restore_offline().map_err(network)?;
+    w.verify_offline(ActivationStep::Baseline)
+        .map_err(network)?;
+    Ok(true)
 }
 
-/// A3: read-only forwarding/IPv6 admission (host ip_forward==1, DATA
-/// ip_forward==1, DATA IPv6 disabled). Never writes a host sysctl.
-pub(crate) fn admit_forwarding() -> Result<bool, ActivationError> {
-    // integration (WP-B): ForwardingAdmission readback.
-    Err(ActivationError::Unavailable)
+/// Rollback for every failure at or after A2. Idempotent: the same fixed
+/// three-scope Offline install plus readback.
+pub(crate) fn restore_offline(
+    w: &mut (impl OfflineWitness + ?Sized),
+) -> Result<(), ActivationError> {
+    w.restore_offline()
+        .map_err(|_| ActivationError::OfflineLost)
+}
+
+/// Pure A3 verdict over the three read-only facts. Kept separate so the
+/// refusal mapping is testable without entering a namespace.
+fn forwarding_verdict(
+    host: vprouter_linux::platform::Admitted<ForwardingAdmission>,
+    data: vprouter_linux::platform::Admitted<ForwardingAdmission>,
+    data_ipv6_disabled: bool,
+) -> Result<bool, ActivationError> {
+    host.and_then(ForwardingAdmission::admit)
+        .map_err(|refusal| ActivationError::Forwarding { scope: 0, refusal })?;
+    data.and_then(ForwardingAdmission::admit)
+        .map_err(|refusal| ActivationError::Forwarding { scope: 2, refusal })?;
+    if !data_ipv6_disabled {
+        return Err(ActivationError::DataIpv6);
+    }
+    Ok(true)
+}
+
+/// A3: read-only forwarding/IPv6 admission: host `ip_forward == 1` (current
+/// namespace), DATA `ip_forward == 1` and DATA IPv6 disabled (kernel.rs
+/// `data_ipv6_disabled`, the same check as the chain's DATA preparation).
+/// Opens procfs read-only; never writes a sysctl. Requires one thread.
+pub(crate) fn admit_forwarding(data_namespace: impl AsFd) -> Result<bool, ActivationError> {
+    let host = ForwardingAdmission::probe();
+    let (data, ipv6) = super::network_scope(data_namespace, || {
+        Ok((
+            ForwardingAdmission::probe(),
+            super::data_ipv6_disabled().is_ok(),
+        ))
+    })
+    .map_err(ActivationError::Launch)?;
+    forwarding_verdict(host, data, ipv6)
 }
 
 /// A4: `NativeNetwork::activate_bound` over the chain's moved DOWN links,
-/// behind the A2 Offline witness.
+/// behind the A2 Offline witness. Receipts that do not match the journalled
+/// A1 receipts (a foreign chain, a swapped link) are refused before any read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_links(
-    _receipts: &Receipts,
-) -> Result<Option<vprouter_network::BoundLinks>, ActivationError> {
-    // integration (WP-D): BoundReceipts from the moved DownLink receipts and
-    // an OfflineWitness over the netfilter_role readback.
-    Err(ActivationError::Unavailable)
+    receipts: &Receipts,
+    links: BoundReceipts<'_>,
+    host: &mut NativeNetwork,
+    transport: &mut NativeNetwork,
+    data: &mut NativeNetwork,
+    offline: &mut (impl OfflineWitness + ?Sized),
+    authority: &HostAuthority,
+) -> Result<BoundLinks, ActivationError> {
+    require_journalled(receipts, links.identities())?;
+    let mut offline = Witness(offline);
+    NativeNetwork::activate_bound(host, transport, data, links, &mut offline, authority)
+        .map_err(network)
+}
+/// The receipts presented at A4 must be exactly the ones journalled at A1.
+fn require_journalled(journal: &Receipts, presented: Identities) -> Result<(), ActivationError> {
+    if receipts_from(presented)? != *journal {
+        return Err(ActivationError::Refused);
+    }
+    Ok(())
+}
+/// Sized adapter so an unsized witness can be passed to `activate_bound`.
+struct Witness<'a, W: OfflineWitness + ?Sized>(&'a mut W);
+impl<W: OfflineWitness + ?Sized> OfflineWitness for Witness<'_, W> {
+    fn verify_offline(&mut self, step: ActivationStep) -> vprouter_network::Result<()> {
+        self.0.verify_offline(step)
+    }
+    fn restore_offline(&mut self) -> vprouter_network::Result<()> {
+        self.0.restore_offline()
+    }
 }
 
-/// A5 seam. Must stay secret-free: never `NativeNetwork::observe()` on DATA.
+/// Stable digest input: bound identities plus the planned public identity
+/// (handshake times and byte counters are volatile and excluded).
+fn audit_digest(
+    links: &BoundLinks,
+    observed: &vprouter_network::PublicWireguard,
+) -> Result<[u8; 32], ActivationError> {
+    use sha2::Digest;
+    let mut device = observed.device.clone();
+    for p in &mut device.peers {
+        p.handshake_unix = None;
+    }
+    let bytes = serde_json::to_vec(&(links.namespaces(), links.indices(), &device))
+        .map_err(|_| ActivationError::Refused)?;
+    Ok(sha2::Sha256::digest(&bytes).into())
+}
+
+/// A5: host model + transport metadata + DATA through `ObservedData` (read,
+/// one bounded confined sample, read), then the planned public identity.
+/// Must leave the parent `pristine()`; a tainted parent is a refusal.
 pub(crate) fn audit_public(
-    _links: &vprouter_network::BoundLinks,
+    links: &BoundLinks,
+    host: &mut NativeNetwork,
+    transport: &mut NativeNetwork,
+    data: &mut ObservedData,
 ) -> Result<PublicAudit, ActivationError> {
-    // integration (WP-D): observe_public + PublicWireguard
-    Err(ActivationError::Unavailable)
-}
-
-/// A6: fresh three-scope Bootstrap through the kernel/bootstrap.rs release
-/// gate. Returns the digest journalled in `ActivationResult`.
-pub(crate) fn rebootstrap() -> Result<Option<[u8; 32]>, ActivationError> {
-    // integration (kernel/bootstrap.rs): fresh lifecycle, not the consumed chain.
-    Err(ActivationError::Unavailable)
+    if !vprouter_core::secret_boundary::pristine() {
+        return Err(ActivationError::Tainted);
+    }
+    let observed = links.audit_public(host, transport, data).map_err(network)?;
+    if !vprouter_core::secret_boundary::pristine() {
+        return Err(ActivationError::Tainted);
+    }
+    Ok(PublicAudit {
+        digest: audit_digest(links, &observed)?,
+        observed_at: vprouter_core::health::boot_seconds(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vprouter_network::Error as N;
+    #[derive(Default)]
+    struct Fake {
+        log: Vec<&'static str>,
+        restore: Option<N>,
+        verify: Option<N>,
+    }
+    impl OfflineWitness for Fake {
+        fn verify_offline(&mut self, step: ActivationStep) -> vprouter_network::Result<()> {
+            assert_eq!(step, ActivationStep::Baseline);
+            self.log.push("verify");
+            self.verify.map_or(Ok(()), Err)
+        }
+        fn restore_offline(&mut self) -> vprouter_network::Result<()> {
+            self.log.push("restore");
+            self.restore.map_or(Ok(()), Err)
+        }
+    }
+    fn ids() -> Identities {
+        ([(1, 10), (1, 11), (1, 12)], [4, 5, 6])
+    }
     #[test]
-    fn product_seams_refuse_and_stay_pristine() {
-        let before = vprouter_core::secret_boundary::pristine();
-        assert_eq!(chain_receipts(), Err(ActivationError::Unavailable));
-        assert_eq!(enter_offline(), Err(ActivationError::Unavailable));
-        assert_eq!(restore_offline(), Err(ActivationError::Unavailable));
-        assert_eq!(admit_forwarding(), Err(ActivationError::Unavailable));
-        assert_eq!(rebootstrap(), Err(ActivationError::Unavailable));
-        let receipts = Receipts {
-            namespaces: [Identity { dev: 1, ino: 2 }; 3],
-            links: [1, 2, 3],
+    fn receipts_are_distinct_nonzero_and_must_match_the_journal() {
+        let r = receipts_from(ids()).unwrap();
+        assert_eq!(r.links, [4, 5, 6]);
+        assert_eq!(r.namespaces[2], Identity { dev: 1, ino: 12 });
+        let (mut ns, mut ix) = ids();
+        ns[2] = ns[0];
+        assert_eq!(receipts_from((ns, ix)), Err(ActivationError::Refused));
+        ix[1] = 0;
+        assert_eq!(receipts_from((ids().0, ix)), Err(ActivationError::Refused));
+        assert_eq!(require_journalled(&r, ids()), Ok(()));
+        // A foreign chain (other DATA namespace, other WireGuard index) or a
+        // swapped pair is refused before activate_bound reads anything.
+        let (mut ns, mut ix) = ids();
+        ns[2] = (1, 99);
+        assert_eq!(
+            require_journalled(&r, (ns, ids().1)),
+            Err(ActivationError::Refused)
+        );
+        ix[2] = 7;
+        assert_eq!(
+            require_journalled(&r, (ids().0, ix)),
+            Err(ActivationError::Refused)
+        );
+        let (_, ix) = ids();
+        assert_eq!(
+            require_journalled(&r, (ids().0, [ix[1], ix[0], ix[2]])),
+            Err(ActivationError::Refused)
+        );
+    }
+    #[test]
+    fn offline_is_installed_then_read_back_and_restore_failure_is_lost() {
+        let mut w = Fake::default();
+        assert_eq!(enter_offline(&mut w), Ok(true));
+        assert_eq!(w.log, ["restore", "verify"]);
+        let mut w = Fake {
+            verify: Some(N::Drifted),
+            ..Fake::default()
         };
-        assert!(matches!(
-            bind_links(&receipts),
-            Err(ActivationError::Unavailable)
-        ));
-        assert_eq!(vprouter_core::secret_boundary::pristine(), before);
+        assert_eq!(
+            enter_offline(&mut w),
+            Err(ActivationError::Network(N::Drifted))
+        );
+        let mut w = Fake {
+            restore: Some(N::Interrupted),
+            ..Fake::default()
+        };
+        assert_eq!(
+            enter_offline(&mut w),
+            Err(ActivationError::Network(N::Interrupted))
+        );
+        assert_eq!(w.log, ["restore"]);
+        assert_eq!(restore_offline(&mut w), Err(ActivationError::OfflineLost));
+        let w: &mut dyn OfflineWitness = &mut Fake::default();
+        assert_eq!(restore_offline(w), Ok(()));
+    }
+    #[test]
+    fn forwarding_admission_is_read_only_and_maps_each_refusal() {
+        let on = || Ok(ForwardingAdmission { host_ipv4: true });
+        let off = || Ok(ForwardingAdmission { host_ipv4: false });
+        assert_eq!(forwarding_verdict(on(), on(), true), Ok(true));
+        assert_eq!(
+            forwarding_verdict(off(), on(), true),
+            Err(ActivationError::Forwarding {
+                scope: 0,
+                refusal: Refusal::HostIpv4ForwardingDisabled
+            })
+        );
+        assert_eq!(
+            forwarding_verdict(on(), Err(Refusal::HostIpv4ForwardingUnreadable), true),
+            Err(ActivationError::Forwarding {
+                scope: 2,
+                refusal: Refusal::HostIpv4ForwardingUnreadable
+            })
+        );
+        assert_eq!(
+            forwarding_verdict(on(), off(), true),
+            Err(ActivationError::Forwarding {
+                scope: 2,
+                refusal: Refusal::HostIpv4ForwardingDisabled
+            })
+        );
+        assert_eq!(
+            forwarding_verdict(on(), on(), false),
+            Err(ActivationError::DataIpv6)
+        );
+        // The producer has no write path: only probe() reads appear in it.
+        let src = include_str!("activation.rs");
+        let body = &src[src.find("fn admit_forwarding").unwrap()..src.find("/// A4:").unwrap()];
+        assert!(!body.contains("write") && !body.contains("OpenOptions"));
     }
     #[test]
     fn activation_errors_map_to_fixed_launch_errors() {
@@ -148,8 +356,17 @@ mod tests {
             (ActivationError::Unavailable, Error::LaunchUnavailable),
             (ActivationError::Refused, Error::OwnershipMismatch),
             (ActivationError::OfflineLost, Error::NetworkPolicy),
+            (ActivationError::DataIpv6, Error::NetworkPolicy),
             (
-                ActivationError::Network(vprouter_network::Error::Drifted),
+                ActivationError::Forwarding {
+                    scope: 0,
+                    refusal: Refusal::HostIpv4ForwardingDisabled,
+                },
+                Error::NetworkPolicy,
+            ),
+            (ActivationError::Tainted, Error::UnsafeInput),
+            (
+                ActivationError::Network(N::Drifted),
                 Error::NetworkOperation,
             ),
             (ActivationError::Launch(Error::Deadline), Error::Deadline),

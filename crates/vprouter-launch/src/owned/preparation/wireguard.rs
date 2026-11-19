@@ -63,15 +63,8 @@ impl History {
         preparation: &super::History,
         index: usize,
     ) -> Result<()> {
-        let expected = [
-            Kind::Sockets,
-            Kind::Provision,
-            Kind::Query,
-            Kind::DataSockets,
-            Kind::Move,
-        ]
-        .get(index)
-        .ok_or(Error::OwnershipMismatch)?;
+        // `Kind::Observation` is never an original slot: refused at every index.
+        let expected = Kind::ORIGINAL.get(index).ok_or(Error::OwnershipMismatch)?;
         if &self.kind != expected
             || self.request == [0; 32]
             || (if self.kind == Kind::DataSockets {
@@ -623,5 +616,26 @@ impl Server {
         #[cfg(test)]
         span.finish();
         Ok(Some(r))
+    }
+}
+
+#[cfg(test)]
+mod observation_kind_tests {
+    use super::Kind;
+    #[test]
+    fn observation_kind_is_journalled_by_name_and_never_an_original_slot() {
+        assert_eq!(
+            serde_json::to_string(&Kind::Observation).unwrap(),
+            "\"observation\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Kind>("\"observation\"").unwrap(),
+            Kind::Observation
+        );
+        // History::validate takes its expected kind from ORIGINAL by index, so
+        // an observation entry is refused at every one of the five slots.
+        assert!(!Kind::ORIGINAL.contains(&Kind::Observation));
+        assert_eq!(Kind::ORIGINAL.len(), 5);
+        assert_eq!(Kind::ORIGINAL[4], Kind::Move);
     }
 }

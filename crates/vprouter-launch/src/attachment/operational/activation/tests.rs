@@ -242,7 +242,7 @@ fn activation_orders_journal_offline_links_audit_then_permit() {
     assert_eq!(owner.audit().map(|a| a.digest()), Ok([5; 32]));
     assert!(owner.outcome().is_ok());
     assert_eq!(owner.reaudit().map(|a| a.observed_at()), Ok(60.));
-    // A failed re-audit (product: Unavailable) restores Offline and poisons.
+    // A failed re-audit restores Offline and poisons.
     w.borrow_mut().fail_at = Some(Ev::Audit);
     assert_eq!(owner.reaudit(), Err(FAULT));
     assert_eq!(w.borrow().policy, Policy::Offline);
@@ -376,9 +376,18 @@ fn dropping_activated_owner_or_pending_after_offline_restores_offline() {
 
 #[test]
 fn product_requires_a_bootstrapped_owner_and_leaves_slot_untouched() {
+    struct Lent;
+    impl Custody for Lent {
+        fn parts(&mut self) -> Result<Parts<'_>> {
+            Err(ActivationError::Refused)
+        }
+        fn fresh_bootstrap(&mut self) -> Result<Option<[u8; 32]>> {
+            Err(ActivationError::Refused)
+        }
+    }
     let mut slot = None;
     assert!(matches!(
-        PendingActivation::new(&mut slot),
+        PendingActivation::new(&mut slot, Box::new(Lent)),
         Err(ActivationError::Launch(
             super::super::super::super::Error::Interrupted
         ))

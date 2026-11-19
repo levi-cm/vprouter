@@ -15,6 +15,20 @@ pub(crate) enum Kind {
     Query,
     DataSockets,
     Move,
+    /// One bounded confined `WireguardObserver` sample window in DATA after
+    /// activation (WP-D `start_sample`). Never one of the five original chain
+    /// slots; `Request::new` refuses it until its release gate is wired.
+    Observation,
+}
+impl Kind {
+    /// The five original transport operations, in journal slot order.
+    pub(crate) const ORIGINAL: [Kind; 5] = [
+        Kind::Sockets,
+        Kind::Provision,
+        Kind::Query,
+        Kind::DataSockets,
+        Kind::Move,
+    ];
 }
 struct Input {
     member: String,
@@ -40,7 +54,7 @@ impl Request {
         kernel::secret::seal_parent()?;
         kernel::owner_admission_permitted()?;
         let requested_at = vprouter_core::health::boot_seconds();
-        if kind == Kind::Move {
+        if matches!(kind, Kind::Move | Kind::Observation) {
             return Err(Error::OwnershipMismatch);
         }
         Self::at(owner, kind, requested_at, None)
@@ -158,7 +172,7 @@ impl Request {
             (Some(m), Kind::Move) if m.request().requested_at() == self.requested_at => {
                 m.require()?
             }
-            (None, kind) if kind != Kind::Move => (),
+            (None, kind) if !matches!(kind, Kind::Move | Kind::Observation) => (),
             _ => return Err(Error::OwnershipMismatch),
         }
         let now = vprouter_core::health::boot_seconds();

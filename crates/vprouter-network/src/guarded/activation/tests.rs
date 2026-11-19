@@ -644,3 +644,37 @@ fn bound_activation_kernel_refusal_names_the_step_and_restores_offline() {
     assert_eq!(witness.verified, [ActivationStep::Baseline]);
     assert!(other.activate(&mut Witness::default()).is_ok());
 }
+
+/// WP-K D request 2: every remaining tainting read in the guard is on the host
+/// scope (the planned device never exists there), and no guard file issues a
+/// device query itself. DATA is reached only through `ObservedData`.
+#[test]
+fn guard_product_reads_are_secret_free() {
+    let call = format!(".observe{}()", "_with_wireguard");
+    let guard = include_str!("../../guarded.rs");
+    let mut receivers = Vec::new();
+    for (at, _) in guard.match_indices(call.as_str()) {
+        let head = guard[..at].trim_end();
+        let start = head
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .map_or(0, |i| i + 1);
+        receivers.push(&head[start..]);
+    }
+    assert_eq!(
+        receivers, ["host"; 7],
+        "non-host tainting read in guarded.rs"
+    );
+    for (name, text) in [
+        ("guarded.rs", guard),
+        ("guarded/activation.rs", include_str!("../activation.rs")),
+    ] {
+        for needle in [
+            format!(".config{}(", "uration"),
+            format!(".checked{}(", "_wireguard"),
+            format!(".wire{}(", "guard"),
+        ] {
+            assert!(!text.contains(needle.as_str()), "{name} issues {needle}");
+        }
+    }
+    assert!(!include_str!("../activation.rs").contains(call.as_str()));
+}

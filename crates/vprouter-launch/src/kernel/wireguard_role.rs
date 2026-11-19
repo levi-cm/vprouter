@@ -365,6 +365,8 @@ impl Child {
                     .map_err(map)?,
                 )
             }
+            // WP-K D request 4: observation has no original release gate here.
+            Kind::Observation => return Err(Error::OwnershipMismatch),
             Kind::Move => {
                 if previous.len() != 4 {
                     return Err(Error::OwnershipMismatch);

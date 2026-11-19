@@ -40,10 +40,37 @@ pub(crate) trait Driver: 'static {
     fn reaped(&self) -> bool;
 }
 
+/// Everything A1–A6 borrow from the retained custody chain, lent for one step
+/// at a time. The receipts are borrowed from the chain's verified moves
+/// (`BoundReceipts::from_moves`) and stay with them on every outcome; DATA is
+/// handed over as a network only until A5 adopts it into `observed`.
+pub(crate) struct Parts<'a> {
+    pub(crate) receipts: vprouter_network::BoundReceipts<'a>,
+    pub(crate) host: &'a mut vprouter_network::NativeNetwork,
+    pub(crate) transport: &'a mut vprouter_network::NativeNetwork,
+    pub(crate) data: &'a mut Option<vprouter_network::NativeNetwork>,
+    pub(crate) observed: &'a mut Option<vprouter_network::ObservedData>,
+    pub(crate) data_namespace: std::os::fd::BorrowedFd<'a>,
+    /// Three-scope Offline: `vprouter_network::EnforcementOffline` in product.
+    pub(crate) offline: &'a mut dyn vprouter_network::OfflineWitness,
+    pub(crate) authority: &'a vprouter_network::HostAuthority,
+}
+/// Lends [`Parts`] from the custody chain that holds them. Implemented by the
+/// chain's owner: the move receipts live in `HostAddedPrimary`, the scope
+/// networks and `Enforcement` with the transport owner.
+pub(crate) trait Custody: 'static {
+    fn parts(&mut self) -> Result<Parts<'_>>;
+    /// A6: a fresh three-scope Bootstrap lifecycle (never the consumed chain);
+    /// `Ok(Some(digest))` once it is verified and journalled.
+    fn fresh_bootstrap(&mut self) -> Result<Option<[u8; 32]>>;
+}
+
 /// Product driver: owns the consumed `BootstrappedOwner` (its journal service
-/// and retained chain) and calls the kernel/activation.rs seams.
+/// and retained chain) and calls the kernel/activation.rs producers over the
+/// borrowed custody.
 pub(crate) struct Product {
     owner: BootstrappedOwner,
+    custody: Box<dyn Custody>,
 }
 impl Product {
     fn service(&mut self) -> Result<&mut super::super::super::owned::preparation::Server> {
@@ -56,7 +83,7 @@ impl Driver for Product {
         self.owner
             .require_complete()
             .map_err(ActivationError::Launch)?;
-        seam::chain_receipts()
+        seam::chain_receipts(&self.custody.parts()?.receipts)
     }
     fn start_intent(&mut self, r: &Receipts) -> Result<Intent> {
         self.service()?
@@ -69,22 +96,40 @@ impl Driver for Product {
             .map_err(ActivationError::Launch)
     }
     fn offline(&mut self) -> Result<bool> {
-        seam::enter_offline()
+        seam::enter_offline(self.custody.parts()?.offline)
     }
     fn restore_offline(&mut self) -> Result<()> {
-        seam::restore_offline()
+        seam::restore_offline(self.custody.parts()?.offline)
     }
     fn forwarding(&mut self) -> Result<bool> {
-        seam::admit_forwarding()
+        seam::admit_forwarding(self.custody.parts()?.data_namespace)
     }
     fn links(&mut self, r: &Receipts) -> Result<Option<Self::Links>> {
-        seam::bind_links(r)
+        let p = self.custody.parts()?;
+        let data = p.data.as_mut().ok_or(ActivationError::Refused)?;
+        seam::bind_links(
+            r,
+            p.receipts,
+            p.host,
+            p.transport,
+            data,
+            p.offline,
+            p.authority,
+        )
+        .map(Some)
     }
     fn audit(&mut self, links: &Self::Links) -> Result<Option<PublicAudit>> {
-        seam::audit_public(links).map(Some)
+        let p = self.custody.parts()?;
+        if p.observed.is_none() {
+            let adopted = vprouter_network::ObservedData::adopt(p.data, p.data_namespace)
+                .map_err(ActivationError::Network)?;
+            *p.observed = Some(adopted);
+        }
+        let observed = p.observed.as_mut().ok_or(ActivationError::Refused)?;
+        seam::audit_public(links, p.host, p.transport, observed).map(Some)
     }
     fn rebootstrap(&mut self) -> Result<Option<[u8; 32]>> {
-        seam::rebootstrap()
+        self.custody.fresh_bootstrap()
     }
     fn start_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<()> {
         self.service()?
@@ -307,7 +352,10 @@ pub(super) fn children_reaped() -> bool {
 impl PendingActivation<Product> {
     /// Consumes the completed Bootstrap owner only once it verifies complete;
     /// on refusal the slot is left untouched.
-    pub(crate) fn new(slot: &mut Option<BootstrappedOwner>) -> Result<Self> {
+    pub(crate) fn new(
+        slot: &mut Option<BootstrappedOwner>,
+        custody: Box<dyn Custody>,
+    ) -> Result<Self> {
         let owner = slot
             .as_ref()
             .ok_or(ActivationError::Launch(super::super::Error::Interrupted))?;
@@ -315,7 +363,7 @@ impl PendingActivation<Product> {
         let owner = slot
             .take()
             .ok_or(ActivationError::Launch(super::super::Error::Interrupted))?;
-        Ok(Self::with_driver(Product { owner }))
+        Ok(Self::with_driver(Product { owner, custody }))
     }
 }
 impl<D: Driver> PendingActivation<D> {

@@ -8,7 +8,7 @@ mod client;
 mod dns;
 mod engine;
 mod json;
-mod localapi;
+pub mod localapi;
 pub mod monitor;
 pub mod operation;
 mod placement;

@@ -262,11 +262,11 @@ impl<D: Driver> Native<'_, D> {
 /// One-pointer continuation handle. `size_of` is exactly one pointer, enforced
 /// by `attachment.rs`'s
 /// `continuation_handles_do_not_inline_the_retained_owner_chain`.
-pub(crate) struct PendingOperation<'g, D: Driver> {
+pub(crate) struct PendingOperation<'g, D: Driver = super::activation::Product> {
     native: Option<Box<Native<'g, D>>>,
 }
 /// Reached only once O1-O4 have all completed. Holds the same bundle.
-pub(crate) struct OperationalExit<'g, D: Driver> {
+pub(crate) struct OperationalExit<'g, D: Driver = super::activation::Product> {
     native: Option<Box<Native<'g, D>>>,
 }
 

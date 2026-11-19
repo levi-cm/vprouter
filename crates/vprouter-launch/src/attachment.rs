@@ -161,6 +161,22 @@ fn continuation_handles_do_not_inline_the_retained_owner_chain() {
             "host",
             std::mem::size_of::<host_addition::HostAddedPrimary>(),
         ),
+        (
+            "pending activation",
+            std::mem::size_of::<operational::activation::PendingActivation>(),
+        ),
+        (
+            "activation",
+            std::mem::size_of::<operational::activation::ActivatedOwner>(),
+        ),
+        (
+            "pending operation",
+            std::mem::size_of::<operational::running::PendingOperation<'_>>(),
+        ),
+        (
+            "operation",
+            std::mem::size_of::<operational::running::OperationalExit<'_>>(),
+        ),
     ];
     for (name, size) in sizes {
         assert_eq!(

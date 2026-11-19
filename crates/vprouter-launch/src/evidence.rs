@@ -38,7 +38,7 @@ pub(crate) enum DockerCgroupLayout {
 }
 /// The service manager that will own the role leaves (`supervision::ManagerKind`,
 /// from `--manager {systemd,runit}`).
-pub(crate) use crate::supervision::ManagerKind as ServiceManagerKind;
+pub(super) use super::supervision::ManagerKind as ServiceManagerKind;
 /// Typed platform refusals. `Error` carries no payload, so the reason is a
 /// separate value that diagnostics and tests can assert on exactly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -277,7 +277,7 @@ pub(super) fn image(spec: &LaunchSpec, stage: &StagingEvidence, i: &LaunchImage)
         }
         // Image ID + config digest + bundle sha256 from the root-owned 0600
         // build record, re-verified on every admission (image_pin.rs).
-        ImagePin::LocalPin => crate::image_pin::verify_local_pin(spec, stage, i).map(|_| ()),
+        ImagePin::LocalPin => super::image_pin::verify_local_pin(spec, stage, i).map(|_| ()),
     }
 }
 /// The production gateway is created with exactly `net.ipv4.ip_forward=1`,
@@ -292,7 +292,7 @@ fn gateway_sysctls(
         .flatten()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    if stage.artifact_kind == crate::spec::GATEWAY_KIND {
+    if stage.artifact_kind == super::spec::GATEWAY_KIND {
         entries == [(vprouter_linux::docker::lifecycle::FORWARD_SYSCTL, "1")]
     } else {
         entries.is_empty()

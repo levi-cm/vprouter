@@ -1402,7 +1402,9 @@ fn run_bootstrap_journal_mutations(
         // Test-learned baseline in this controlled owned guest. This exercises
         // native activation/model integration, not independent production host
         // declaration admission or an installation authority.
-        let declaration = host.observe_with_wireguard().map_err(|_| Error::NetworkOperation)?;
+        let declaration = host
+            .observe_with_wireguard()
+            .map_err(|_| Error::NetworkOperation)?;
         vprouter_network::HostAuthority::admit_declared(&mut host, &record, declaration)
             .map_err(|_| Error::NetworkOperation)?
     };

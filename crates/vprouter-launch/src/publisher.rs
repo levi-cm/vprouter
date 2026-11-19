@@ -7,7 +7,56 @@ use rustix::{
     net::{self, RecvFlags, SendFlags},
 };
 use std::{io::Write, os::fd::AsFd};
-use vprouter_core::health::{Binding, MAX_BYTES, Snapshot, boot_seconds};
+use vprouter_core::{
+    health::{Binding, MAX_BYTES, Snapshot, boot_seconds},
+    status_document::{self, ExitStatus, Exposure, ManagerName, Phase, StatusDocument},
+};
+
+/// Frame kinds on the guard-to-writer channel. The kind byte selects the
+/// layout, so the two artifacts can never be decoded as each other.
+///
+/// * `KIND_HEALTH` `[1][expires_at:8][Snapshot JSON]` -> `health.json`. The
+///   snapshot carries its own `sequence`.
+/// * `KIND_STATUS` `[2][expires_at:8][sequence:8][StatusDocument JSON]` ->
+///   `status.json`. A `StatusDocument` has no sequence of its own, so the
+///   guard supplies a monotonic one for the writer to acknowledge.
+const KIND_HEALTH: u8 = 1;
+const KIND_STATUS: u8 = 2;
+/// Largest frame either kind can produce, including both headers.
+const FRAME_MAX: usize = if status_document::MAX_BYTES > MAX_BYTES {
+    status_document::MAX_BYTES + 17
+} else {
+    MAX_BYTES + 17
+};
+
+/// Which host cache a frame publishes. The names are fixed in code: no
+/// caller-supplied path ever reaches the writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cache {
+    Health,
+    Status,
+}
+impl Cache {
+    const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Cache::Health => ("health.json", ".health.pending"),
+            Cache::Status => ("status.json", ".status.pending"),
+        }
+    }
+}
+
+/// Envelope facts a `StatusDocument` needs that are not per-exit observations
+/// and that the publisher cannot verify for itself.
+pub(super) struct StatusEnvelope {
+    pub(super) manager: ManagerName,
+    /// Whether the operator has this exit enabled in the spec.
+    pub(super) enabled: bool,
+    pub(super) exposure: Exposure,
+    /// "supervised and contained" (P55 §3.4). Never implies exit readiness,
+    /// and it is dropped outright for a Starting or Failed deployment, which
+    /// WP-I refuses to call supervised.
+    pub(super) supervised: bool,
+}
 
 #[derive(Default)]
 struct Pending {
@@ -63,10 +112,14 @@ pub(super) struct Publisher {
     directory: owned::Identity,
     binding: Binding,
     pending: Pending,
+    /// Monotonic sequence for the document channel only. It starts at 1 so
+    /// that `Pending::begin` (which refuses zero) can bound it like a
+    /// snapshot sequence.
+    status_sequence: u64,
 }
 fn publication_authority(
     snapshot: &Snapshot,
-    proof: Option<&super::transport::ReadyPublication>,
+    proof: Option<&super::audit::ReadyPublication>,
 ) -> Result<()> {
     if snapshot.state == vprouter_core::state::HealthState::Ready {
         proof.ok_or(Error::DescriptorPolicy)?.check(snapshot)?;
@@ -86,6 +139,7 @@ impl Publisher {
             directory,
             binding,
             pending: Pending::default(),
+            status_sequence: 0,
         })
     }
     fn verify(&self) -> Result<()> {
@@ -108,7 +162,7 @@ impl Publisher {
     pub fn submit_ready(
         &mut self,
         snapshot: &Snapshot,
-        proof: &super::transport::ReadyPublication,
+        proof: &super::audit::ReadyPublication,
     ) -> Result<()> {
         publication_authority(snapshot, Some(proof))?;
         self.submit_inner(snapshot, proof.expires_at())?;
@@ -120,12 +174,138 @@ impl Publisher {
             .validate(&self.binding, boot_seconds())
             .map_err(|_| Error::DescriptorPolicy)?;
         let snapshot_bytes = serde_json::to_vec(snapshot).map_err(|_| Error::DescriptorPolicy)?;
-        let mut bytes = expires_at.to_be_bytes().to_vec();
+        let mut bytes = vec![KIND_HEALTH];
+        bytes.extend_from_slice(&expires_at.to_be_bytes());
         bytes.extend_from_slice(&snapshot_bytes);
-        if bytes.len() > MAX_BYTES + 8 {
+        if bytes.len() > MAX_BYTES + 9 {
             return Err(Error::TooLarge);
         }
-        self.pending.begin(snapshot.sequence, boot_seconds())?;
+        self.send_frame(snapshot.sequence, expires_at, bytes)
+    }
+    /// Publish the PUBLIC status document through WP-I's own encoder.
+    ///
+    /// The per-exit input is `ExitPublication`, whose every observation is
+    /// either `{value, verified_at_boot}` or `not_tested`; nothing else can be
+    /// expressed, so a field this boot did not verify cannot be written. A
+    /// document that claims Ready is refused without a `ReadyPublication`,
+    /// which only the lease path mints, and a document that does not claim
+    /// Ready is refused if one is offered.
+    ///
+    /// An observation stamped after this parent's own boot clock reading makes
+    /// `StatusDocument::validate` refuse the whole document rather than
+    /// silently dropping the field. For a fail-closed exit that is the correct
+    /// outcome: the caller quarantines and publishes BLOCKED.
+    pub fn submit_status(
+        &mut self,
+        envelope: &StatusEnvelope,
+        invocation: &str,
+        exit: &super::attachment::operational::running::ExitPublication,
+        proof: Option<&super::audit::ReadyPublication>,
+    ) -> Result<()> {
+        self.verify()?;
+        let ready = exit.phase == Phase::Ready;
+        match (ready, proof) {
+            (true, Some(proof)) => proof.check_time()?,
+            (false, None) => (),
+            _ => return Err(Error::DescriptorPolicy),
+        }
+        let now = boot_seconds();
+        if !now.is_finite() || now < 0. {
+            return Err(Error::Deadline);
+        }
+        // The document's own lifetime never outlives the lease that authorized
+        // it, and never exceeds the two seconds every other publication gets.
+        let lifetime = match proof {
+            Some(proof) => {
+                let remaining = proof.expires_at() - now;
+                if !remaining.is_finite() || remaining <= 0. {
+                    return Err(Error::Deadline);
+                }
+                remaining.min(2.)
+            }
+            None => 2.,
+        };
+        let document = self.document(envelope, invocation, exit, now, lifetime)?;
+        let document_bytes = document.encode().map_err(|_| Error::DescriptorPolicy)?;
+        let sequence = self
+            .status_sequence
+            .checked_add(1)
+            .ok_or(Error::Interrupted)?;
+        let expires_at = now + lifetime;
+        let mut bytes = vec![KIND_STATUS];
+        bytes.extend_from_slice(&expires_at.to_be_bytes());
+        bytes.extend_from_slice(&sequence.to_be_bytes());
+        bytes.extend_from_slice(&document_bytes);
+        if bytes.len() > status_document::MAX_BYTES + 17 {
+            return Err(Error::TooLarge);
+        }
+        self.send_frame(sequence, expires_at, bytes)?;
+        self.status_sequence = sequence;
+        Ok(())
+    }
+    /// Build the document from the retained binding plus PUBLIC-only inputs.
+    /// Nothing here reads the spec, the worker or the network again: a
+    /// publication is a projection of what was already verified.
+    fn document(
+        &self,
+        envelope: &StatusEnvelope,
+        invocation: &str,
+        exit: &super::attachment::operational::running::ExitPublication,
+        boot_now: f64,
+        lifetime: f64,
+    ) -> Result<StatusDocument> {
+        let written_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Deadline)?
+            .as_secs_f64();
+        let phase = exit.phase;
+        let reason = if phase == Phase::Ready {
+            None
+        } else {
+            exit.reason
+        };
+        Ok(StatusDocument {
+            schema: status_document::SCHEMA,
+            deployment: status_document::deployment_digest(&self.binding.deployment_id),
+            invocation: invocation.into(),
+            boot_id: self.binding.boot_id.clone(),
+            manager: envelope.manager,
+            written_at,
+            expires_at: written_at + lifetime,
+            boot_seconds: boot_now,
+            phase,
+            reason,
+            // WP-I refuses a supervised Starting or Failed deployment, and
+            // requires supervision for Ready. Both are structural, not a
+            // preference, so the envelope's claim is narrowed, never widened.
+            supervised: match phase {
+                Phase::Ready => true,
+                Phase::Starting | Phase::Failed => false,
+                _ => envelope.supervised,
+            },
+            exits: vec![ExitStatus {
+                exit_id: self.binding.exit_id.clone(),
+                display_name: self.binding.display_name.clone(),
+                mode: self.binding.mode,
+                enabled: envelope.enabled,
+                exposure: envelope.exposure,
+                phase,
+                reason,
+                online: exit.online.clone(),
+                server: exit.server.clone(),
+                egress_ipv4: exit.egress_ipv4.clone(),
+                node_id: exit.node_id.clone(),
+                handshake_age_seconds: exit.handshake_age_seconds.clone(),
+                dns_guard: exit.dns_guard.clone(),
+                ipv6_blocked: exit.ipv6_blocked.clone(),
+                quarantine_installed: exit.quarantine_installed.clone(),
+                enrolled: exit.enrolled.clone(),
+            }],
+        })
+    }
+    /// One outstanding packet for either kind, bounded by the same window.
+    fn send_frame(&mut self, sequence: u64, expires_at: f64, bytes: Vec<u8>) -> Result<()> {
+        self.pending.begin(sequence, boot_seconds())?;
         self.pending.limit(expires_at)?;
         match net::send(
             self.child.publisher_socket()?,
@@ -176,27 +356,77 @@ impl Publisher {
 }
 /// Runs only in the fixed confined child after namespace/root/FD/capability setup.
 pub(super) fn run_child(directory: impl AsFd, socket: impl AsFd, binding: &Binding) -> Result<()> {
-    let mut sequence = 0;
-    let mut bytes = vec![0; MAX_BYTES + 9];
+    let mut health_sequence = 0;
+    let mut status_sequence = 0;
+    let mut status_written_at = f64::NEG_INFINITY;
+    let mut bytes = vec![0; FRAME_MAX];
     loop {
         let (n, full) = net::recv(&socket, &mut bytes, RecvFlags::TRUNC)
             .map_err(|_| Error::DescriptorPolicy)?;
-        if n != full || n <= 8 || n > MAX_BYTES + 8 {
+        if n != full || n < 2 || n > FRAME_MAX {
             return Err(Error::TooLarge);
         }
-        let expires_at =
-            f64::from_be_bytes(bytes[..8].try_into().map_err(|_| Error::DescriptorPolicy)?);
-        publication_time(expires_at)?;
-        let snapshot = Snapshot::decode(&bytes[8..n]).map_err(|_| Error::DescriptorPolicy)?;
-        snapshot
-            .validate(binding, boot_seconds())
-            .map_err(|_| Error::DescriptorPolicy)?;
-        if snapshot.sequence <= sequence {
-            return Err(Error::DescriptorPolicy);
+        let kind = bytes[0];
+        let header = match kind {
+            KIND_HEALTH => 9,
+            KIND_STATUS => 17,
+            _ => return Err(Error::DescriptorPolicy),
+        };
+        if n <= header {
+            return Err(Error::TooLarge);
         }
-        write_cache(&directory, 0, &bytes[8..n], expires_at)?;
+        let expires_at = f64::from_be_bytes(
+            bytes[1..9]
+                .try_into()
+                .map_err(|_| Error::DescriptorPolicy)?,
+        );
         publication_time(expires_at)?;
-        sequence = snapshot.sequence;
+        let (cache, sequence) = match kind {
+            KIND_HEALTH => {
+                if n > MAX_BYTES + 9 {
+                    return Err(Error::TooLarge);
+                }
+                let snapshot =
+                    Snapshot::decode(&bytes[header..n]).map_err(|_| Error::DescriptorPolicy)?;
+                snapshot
+                    .validate(binding, boot_seconds())
+                    .map_err(|_| Error::DescriptorPolicy)?;
+                if snapshot.sequence <= health_sequence {
+                    return Err(Error::DescriptorPolicy);
+                }
+                health_sequence = snapshot.sequence;
+                (Cache::Health, snapshot.sequence)
+            }
+            _ => {
+                if n > status_document::MAX_BYTES + 17 {
+                    return Err(Error::TooLarge);
+                }
+                let sequence = u64::from_be_bytes(
+                    bytes[9..17]
+                        .try_into()
+                        .map_err(|_| Error::DescriptorPolicy)?,
+                );
+                // The document is re-decoded and re-validated HERE, inside the
+                // confined writer: the guard's encode is not evidence to this
+                // process, and a stale or replayed document must not land in
+                // the cache the operator reads.
+                let document = StatusDocument::decode(&bytes[header..n])
+                    .map_err(|_| Error::DescriptorPolicy)?;
+                if document.boot_id != binding.boot_id
+                    || document.deployment
+                        != status_document::deployment_digest(&binding.deployment_id)
+                    || sequence <= status_sequence
+                    || document.written_at <= status_written_at
+                {
+                    return Err(Error::DescriptorPolicy);
+                }
+                status_sequence = sequence;
+                status_written_at = document.written_at;
+                (Cache::Status, sequence)
+            }
+        };
+        write_cache(&directory, 0, &bytes[header..n], expires_at, cache)?;
+        publication_time(expires_at)?;
         if net::send(&socket, &sequence.to_be_bytes(), SendFlags::NOSIGNAL)
             .map_err(|_| Error::DescriptorPolicy)?
             != 8
@@ -213,7 +443,14 @@ fn publication_time(expires_at: f64) -> Result<()> {
     }
     Ok(())
 }
-fn write_cache(directory: impl AsFd, uid: u32, bytes: &[u8], expires_at: f64) -> Result<()> {
+fn write_cache(
+    directory: impl AsFd,
+    uid: u32,
+    bytes: &[u8],
+    expires_at: f64,
+    cache: Cache,
+) -> Result<()> {
+    let (final_name, pending_name) = cache.names();
     publication_time(expires_at)?;
     let stat = fs::fstat(&directory).map_err(|_| Error::OwnershipMismatch)?;
     if stat.st_uid != uid
@@ -222,7 +459,7 @@ fn write_cache(directory: impl AsFd, uid: u32, bytes: &[u8], expires_at: f64) ->
     {
         return Err(Error::OwnershipMismatch);
     }
-    match fs::statat(&directory, "health.json", fs::AtFlags::SYMLINK_NOFOLLOW) {
+    match fs::statat(&directory, final_name, fs::AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s)
             if s.st_uid == uid
                 && s.st_mode & 0o7777 == 0o600
@@ -233,7 +470,7 @@ fn write_cache(directory: impl AsFd, uid: u32, bytes: &[u8], expires_at: f64) ->
     }
     let fd = fs::openat(
         &directory,
-        ".health.pending",
+        pending_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
@@ -242,7 +479,7 @@ fn write_cache(directory: impl AsFd, uid: u32, bytes: &[u8], expires_at: f64) ->
     file.write_all(bytes).map_err(|_| Error::Interrupted)?;
     fs::fsync(&file).map_err(|_| Error::Interrupted)?;
     publication_time(expires_at)?;
-    fs::renameat(&directory, ".health.pending", &directory, "health.json")
+    fs::renameat(&directory, pending_name, &directory, final_name)
         .map_err(|_| Error::Interrupted)?;
     fs::fsync(&directory).map_err(|_| Error::Interrupted)?;
     publication_time(expires_at)
@@ -263,8 +500,8 @@ mod tests {
         )
         .unwrap();
         let uid = rustix::fs::fstat(&dir).unwrap().st_uid;
-        write_cache(&dir, uid, b"first", boot_seconds() + 2.).unwrap();
-        write_cache(&dir, uid, b"second", boot_seconds() + 2.).unwrap();
+        write_cache(&dir, uid, b"first", boot_seconds() + 2., Cache::Health).unwrap();
+        write_cache(&dir, uid, b"second", boot_seconds() + 2., Cache::Health).unwrap();
         assert_eq!(std::fs::read(path.join("health.json")).unwrap(), b"second");
         assert_eq!(
             std::fs::metadata(path.join("health.json"))
@@ -275,7 +512,7 @@ mod tests {
             0o600
         );
         std::fs::write(path.join(".health.pending"), b"retained-interruption").unwrap();
-        assert!(write_cache(&dir, uid, b"third", boot_seconds() + 2.).is_err());
+        assert!(write_cache(&dir, uid, b"third", boot_seconds() + 2., Cache::Health).is_err());
         assert_eq!(std::fs::read(path.join("health.json")).unwrap(), b"second");
         assert_eq!(
             std::fs::read(path.join(".health.pending")).unwrap(),
@@ -284,7 +521,7 @@ mod tests {
         std::fs::remove_file(path.join(".health.pending")).unwrap();
         std::fs::remove_file(path.join("health.json")).unwrap();
         symlink("foreign", path.join("health.json")).unwrap();
-        assert!(write_cache(&dir, uid, b"third", boot_seconds() + 2.).is_err());
+        assert!(write_cache(&dir, uid, b"third", boot_seconds() + 2., Cache::Health).is_err());
         assert!(!path.join("foreign").exists());
         std::fs::remove_file(path.join("health.json")).unwrap();
         std::fs::remove_dir(path).unwrap();

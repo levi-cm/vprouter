@@ -163,7 +163,7 @@ mod tests {
     use super::*;
     #[test]
     fn authored_host_baseline_binds_complete_generation_and_both_namespace_fields() {
-        let record = crate::tests::record();
+        let record = super::super::super::tests::record();
         let host = Identity { dev: 4, ino: 99 };
         let value = serde_json::json!({"schema_version":1,
             "deployment_id":record.deployment_id,"generation":record.generation,

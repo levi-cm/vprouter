@@ -45,6 +45,11 @@ name = "transport_lab"
 path = "src/transport_lab_main.rs"
 harness = false
 
+[[test]]
+name = "enrollment_lab"
+path = "src/enrollment/lab_main.rs"
+harness = false
+
 [dev-dependencies]
 vprouter-network = { path = "../vprouter-network", features = ["lab"] }
 vprouter-native-role = { path = "../vprouter-native-role", features = ["lab"] }

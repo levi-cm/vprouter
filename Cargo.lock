@@ -1620,6 +1620,7 @@ dependencies = [
  "vprouter-core",
  "vprouter-network",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

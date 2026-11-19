@@ -514,3 +514,693 @@ mod enrolled_tests {
         }
     }
 }
+
+// ---- WP-G: confined one-shot enrollment role (plan P55 WP7) --------------
+//
+// `vprouter-worker-enroll` is forked and `execveat`ed once per Enroll request
+// by the launch guard. It is the ONLY process in the runtime that ever reads an
+// auth key, and it holds no other secret. The key never appears in argv, in the
+// environment, in a path it resolves, or in any diagnostic: it arrives as an
+// already-open protected descriptor and leaves as `{"AuthKey":...}` on one
+// pinned LocalAPI connection. What comes back out is public only.
+use std::os::fd::{AsFd, BorrowedFd};
+use vprouter_core::control_message::TrustedUid;
+use zeroize::Zeroizing;
+
+/// Fixed inherited-descriptor contract. The guard installs exactly these three
+/// and closes everything else, so this role cannot be handed a second secret,
+/// a writable log, or a second socket to leak to.
+const KEY_FD: i32 = 0;
+const REPORT_FD: i32 = 1;
+const LOCALAPI_FD: i32 = 2;
+/// Largest key this role will accept, mirroring the control protocol bound that
+/// the guard already enforced on the descriptor it passed.
+const MAX_AUTH_KEY: usize = vprouter_core::control_message::MAX_AUTH_KEY_BYTES as usize;
+/// One datagram carries the whole public report or the role fails.
+pub const MAX_ENROLLMENT_REPORT_BYTES: usize = LIMIT;
+/// Bound on the reported roster: an unbounded tailnet must not size the
+/// guard's persisted document.
+pub const MAX_ENROLLMENT_ROSTER: usize = 256;
+/// Whole-attempt budget against CLOCK_BOOTTIME. The guard applies its own,
+/// shorter-or-equal deadline and kills the role; this is the inner bound.
+pub const ENROLLMENT_SECONDS: f64 = 90.;
+const ENROLLMENT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Preferences sent with the key. These are exactly the values `initialize`
+/// asserts afterwards (NetfilterMode 0, NoSNAT, RunSSH false): the daemon must
+/// never come up owning netfilter rules or an SSH server, not even briefly
+/// between `start` and the first `initialize`.
+const START_PREFERENCES: &str = concat!(
+    r#","UpdatePrefs":{"WantRunning":true,"LoggedOut":false,"RouteAll":false,"#,
+    r#""CorpDNS":false,"AdvertiseRoutes":[],"NetfilterMode":0,"NoSNAT":true,"#,
+    r#""NoStatefulFiltering":true,"RunSSH":false,"ExitNodeID":"","ExitNodeIP":""}}"#
+);
+
+/// Everything one enrollment yields, and nothing else. No key, auth URL,
+/// preference blob, control-plane token or daemon state crosses this boundary:
+/// the guard binds and persists exactly these fields.
+#[derive(Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicEnrollment {
+    pub version: u32,
+    pub node_id: String,
+    pub ips: Vec<IpAddr>,
+    pub peers: Vec<crate::operation::EnrolledPeer>,
+}
+
+/// Refuse any descriptor the contract does not name. `read_dir` itself holds
+/// one directory handle, which is the single permitted extra.
+fn inherited_descriptors() -> Result<()> {
+    let mut seen = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").map_err(|_| Error::Structural)? {
+        let name = entry.map_err(|_| Error::Structural)?.file_name();
+        let raw: i32 = name
+            .to_str()
+            .and_then(|n| n.parse().ok())
+            .ok_or(Error::Structural)?;
+        seen.push(raw);
+    }
+    let contract = [KEY_FD, REPORT_FD, LOCALAPI_FD];
+    if !contract.iter().all(|fd| seen.contains(fd))
+        || seen.iter().filter(|fd| !contract.contains(fd)).count() != 1
+    {
+        return Err(Error::Structural);
+    }
+    Ok(())
+}
+
+/// Read the whole protected key descriptor, having first re-verified it without
+/// reading a byte. Ingress is marked BEFORE the first byte, so this process can
+/// never claim a pristine secret boundary again; the buffer zeroizes on drop.
+pub(crate) fn read_auth_key(key: BorrowedFd<'_>, uid: TrustedUid) -> Result<Zeroizing<Vec<u8>>> {
+    vprouter_core::control_message::verify_auth_key(key, uid).map_err(|_| Error::Storage)?;
+    let size = usize::try_from(rustix::fs::fstat(key).map_err(|_| Error::Storage)?.st_size)
+        .map_err(|_| Error::Oversized)?;
+    if size == 0 || size > MAX_AUTH_KEY {
+        return Err(Error::Oversized);
+    }
+    vprouter_core::secret_boundary::mark_ingress();
+    let mut bytes = Zeroizing::new(vec![0u8; size]);
+    let mut done = 0;
+    while done < size {
+        let read =
+            rustix::io::pread(key, &mut bytes[done..], done as u64).map_err(|_| Error::Storage)?;
+        if read == 0 {
+            return Err(Error::Storage);
+        }
+        done += read;
+    }
+    // A file that grew past the verified size is not the file that was checked.
+    let mut tail = [0u8; 1];
+    if rustix::io::pread(key, &mut tail[..], size as u64).map_err(|_| Error::Storage)? != 0 {
+        return Err(Error::Storage);
+    }
+    Ok(bytes)
+}
+
+/// Build the `start` body around the key without ever copying it into a
+/// non-zeroizing buffer. A key is an opaque bearer credential: only printable
+/// ASCII that needs no JSON escaping is accepted, so no escaping routine ever
+/// sees the secret and no partially escaped copy can exist.
+pub(crate) fn start_body(key: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let key = std::str::from_utf8(key)
+        .map_err(|_| Error::InvalidConfiguration)?
+        .trim_matches(|c: char| c.is_ascii_whitespace());
+    if key.is_empty()
+        || key.len() > MAX_AUTH_KEY
+        || key
+            .bytes()
+            .any(|b| !(0x21..=0x7e).contains(&b) || b == b'"' || b == b'\\')
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    let mut body = Zeroizing::new(Vec::with_capacity(key.len() + START_PREFERENCES.len() + 16));
+    body.extend_from_slice(br#"{"AuthKey":""#);
+    body.extend_from_slice(key.as_bytes());
+    body.push(b'"');
+    body.extend_from_slice(START_PREFERENCES.as_bytes());
+    Ok(body)
+}
+
+async fn enroll_request(
+    http: &mut client::Http,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    if http.is_closed() {
+        // The guard hands over ONE connected socket on purpose: this role owns
+        // no socket path and must never be able to open a second connection.
+        return Err(Error::Transport);
+    }
+    tokio::time::timeout(
+        client::ATTEMPT,
+        http.request(method, path, "local-tailscaled.sock", body, LIMIT),
+    )
+    .await
+    .map_err(|_| Error::Deadline)?
+    .map(|reply| reply.body)
+}
+
+/// The whole LocalAPI conversation. Separated from descriptor custody so it is
+/// exercised against the synthetic LocalAPI with a synthetic key.
+pub(crate) async fn enroll_exchange(
+    http: &mut client::Http,
+    body: &[u8],
+    deadline: f64,
+) -> Result<PublicEnrollment> {
+    // A key is offered only to a daemon that still has NO identity at all.
+    // An already-enrolled daemon must be preserved, never re-keyed.
+    let status = enroll_request(http, "GET", "/localapi/v0/status?peers=false", b"").await?;
+    let prefs = enroll_request(http, "GET", "/localapi/v0/prefs", b"").await?;
+    require_unenrolled(&status, &prefs)?;
+    enroll_request(http, "POST", "/localapi/v0/start", body).await?;
+    let status = loop {
+        if vprouter_core::health::boot_seconds() > deadline {
+            return Err(Error::Deadline);
+        }
+        let bytes = enroll_request(http, "GET", "/localapi/v0/status?peers=true", b"").await?;
+        // A half-built Self object encodes null IP arrays, which the Ready
+        // decoder refuses. That is "not yet", not a protocol fault.
+        match parse_status(&bytes) {
+            Ok(status)
+                if status.backend_state == "Running"
+                    && status
+                        .self_node
+                        .as_ref()
+                        .is_some_and(|node| !node.id.is_empty() && !node.ips.is_empty()) =>
+            {
+                break status;
+            }
+            Ok(_) | Err(Error::Malformed) => {}
+            Err(e) => return Err(e),
+        }
+        tokio::time::sleep(ENROLLMENT_POLL).await;
+    };
+    let prefs = parse_prefs(&enroll_request(http, "GET", "/localapi/v0/prefs", b"").await?)?;
+    if !prefs.safe() || !prefs.advertise_routes.is_empty() {
+        return Err(Error::Preferences);
+    }
+    let node = status.self_node.as_ref().ok_or(Error::Identity)?;
+    if !status.version_pinned() || !node.online || !same(&node.ips, &status.ips) {
+        return Err(Error::Identity);
+    }
+    let peers: Vec<_> = status.peers.as_ref().map_or_else(Vec::new, |peers| {
+        peers
+            .values()
+            .map(|peer| crate::operation::EnrolledPeer {
+                node_id: peer.id.clone(),
+                ips: peer.ips.clone(),
+                expired: peer.expired,
+                in_network_map: peer.in_network_map,
+            })
+            .collect()
+    });
+    if peers.len() > MAX_ENROLLMENT_ROSTER {
+        return Err(Error::Oversized);
+    }
+    let identity = Identity {
+        node_id: node.id.clone(),
+        ips: status.ips.clone(),
+        routes: vec!["0.0.0.0/0".into(), "::/0".into()],
+    };
+    identity.validate()?;
+    Ok(PublicEnrollment {
+        version: 1,
+        node_id: identity.node_id,
+        ips: identity.ips,
+        peers,
+    })
+}
+
+/// Adopt the inherited LocalAPI connection. Connecting is the guard's job and
+/// is not secret ingress; this role only ever borrows the finished socket.
+fn localapi_stream() -> Result<std::os::unix::net::UnixStream> {
+    let inherited = std::io::stderr();
+    let fd = inherited.as_fd();
+    if rustix::net::sockopt::socket_domain(fd).map_err(|_| Error::Structural)?
+        != rustix::net::AddressFamily::UNIX
+        || rustix::net::sockopt::socket_type(fd).map_err(|_| Error::Structural)?
+            != rustix::net::SocketType::STREAM
+    {
+        return Err(Error::Structural);
+    }
+    // ENOTCONN here means the guard handed over an unconnected socket.
+    rustix::net::getpeername(fd).map_err(|_| Error::Structural)?;
+    let owned = rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(|_| Error::Structural)?;
+    // `UnixStream::set_nonblocking` reaches the kernel through `ioctl(FIONBIO)`,
+    // and the role's seccomp profile admits no `ioctl` at all (only the pinned
+    // daemon gets one), so the flag is set with the `fcntl` the profile allows.
+    let flags = rustix::fs::fcntl_getfl(&owned).map_err(|_| Error::Transport)?;
+    rustix::fs::fcntl_setfl(&owned, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|_| Error::Transport)?;
+    // Returned as a std socket: `tokio::net::UnixStream::from_std` registers with
+    // the reactor and panics outside a runtime context, so the conversion belongs
+    // inside `block_on`, not here.
+    Ok(std::os::unix::net::UnixStream::from(owned))
+}
+
+/// Emit the public report as exactly one datagram. A SEQPACKET socket makes a
+/// truncated or concatenated report impossible for the guard to mistake for a
+/// whole one.
+fn send_report(report: &PublicEnrollment) -> Result<()> {
+    let bytes = serde_json::to_vec(report).map_err(|_| Error::Malformed)?;
+    if bytes.is_empty() || bytes.len() > MAX_ENROLLMENT_REPORT_BYTES {
+        return Err(Error::Oversized);
+    }
+    let channel = std::io::stdout();
+    let fd = channel.as_fd();
+    if rustix::net::sockopt::socket_type(fd).map_err(|_| Error::Structural)?
+        != rustix::net::SocketType::SEQPACKET
+    {
+        return Err(Error::Structural);
+    }
+    if rustix::net::send(fd, &bytes, rustix::net::SendFlags::NOSIGNAL)
+        .map_err(|_| Error::Transport)?
+        != bytes.len()
+    {
+        return Err(Error::Transport);
+    }
+    Ok(())
+}
+
+/// One-shot entry point of `vprouter-worker-enroll`. Fixed argv, empty
+/// environment, three descriptors, no output channel but the report.
+pub fn enroll() -> Result<()> {
+    if std::env::args_os().len() != 1 || std::env::vars_os().next().is_some() {
+        return Err(Error::Structural);
+    }
+    inherited_descriptors()?;
+    let deadline = vprouter_core::control_message::deadline(ENROLLMENT_SECONDS);
+    let body = {
+        let key = read_auth_key(std::io::stdin().as_fd(), TrustedUid::ROOT)?;
+        start_body(&key)?
+    };
+    let stream = localapi_stream()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| Error::Transport)?;
+    let report = runtime.block_on(async move {
+        // Reactor registration: only valid inside the runtime context.
+        let stream = tokio::net::UnixStream::from_std(stream).map_err(|_| Error::Transport)?;
+        let mut http = client::Http::connect(stream).await?;
+        let report = enroll_exchange(&mut http, &body, deadline).await;
+        drop(body);
+        report
+    })?;
+    send_report(&report)
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    /// Local copies of the shared LocalAPI fixtures. `tests.rs` is not part of
+    /// the `localapi_lab` target, which compiles this module as well, so these
+    /// cannot be reached by any path that is correct in both builds.
+    mod fixtures {
+        use tokio::io::{AsyncRead, AsyncReadExt};
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        pub fn temp() -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::temp_dir().join(format!(
+                "vprouter-enroll-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+        pub async fn read_request<S: AsyncRead + Unpin>(
+            stream: &mut S,
+        ) -> (String, String, Vec<u8>) {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+                assert!(head.len() < 8192);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let mut first = head.lines().next().unwrap().split_whitespace();
+            let method = first.next().unwrap().into();
+            let path = first.next().unwrap().into();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            (method, path, body)
+        }
+        pub fn json_response(value: serde_json::Value) -> Vec<u8> {
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut result = format!(
+                "HTTP/1.1 200 test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            result.extend_from_slice(&body);
+            result
+        }
+        pub fn status() -> serde_json::Value {
+            serde_json::json!({"Version":"1.102.5-1-t5fb2a81b0","BackendState":"Running",
+                "TailscaleIPs":["100.64.0.7"],
+                "Self":{"ID":"n123","Online":true,"ExitNodeOption":false,
+                        "TailscaleIPs":["100.64.0.7"]},
+                "AuthURL":"SYNTHETIC_SECRET_NOT_TO_LOG"})
+        }
+        pub fn prefs(routes: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"WantRunning":true,"LoggedOut":false,"RouteAll":false,
+                "CorpDNS":false,"AdvertiseRoutes":routes,"NetfilterMode":0,"ExitNodeID":"",
+                "ExitNodeIP":"","NoStatefulFiltering":true,"RunSSH":false,"NoSNAT":true})
+        }
+    }
+    use tokio::io::AsyncWriteExt;
+
+    /// Synthetic throughout. No real auth key exists in this tree, in a fixture
+    /// or in any test process: this literal is the only "key" these tests know.
+    const KEY: &str = "tskey-auth-kSYNTHETICnotArealKEY-0123456789abcdef";
+
+    fn uid() -> TrustedUid {
+        TrustedUid::current_process_for_tests()
+    }
+    fn key_file(bytes: &[u8], mode: u32) -> (std::path::PathBuf, std::fs::File) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fixtures::temp();
+        let path = dir.join("auth.key");
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        (dir, file)
+    }
+    fn unenrolled_status() -> serde_json::Value {
+        serde_json::json!({"Version":"1.102.5","BackendState":"NeedsLogin",
+            "TailscaleIPs":null,"Self":null})
+    }
+    fn unenrolled_prefs() -> serde_json::Value {
+        serde_json::json!({"WantRunning":false,"LoggedOut":true,"RouteAll":false,
+            "CorpDNS":false,"AdvertiseRoutes":null,"NetfilterMode":0,"ExitNodeID":"",
+            "ExitNodeIP":"","NoStatefulFiltering":true,"RunSSH":false,"NoSNAT":true})
+    }
+    fn running_status(peers: usize) -> serde_json::Value {
+        let mut status = fixtures::status();
+        let roster: serde_json::Map<_, _> = (0..peers)
+            .map(|n| {
+                (
+                    format!("synthetic-public-key-{n}"),
+                    serde_json::json!({"ID":format!("peer-{n}"),"Expired":null,
+                        "InNetworkMap":true,"Online":false,
+                        "TailscaleIPs":[format!("100.64.1.{}", n % 200 + 1)]}),
+                )
+            })
+            .collect();
+        status["Peer"] = serde_json::Value::Object(roster);
+        status
+    }
+    /// Drive one pre-connected LocalAPI socket exactly as the guard's inherited
+    /// descriptor behaves: a single connection serving every request in order.
+    fn synthetic_localapi(
+        mut server: tokio::net::UnixStream,
+        replies: Vec<Vec<u8>>,
+    ) -> tokio::task::JoinHandle<Vec<(String, String, Vec<u8>)>> {
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for reply in replies {
+                seen.push(fixtures::read_request(&mut server).await);
+                server.write_all(&reply).await.unwrap();
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn protected_key_descriptor_is_accepted_only_in_its_exact_verified_shape() {
+        for (bytes, mode, accepted) in [
+            (KEY.as_bytes().to_vec(), 0o600, true),
+            (KEY.as_bytes().to_vec(), 0o400, true),
+            (KEY.as_bytes().to_vec(), 0o644, false),
+            (KEY.as_bytes().to_vec(), 0o666, false),
+            (KEY.as_bytes().to_vec(), 0o700, false),
+            (Vec::new(), 0o600, false),
+            (vec![b'k'; MAX_AUTH_KEY], 0o600, true),
+            (vec![b'k'; MAX_AUTH_KEY + 1], 0o600, false),
+        ] {
+            let (dir, file) = key_file(&bytes, mode);
+            let read = read_auth_key(file.as_fd(), uid());
+            assert_eq!(read.is_ok(), accepted, "mode={mode:o} len={}", bytes.len());
+            if accepted {
+                assert_eq!(&read.unwrap()[..], &bytes[..]);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        // A directory, and a file with a second link a third party could still
+        // rewrite, are both refused without reading a byte.
+        let dir = fixtures::temp();
+        let handle = std::fs::File::open(&dir).unwrap();
+        assert!(read_auth_key(handle.as_fd(), uid()).is_err());
+        let path = dir.join("auth.key");
+        std::fs::write(&path, KEY).unwrap();
+        std::fs::hard_link(&path, dir.join("second")).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        assert!(read_auth_key(handle.as_fd(), uid()).is_err());
+        // Another uid's file is not this guard's protected key.
+        let (other, file) = key_file(KEY.as_bytes(), 0o600);
+        assert!(
+            read_auth_key(file.as_fd(), TrustedUid::ROOT).is_err() || uid() == TrustedUid::ROOT
+        );
+        std::fs::remove_dir_all(other).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn start_request_carries_the_key_and_exactly_the_initialize_preferences() {
+        let body = start_body(format!(" \t{KEY}\n").as_bytes()).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["AuthKey"], serde_json::json!(KEY));
+        // localapi.rs:384-388 asserts these afterwards; the daemon must never
+        // own netfilter rules, SNAT or an SSH server, not even transiently.
+        let prefs: Prefs =
+            json::decode(&serde_json::to_vec(&value["UpdatePrefs"]).unwrap()).unwrap();
+        assert_eq!(prefs.netfilter_mode, 0);
+        assert!(prefs.safe() && prefs.advertise_routes.is_empty());
+        for refused in [
+            "",
+            "   ",
+            "has space",
+            "has\"quote",
+            "has\\backslash",
+            "nonascii\u{e9}",
+            "control\u{7f}",
+        ] {
+            assert!(start_body(refused.as_bytes()).is_err(), "{refused:?}");
+        }
+        assert!(start_body(&vec![b'k'; MAX_AUTH_KEY + 1]).is_err());
+        assert!(start_body(&[0xff, 0xfe]).is_err());
+    }
+
+    #[tokio::test]
+    async fn synthetic_enrollment_round_trip_reports_only_public_identity() {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let script = synthetic_localapi(
+            server,
+            vec![
+                fixtures::json_response(unenrolled_status()),
+                fixtures::json_response(unenrolled_prefs()),
+                fixtures::json_response(serde_json::json!({})),
+                fixtures::json_response(running_status(1)),
+                fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
+            ],
+        );
+        let mut http = client::Http::connect(client).await.unwrap();
+        let body = start_body(KEY.as_bytes()).unwrap();
+        let report = enroll_exchange(
+            &mut http,
+            &body,
+            vprouter_core::control_message::deadline(30.),
+        )
+        .await
+        .unwrap();
+        let seen = script.await.unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|r| (r.0.as_str(), r.1.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("GET", "/localapi/v0/status?peers=false"),
+                ("GET", "/localapi/v0/prefs"),
+                ("POST", "/localapi/v0/start"),
+                ("GET", "/localapi/v0/status?peers=true"),
+                ("GET", "/localapi/v0/prefs"),
+            ]
+        );
+        // Exactly ONE request ever carries the key, and it is the start call.
+        let carrying: Vec<_> = seen
+            .iter()
+            .filter(|r| String::from_utf8_lossy(&r.2).contains(KEY))
+            .map(|r| r.1.as_str())
+            .collect();
+        assert_eq!(carrying, ["/localapi/v0/start"]);
+        assert_eq!(report.version, 1);
+        assert_eq!(report.node_id, "n123");
+        assert_eq!(report.ips, ["100.64.0.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(report.peers.len(), 1);
+        assert_eq!(report.peers[0].node_id, "peer-0");
+        // Nothing secret-adjacent survives into the guard's document: not the
+        // key, not the daemon's AuthURL, not a preference blob.
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(!encoded.contains(KEY));
+        assert!(!encoded.contains("SYNTHETIC_SECRET_NOT_TO_LOG"));
+        assert!(!encoded.contains("AuthKey") && !encoded.contains("UpdatePrefs"));
+    }
+
+    #[tokio::test]
+    async fn an_already_identified_daemon_never_receives_the_key() {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let script = synthetic_localapi(
+            server,
+            vec![
+                fixtures::json_response(fixtures::status()),
+                fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
+            ],
+        );
+        let mut http = client::Http::connect(client).await.unwrap();
+        let body = start_body(KEY.as_bytes()).unwrap();
+        assert!(matches!(
+            enroll_exchange(
+                &mut http,
+                &body,
+                vprouter_core::control_message::deadline(30.)
+            )
+            .await,
+            Err(Error::Identity)
+        ));
+        let seen = script.await.unwrap();
+        assert!(
+            seen.iter()
+                .all(|r| !String::from_utf8_lossy(&r.2).contains(KEY))
+        );
+        assert!(seen.iter().all(|r| r.0 == "GET"));
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_roster_and_an_unusable_identity_both_refuse() {
+        for (status, expected) in [
+            (running_status(MAX_ENROLLMENT_ROSTER + 1), Error::Oversized),
+            (
+                {
+                    let mut wrong = running_status(0);
+                    wrong["TailscaleIPs"] = serde_json::json!(["10.0.0.1"]);
+                    wrong["Self"]["TailscaleIPs"] = serde_json::json!(["10.0.0.1"]);
+                    wrong
+                },
+                Error::InvalidConfiguration,
+            ),
+            (
+                {
+                    let mut wrong = running_status(0);
+                    wrong["Version"] = "unreviewed-version".into();
+                    wrong
+                },
+                Error::Identity,
+            ),
+        ] {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let script = synthetic_localapi(
+                server,
+                vec![
+                    fixtures::json_response(unenrolled_status()),
+                    fixtures::json_response(unenrolled_prefs()),
+                    fixtures::json_response(serde_json::json!({})),
+                    fixtures::json_response(status),
+                    fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
+                ],
+            );
+            let mut http = client::Http::connect(client).await.unwrap();
+            let body = start_body(KEY.as_bytes()).unwrap();
+            assert_eq!(
+                enroll_exchange(
+                    &mut http,
+                    &body,
+                    vprouter_core::control_message::deadline(30.)
+                )
+                .await
+                .err(),
+                Some(expected)
+            );
+            script.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_advertising_or_unsafe_daemon_refuses_after_start() {
+        for routes in [
+            serde_json::json!(["0.0.0.0/0", "::/0"]),
+            serde_json::json!(["192.168.0.0/24"]),
+        ] {
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let script = synthetic_localapi(
+                server,
+                vec![
+                    fixtures::json_response(unenrolled_status()),
+                    fixtures::json_response(unenrolled_prefs()),
+                    fixtures::json_response(serde_json::json!({})),
+                    fixtures::json_response(running_status(0)),
+                    fixtures::json_response(fixtures::prefs(routes)),
+                ],
+            );
+            let mut http = client::Http::connect(client).await.unwrap();
+            let body = start_body(KEY.as_bytes()).unwrap();
+            assert_eq!(
+                enroll_exchange(
+                    &mut http,
+                    &body,
+                    vprouter_core::control_message::deadline(30.)
+                )
+                .await
+                .err(),
+                Some(Error::Preferences)
+            );
+            script.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_pinned_connection_is_never_replaced_by_a_second_one() {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        drop(server);
+        let mut http = client::Http::connect(client).await.unwrap();
+        let body = start_body(KEY.as_bytes()).unwrap();
+        assert!(
+            enroll_exchange(
+                &mut http,
+                &body,
+                vprouter_core::control_message::deadline(30.)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_public_report_decodes_back_without_admitting_any_extra_field() {
+        let report = PublicEnrollment {
+            version: 1,
+            node_id: "n123".into(),
+            ips: vec!["100.64.0.7".parse().unwrap()],
+            peers: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(bytes.len() <= MAX_ENROLLMENT_REPORT_BYTES);
+        let decoded: PublicEnrollment = json::decode(&bytes).unwrap();
+        assert_eq!(decoded.node_id, report.node_id);
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["AuthKey"] = KEY.into();
+        assert!(json::decode::<PublicEnrollment>(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}

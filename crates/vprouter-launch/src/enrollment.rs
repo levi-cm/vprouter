@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Protected authorization for ONE preserved enrollment and exact live allocation.
 //! Public node/address data is never inferred from a daemon's current state.
+pub(crate) mod initial;
+#[cfg(test)]
+pub(crate) mod lab;
 use super::{Error, LaunchSpec, Result, programs::ReviewedBundle};
 use serde::{Deserialize, Serialize};
 use vprouter_worker::{bootstrap::digest, operation::Enrollment};

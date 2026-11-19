@@ -774,13 +774,13 @@ mod sysctl_tests {
 
     #[test]
     fn only_the_gateway_kind_carries_exactly_the_forward_sysctl() {
-        let (_, mut stage) = crate::tests::fixture();
+        let (_, mut stage) = super::super::tests::fixture();
         // Non-gateway kinds: absent or empty only.
         assert!(gateway_sysctls(&stage, &None));
         assert!(gateway_sysctls(&stage, &map(&[])));
         assert!(!gateway_sysctls(&stage, &map(&[(FORWARD_SYSCTL, "1")])));
 
-        stage.artifact_kind = crate::spec::GATEWAY_KIND.into();
+        stage.artifact_kind = super::super::spec::GATEWAY_KIND.into();
         assert!(gateway_sysctls(&stage, &map(&[(FORWARD_SYSCTL, "1")])));
         // Missing, disabled, extra or substituted entries are all refused.
         assert!(!gateway_sysctls(&stage, &None));

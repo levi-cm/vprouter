@@ -734,7 +734,7 @@ pub(crate) async fn enroll_exchange(
 
 /// Adopt the inherited LocalAPI connection. Connecting is the guard's job and
 /// is not secret ingress; this role only ever borrows the finished socket.
-fn localapi_stream() -> Result<tokio::net::UnixStream> {
+fn localapi_stream() -> Result<std::os::unix::net::UnixStream> {
     let inherited = std::io::stderr();
     let fd = inherited.as_fd();
     if rustix::net::sockopt::socket_domain(fd).map_err(|_| Error::Structural)?
@@ -747,9 +747,16 @@ fn localapi_stream() -> Result<tokio::net::UnixStream> {
     // ENOTCONN here means the guard handed over an unconnected socket.
     rustix::net::getpeername(fd).map_err(|_| Error::Structural)?;
     let owned = rustix::io::fcntl_dupfd_cloexec(fd, 0).map_err(|_| Error::Structural)?;
-    let stream = std::os::unix::net::UnixStream::from(owned);
-    stream.set_nonblocking(true).map_err(|_| Error::Transport)?;
-    tokio::net::UnixStream::from_std(stream).map_err(|_| Error::Transport)
+    // `UnixStream::set_nonblocking` reaches the kernel through `ioctl(FIONBIO)`,
+    // and the role's seccomp profile admits no `ioctl` at all (only the pinned
+    // daemon gets one), so the flag is set with the `fcntl` the profile allows.
+    let flags = rustix::fs::fcntl_getfl(&owned).map_err(|_| Error::Transport)?;
+    rustix::fs::fcntl_setfl(&owned, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|_| Error::Transport)?;
+    // Returned as a std socket: `tokio::net::UnixStream::from_std` registers with
+    // the reactor and panics outside a runtime context, so the conversion belongs
+    // inside `block_on`, not here.
+    Ok(std::os::unix::net::UnixStream::from(owned))
 }
 
 /// Emit the public report as exactly one datagram. A SEQPACKET socket makes a
@@ -795,6 +802,8 @@ pub fn enroll() -> Result<()> {
         .build()
         .map_err(|_| Error::Transport)?;
     let report = runtime.block_on(async move {
+        // Reactor registration: only valid inside the runtime context.
+        let stream = tokio::net::UnixStream::from_std(stream).map_err(|_| Error::Transport)?;
         let mut http = client::Http::connect(stream).await?;
         let report = enroll_exchange(&mut http, &body, deadline).await;
         drop(body);
@@ -806,7 +815,72 @@ pub fn enroll() -> Result<()> {
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
-    use std::os::fd::AsFd;
+    /// Local copies of the shared LocalAPI fixtures. `tests.rs` is not part of
+    /// the `localapi_lab` target, which compiles this module as well, so these
+    /// cannot be reached by any path that is correct in both builds.
+    mod fixtures {
+        use tokio::io::{AsyncRead, AsyncReadExt};
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        pub fn temp() -> std::path::PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::temp_dir().join(format!(
+                "vprouter-enroll-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+        pub async fn read_request<S: AsyncRead + Unpin>(
+            stream: &mut S,
+        ) -> (String, String, Vec<u8>) {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+                assert!(head.len() < 8192);
+            }
+            let head = String::from_utf8(head).unwrap();
+            let mut first = head.lines().next().unwrap().split_whitespace();
+            let method = first.next().unwrap().into();
+            let path = first.next().unwrap().into();
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            (method, path, body)
+        }
+        pub fn json_response(value: serde_json::Value) -> Vec<u8> {
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut result = format!(
+                "HTTP/1.1 200 test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            result.extend_from_slice(&body);
+            result
+        }
+        pub fn status() -> serde_json::Value {
+            serde_json::json!({"Version":"1.102.5-1-t5fb2a81b0","BackendState":"Running",
+                "TailscaleIPs":["100.64.0.7"],
+                "Self":{"ID":"n123","Online":true,"ExitNodeOption":false,
+                        "TailscaleIPs":["100.64.0.7"]},
+                "AuthURL":"SYNTHETIC_SECRET_NOT_TO_LOG"})
+        }
+        pub fn prefs(routes: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"WantRunning":true,"LoggedOut":false,"RouteAll":false,
+                "CorpDNS":false,"AdvertiseRoutes":routes,"NetfilterMode":0,"ExitNodeID":"",
+                "ExitNodeIP":"","NoStatefulFiltering":true,"RunSSH":false,"NoSNAT":true})
+        }
+    }
     use tokio::io::AsyncWriteExt;
 
     /// Synthetic throughout. No real auth key exists in this tree, in a fixture
@@ -818,7 +892,7 @@ mod enrollment_tests {
     }
     fn key_file(bytes: &[u8], mode: u32) -> (std::path::PathBuf, std::fs::File) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = crate::tests::temp();
+        let dir = fixtures::temp();
         let path = dir.join("auth.key");
         std::fs::write(&path, bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -835,7 +909,7 @@ mod enrollment_tests {
             "ExitNodeIP":"","NoStatefulFiltering":true,"RunSSH":false,"NoSNAT":true})
     }
     fn running_status(peers: usize) -> serde_json::Value {
-        let mut status = crate::tests::status();
+        let mut status = fixtures::status();
         let roster: serde_json::Map<_, _> = (0..peers)
             .map(|n| {
                 (
@@ -858,7 +932,7 @@ mod enrollment_tests {
         tokio::spawn(async move {
             let mut seen = Vec::new();
             for reply in replies {
-                seen.push(crate::tests::read_request(&mut server).await);
+                seen.push(fixtures::read_request(&mut server).await);
                 server.write_all(&reply).await.unwrap();
             }
             seen
@@ -887,7 +961,7 @@ mod enrollment_tests {
         }
         // A directory, and a file with a second link a third party could still
         // rewrite, are both refused without reading a byte.
-        let dir = crate::tests::temp();
+        let dir = fixtures::temp();
         let handle = std::fs::File::open(&dir).unwrap();
         assert!(read_auth_key(handle.as_fd(), uid()).is_err());
         let path = dir.join("auth.key");
@@ -936,11 +1010,11 @@ mod enrollment_tests {
         let script = synthetic_localapi(
             server,
             vec![
-                crate::tests::json_response(unenrolled_status()),
-                crate::tests::json_response(unenrolled_prefs()),
-                crate::tests::json_response(serde_json::json!({})),
-                crate::tests::json_response(running_status(1)),
-                crate::tests::json_response(crate::tests::prefs(serde_json::json!([]))),
+                fixtures::json_response(unenrolled_status()),
+                fixtures::json_response(unenrolled_prefs()),
+                fixtures::json_response(serde_json::json!({})),
+                fixtures::json_response(running_status(1)),
+                fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
             ],
         );
         let mut http = client::Http::connect(client).await.unwrap();
@@ -991,8 +1065,8 @@ mod enrollment_tests {
         let script = synthetic_localapi(
             server,
             vec![
-                crate::tests::json_response(crate::tests::status()),
-                crate::tests::json_response(crate::tests::prefs(serde_json::json!([]))),
+                fixtures::json_response(fixtures::status()),
+                fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
             ],
         );
         let mut http = client::Http::connect(client).await.unwrap();
@@ -1040,11 +1114,11 @@ mod enrollment_tests {
             let script = synthetic_localapi(
                 server,
                 vec![
-                    crate::tests::json_response(unenrolled_status()),
-                    crate::tests::json_response(unenrolled_prefs()),
-                    crate::tests::json_response(serde_json::json!({})),
-                    crate::tests::json_response(status),
-                    crate::tests::json_response(crate::tests::prefs(serde_json::json!([]))),
+                    fixtures::json_response(unenrolled_status()),
+                    fixtures::json_response(unenrolled_prefs()),
+                    fixtures::json_response(serde_json::json!({})),
+                    fixtures::json_response(status),
+                    fixtures::json_response(fixtures::prefs(serde_json::json!([]))),
                 ],
             );
             let mut http = client::Http::connect(client).await.unwrap();
@@ -1073,11 +1147,11 @@ mod enrollment_tests {
             let script = synthetic_localapi(
                 server,
                 vec![
-                    crate::tests::json_response(unenrolled_status()),
-                    crate::tests::json_response(unenrolled_prefs()),
-                    crate::tests::json_response(serde_json::json!({})),
-                    crate::tests::json_response(running_status(0)),
-                    crate::tests::json_response(crate::tests::prefs(routes)),
+                    fixtures::json_response(unenrolled_status()),
+                    fixtures::json_response(unenrolled_prefs()),
+                    fixtures::json_response(serde_json::json!({})),
+                    fixtures::json_response(running_status(0)),
+                    fixtures::json_response(fixtures::prefs(routes)),
                 ],
             );
             let mut http = client::Http::connect(client).await.unwrap();

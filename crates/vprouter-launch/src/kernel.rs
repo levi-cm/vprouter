@@ -15,6 +15,7 @@ mod capacity_lab;
 pub(super) mod cleanup;
 pub(super) mod docker_lifecycle;
 pub(super) mod docker_query;
+pub(crate) mod enrollment_role;
 pub(super) mod fresh_transport;
 pub(super) mod fresh_transport_mount;
 pub(super) mod host_audit;

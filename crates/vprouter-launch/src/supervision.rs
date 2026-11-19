@@ -423,9 +423,8 @@ impl Domains {
     }
     /// Deployment-stable owner digest used in unit, leaf and service names.
     pub(super) fn owner_digest(&self) -> String {
-        vprouter_worker::bootstrap::digest(
-            format!("vprouter-v2-deployment-owner-v1:{}", self.deployment).as_bytes(),
-        )
+        // Single source of truth shared with status.json and the release tool.
+        vprouter_core::status_document::deployment_digest(&self.deployment)
     }
     pub fn owner_unit(&self) -> String {
         // Owner identity survives allocation generations; each guard request

@@ -245,7 +245,7 @@ mod tests {
     use super::*;
     #[test]
     fn public_host_declaration_binds_exact_allocation_member_and_original_namespace() {
-        let allocation = crate::tests::record();
+        let allocation = super::super::super::tests::record();
         let host = Identity { dev: 4, ino: 99 };
         let d = Declaration {
             schema_version: 1,

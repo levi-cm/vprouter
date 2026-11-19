@@ -70,7 +70,7 @@ impl Publisher {
     pub async fn write(&self, machine: &HealthMachine, now: f64) -> Result<()> {
         let sequence = self
             .sequence
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| Error::Storage)?
             + 1;
         let snapshot = Snapshot::from_machine(self.binding.clone(), sequence, now, machine)

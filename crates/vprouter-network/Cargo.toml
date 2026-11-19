@@ -31,3 +31,9 @@ name = "observation_lab"
 path = "src/observation_lab_main.rs"
 harness = false
 required-features = ["lab"]
+
+[[test]]
+name = "activation_lab"
+path = "src/activation_lab_main.rs"
+harness = false
+required-features = ["lab"]

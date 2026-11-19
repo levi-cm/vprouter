@@ -285,7 +285,7 @@ impl Publisher {
             },
             exits: vec![ExitStatus {
                 exit_id: self.binding.exit_id.clone(),
-                display_name: self.binding.display_name.clone(),
+                display_name: Some(self.binding.display_name.clone()),
                 mode: self.binding.mode,
                 enabled: envelope.enabled,
                 exposure: envelope.exposure,

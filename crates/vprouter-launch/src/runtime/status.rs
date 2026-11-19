@@ -110,7 +110,12 @@ pub(crate) fn exit_rows(config: &Configuration) -> Vec<ExitStatus> {
             } else {
                 name.clone()
             };
-            ExitStatus::unknown(exit.id.clone(), display, exit.mode.kind(), exit.enabled)
+            ExitStatus::unknown(
+                exit.id.clone(),
+                Some(display),
+                exit.mode.kind(),
+                exit.enabled,
+            )
         })
         .collect()
 }
@@ -245,7 +250,10 @@ pub(crate) mod tests {
         let cfg = config();
         let structured = cfg.clone().validate_structure().unwrap();
         let rows = exit_rows(&cfg);
-        let names: Vec<_> = rows.iter().map(|r| r.display_name.as_str()).collect();
+        let names: Vec<_> = rows
+            .iter()
+            .map(|r| r.display_name.as_deref().unwrap())
+            .collect();
         assert_eq!(
             names,
             [

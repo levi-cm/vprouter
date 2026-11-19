@@ -19,7 +19,7 @@ const RD: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Identity {
+pub(crate) struct Identity {
     pub dev: u64,
     pub ino: u64,
 }

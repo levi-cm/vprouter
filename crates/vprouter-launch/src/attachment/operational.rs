@@ -304,6 +304,7 @@ impl Drop for OperationalOwner {
 }
 pub(super) fn poll_retained() {
     bootstrap::poll_retained();
+    activation::poll_retained();
     RETAINED.with(|r| {
         for n in r.borrow_mut().iter_mut() {
             if n.creator == std::process::id() {
@@ -314,6 +315,7 @@ pub(super) fn poll_retained() {
 }
 pub(super) fn children_reaped() -> bool {
     bootstrap::children_reaped()
+        && activation::children_reaped()
         && RETAINED.with(|r| {
             r.borrow()
                 .iter()

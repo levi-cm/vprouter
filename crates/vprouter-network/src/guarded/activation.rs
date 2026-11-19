@@ -700,5 +700,7 @@ impl HostModel {
     }
 }
 
+#[cfg(feature = "lab")]
+pub mod lab;
 #[cfg(test)]
 mod tests;

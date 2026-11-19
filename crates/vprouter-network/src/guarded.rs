@@ -7,6 +7,8 @@ use crate::{
     audit::{expected_rules, same},
     socket::{Completion, deadline},
 };
+#[cfg(feature = "lab")]
+pub use activation::lab as activation_lab;
 pub use activation::{
     ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
 };

@@ -14,6 +14,8 @@ mod secret_role;
 mod socket;
 
 pub use audit::{Audit, Snapshot};
+#[cfg(feature = "lab")]
+pub use guarded::activation_lab;
 pub use guarded::{
     ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
 };

@@ -291,15 +291,15 @@ impl Publisher {
                 exposure: envelope.exposure,
                 phase,
                 reason,
-                online: exit.online.clone(),
+                online: exit.online,
                 server: exit.server.clone(),
-                egress_ipv4: exit.egress_ipv4.clone(),
+                egress_ipv4: exit.egress_ipv4,
                 node_id: exit.node_id.clone(),
-                handshake_age_seconds: exit.handshake_age_seconds.clone(),
-                dns_guard: exit.dns_guard.clone(),
-                ipv6_blocked: exit.ipv6_blocked.clone(),
-                quarantine_installed: exit.quarantine_installed.clone(),
-                enrolled: exit.enrolled.clone(),
+                handshake_age_seconds: exit.handshake_age_seconds,
+                dns_guard: exit.dns_guard,
+                ipv6_blocked: exit.ipv6_blocked,
+                quarantine_installed: exit.quarantine_installed,
+                enrolled: exit.enrolled,
             }],
         })
     }
@@ -363,7 +363,7 @@ pub(super) fn run_child(directory: impl AsFd, socket: impl AsFd, binding: &Bindi
     loop {
         let (n, full) = net::recv(&socket, &mut bytes, RecvFlags::TRUNC)
             .map_err(|_| Error::DescriptorPolicy)?;
-        if n != full || n < 2 || n > FRAME_MAX {
+        if n != full || !(2..=FRAME_MAX).contains(&n) {
             return Err(Error::TooLarge);
         }
         let kind = bytes[0];

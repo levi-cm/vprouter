@@ -132,6 +132,10 @@ pub(crate) fn layout(d: &LaunchDaemon) -> std::result::Result<DockerCgroupLayout
 /// Security profile only, for callers that never pin a process (the query
 /// child's readiness probe and the daemon-option tests). Anything that pins a
 /// container uses `platform`/`platform_for_manager` and carries the layout.
+/// Its only non-test caller is the `#[cfg(test)]` filter selftest in
+/// `kernel/docker_query.rs`, so the plain lib build sees it as dead. Pre-exists
+/// WP-F; narrowed to the non-test build rather than silenced outright.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn daemon(d: &LaunchDaemon) -> Result<DaemonSecurity> {
     platform(d).map(|(security, _)| security)
 }

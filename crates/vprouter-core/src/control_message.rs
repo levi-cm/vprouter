@@ -56,6 +56,8 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 24;
 /// Longest single `poll` slice, so a deadline is re-evaluated regularly.
 const POLL_SLICE_SECONDS: f64 = 1.;
+/// Pending-connection backlog for the owner's listening socket.
+const LISTEN_BACKLOG: i32 = 8;
 
 /// Which uid a descriptor-relative check must find.
 ///
@@ -608,6 +610,47 @@ pub fn pair() -> Result<(OwnedFd, OwnedFd)> {
     .map_err(|_| err(Reason::StorageUnavailable))
 }
 
+/// Bind and listen on the owner's `control.sock`.
+///
+/// `SOCK_SEQPACKET`, close-on-exec, non-blocking, with a small backlog: one
+/// short request per connection means a queue must never be allowed to grow.
+/// An existing path is **not** unlinked, so a stale socket is a visible
+/// failure rather than a silent takeover of another owner's address. The
+/// socket's own mode is not load-bearing: its parent directory is 0700 and
+/// root-owned (P55 §2.3) and every accepted connection is still checked with
+/// `SO_PEERCRED` ([`Connection::require_root`]).
+pub fn bind(path: &Path) -> Result<OwnedFd> {
+    let text = path.to_str().ok_or_else(|| err(Reason::InvalidPath))?;
+    if !path.is_absolute() || text.len() > MAX_PATH_BYTES || text.contains('\0') {
+        return Err(err(Reason::InvalidPath));
+    }
+    let address = SocketAddrUnix::new(path).map_err(|_| err(Reason::InvalidPath))?;
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|_| err(Reason::StorageUnavailable))?;
+    net::bind(&socket, &address).map_err(|_| err(Reason::StorageUnavailable))?;
+    net::listen(&socket, LISTEN_BACKLOG).map_err(|_| err(Reason::StorageUnavailable))?;
+    Ok(socket)
+}
+
+/// Accept one connection, waiting no longer than the boot-clock deadline
+/// `end`. The returned [`Connection`] still has to be `require_root`-checked.
+pub fn accept(listener: BorrowedFd<'_>, end: f64) -> Result<Connection> {
+    loop {
+        match net::accept_with(listener, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK) {
+            Ok(socket) => return Ok(Connection::accepted(socket)),
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                wait(listener, PollFlags::IN, end)?;
+            }
+            Err(_) => return Err(err(Reason::StorageUnavailable)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,7 +678,7 @@ mod tests {
             supervised: true,
             exits: vec![crate::status_document::ExitStatus::unknown(
                 "primary".into(),
-                "mullvad-debdev-exit-de-fra-wg-404".into(),
+                Some("mullvad-debdev-exit-de-fra-wg-404".into()),
                 crate::config::ExitMode::Mullvad,
                 true,
             )],
@@ -1048,6 +1091,35 @@ mod tests {
         }
         // An absolute path is refused by the relative entry point and vice versa.
         assert!(open_auth_key_at(base.as_fd(), Path::new("/etc/hostname"), uid).is_err());
+    }
+
+    #[test]
+    fn a_bound_listener_serves_exactly_one_connection() {
+        let dir = tempdir::Dir::new();
+        let path = dir.path().join("control.sock");
+        let listener = bind(&path).expect("bind");
+        // The address is held: a second owner cannot silently replace it.
+        assert!(bind(&path).is_err());
+        let expected = document();
+        let served = expected.clone();
+        let worker = std::thread::spawn(move || {
+            let end = deadline(5.);
+            let mut connection = accept(listener.as_fd(), end).expect("accept");
+            // Both peers here are the same unprivileged uid, so the root check
+            // is exercised by `a_non_root_peer_is_refused` instead.
+            let (request, descriptor) = connection.request(end).expect("request");
+            assert_eq!(request, Request::Status);
+            assert!(descriptor.is_none());
+            connection
+                .reply(&Reply::Status { document: served }, end)
+                .expect("reply");
+        });
+        let reply = Client::connect(&path, deadline(5.))
+            .expect("connect")
+            .round_trip(&Request::Status, None, deadline(5.))
+            .unwrap();
+        worker.join().expect("server thread");
+        assert_eq!(reply, Reply::Status { document: expected });
     }
 
     #[test]

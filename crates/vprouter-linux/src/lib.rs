@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
 use vprouter_core::{
-    config::{Configuration, ValidatedConfiguration},
+    config::{Configuration, StructuredConfiguration, ValidatedConfiguration},
     profile::Profile,
 };
 
@@ -44,7 +44,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn capabilities() -> Value {
     json!({
         "read_only":true, "guard_runtime":false, "activation_ready":false,
-        "implemented_commands":["validate", "status", "probe", "migrate inspect", "migrate plan", "diagnose"],
+        "implemented_commands":["validate", "status", "probe", "exit enroll", "migrate inspect", "migrate plan", "diagnose"],
         "unimplemented_commands":["exit add", "exit remove", "exit enable", "exit disable", "migrate apply", "migrate resume", "migrate rollback", "client install", "client select", "client status"],
         "migration_apply":false, "native_feature_probes":"NOT_TESTED"
     })
@@ -59,6 +59,24 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ValidatedConfiguration> {
     Configuration::parse(bytes)
         .map_err(|_| Error::InvalidConfiguration)?
         .validate_with(load_profile)
+        .map_err(|_| Error::InvalidConfiguration)
+}
+/// Load a configuration for the **public-only** paths (`status`, `probe`,
+/// `exit enroll`).
+///
+/// `validate_structure` performs public shape validation only: it never opens
+/// or reads a Mullvad profile, so a caller that only ever uses this loader
+/// stays `secret_boundary::pristine()`. `load_configuration` must not be used
+/// on those paths, because it reads every referenced profile.
+pub fn load_public_configuration(path: &Path) -> Result<StructuredConfiguration> {
+    let bytes = storage::read(path, storage::Kind::PublicFile, 1024 * 1024)?;
+    parse_public_configuration(&bytes)
+}
+/// The same public-only validation over bytes already in hand.
+pub fn parse_public_configuration(bytes: &[u8]) -> Result<StructuredConfiguration> {
+    Configuration::parse(bytes)
+        .map_err(|_| Error::InvalidConfiguration)?
+        .validate_structure()
         .map_err(|_| Error::InvalidConfiguration)
 }
 pub fn load_profile(path: &Path, expected: &str) -> vprouter_core::reason::Result<Profile> {

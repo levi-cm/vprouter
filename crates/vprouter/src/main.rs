@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
+mod service;
+
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
+use service::Runtime;
 use std::{path::PathBuf, process::ExitCode};
 use vprouter_linux::{
-    Error, Result, capabilities, failure, host, load_configuration, migration, status, storage,
+    Error, Result, capabilities, failure, host, load_configuration, load_public_configuration,
+    migration, storage,
 };
 
 #[derive(Parser)]
@@ -22,15 +26,26 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Report observational host checks and cached snapshots.
+    /// Report the owner's published status. Public-only and entirely passive.
     Status {
         #[arg(long)]
         config: PathBuf,
+        /// Emit the machine-readable document instead of a short summary.
+        #[arg(long)]
+        json: bool,
     },
-    /// Observational alias for status; performs no active network probes.
+    /// Ask the running owner for exactly one fresh sample over control.sock.
     Probe {
         #[arg(long)]
         config: PathBuf,
+        /// Emit the machine-readable document instead of a short summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Per-exit operations.
+    Exit {
+        #[command(subcommand)]
+        command: ExitCommand,
     },
     /// Inspect legacy metadata or produce a non-applicable review plan.
     Migrate {
@@ -41,6 +56,25 @@ enum Command {
     Diagnose {
         #[arg(long)]
         config: PathBuf,
+    },
+}
+#[derive(Subcommand)]
+enum ExitCommand {
+    /// Hand one exit's Tailscale auth key to the owner as a file descriptor.
+    ///
+    /// The file is checked by `fstat` only and is never read by this process:
+    /// the key cannot appear in argv, the environment, the logs or the output.
+    Enroll {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        exit: String,
+        /// A root-owned, 0600 or 0400 regular file holding the auth key.
+        #[arg(long)]
+        auth_key_file: PathBuf,
+        /// Emit the machine-readable result instead of a short summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 #[derive(Subcommand)]
@@ -63,7 +97,32 @@ enum Migration {
         output: Option<PathBuf>,
     },
 }
-async fn execute(cli: Cli) -> Result<(Value, u8)> {
+
+/// What the CLI prints. Machine output stays a single compact JSON document,
+/// as every existing consumer expects; the short human rendering is only ever
+/// reached by omitting `--json` on `status`, `probe` or `exit enroll`.
+enum Output {
+    Json(Value),
+    Text(String),
+}
+impl Output {
+    fn emit(&self) {
+        match self {
+            Self::Json(value) => println!("{value}"),
+            // The text rendering already ends in a newline.
+            Self::Text(text) => print!("{text}"),
+        }
+    }
+}
+fn render(as_json: bool, value: Value, text: String) -> Output {
+    if as_json {
+        Output::Json(value)
+    } else {
+        Output::Text(text)
+    }
+}
+
+async fn execute(cli: Cli) -> Result<(Output, u8)> {
     match cli.command {
         Command::Validate { config } => {
             let cfg = load_configuration(&config)?;
@@ -73,22 +132,52 @@ async fn execute(cli: Cli) -> Result<(Value, u8)> {
                 .iter()
                 .any(|check| check.state == host::CheckState::Fail);
             Ok((
-                json!({"ok":!failed,"reason":if failed {Some("preflight_failed")} else {None},"schema_valid":true,"host_supported":preflight.host_supported,"activation_ready":false,"exit_count":cfg.exits().len(),"preflight":preflight,"capabilities":capabilities()}),
+                Output::Json(
+                    json!({"ok":!failed,"reason":if failed {Some("preflight_failed")} else {None},"schema_valid":true,"host_supported":preflight.host_supported,"activation_ready":false,"exit_count":cfg.exits().len(),"preflight":preflight,"capabilities":capabilities()}),
+                ),
                 if failed { 2 } else { 0 },
             ))
         }
-        Command::Status { config } | Command::Probe { config } => {
-            let cfg = load_configuration(&config)?;
-            let preflight = host::preflight(&cfg).await;
+        // `status`, `probe` and `exit enroll` are public-only: they use
+        // `load_public_configuration` (structure only, no profile read), so
+        // they never cross the secret boundary. They also report no host
+        // preflight, because that needs the profile-validated configuration;
+        // `validate` and `diagnose` remain the commands that report it.
+        Command::Status { config, json } => {
+            let cfg = load_public_configuration(&config)?;
+            let observation = Runtime::production().status(&cfg);
             Ok((
-                json!({"ok":false,"reason":"guard_runtime_unimplemented","source":"observational_and_cached","actively_verified":false,"schema_valid":true,"host_supported":preflight.host_supported,"activation_ready":false,"preflight":preflight,"exits":status::status(&cfg),"capabilities":capabilities()}),
-                2,
+                render(json, observation.json(), observation.text()),
+                observation.code(),
             ))
+        }
+        Command::Probe { config, json } => {
+            let cfg = load_public_configuration(&config)?;
+            let observation = Runtime::production().probe(&cfg);
+            Ok((
+                render(json, observation.json(), observation.text()),
+                observation.code(),
+            ))
+        }
+        Command::Exit {
+            command:
+                ExitCommand::Enroll {
+                    config,
+                    exit,
+                    auth_key_file,
+                    json,
+                },
+        } => {
+            let cfg = load_public_configuration(&config)?;
+            let outcome = Runtime::production().enroll(&cfg, &exit, &auth_key_file);
+            Ok((render(json, outcome.json(), outcome.text()), outcome.code()))
         }
         Command::Diagnose { config } => {
             let cfg = load_configuration(&config)?;
             Ok((
-                json!({"ok":false,"reason":"verification_incomplete","activation_ready":false,"capabilities":capabilities(),"preflight":host::preflight(&cfg).await,"acceptance":host::acceptance_manifest()}),
+                Output::Json(
+                    json!({"ok":false,"reason":"verification_incomplete","activation_ready":false,"capabilities":capabilities(),"preflight":host::preflight(&cfg).await,"acceptance":host::acceptance_manifest()}),
+                ),
                 2,
             ))
         }
@@ -117,7 +206,7 @@ async fn execute(cli: Cli) -> Result<(Value, u8)> {
             if !complete {
                 result["reason"] = json!("inspection_incomplete");
             }
-            Ok((result, if complete { 0 } else { 2 }))
+            Ok((Output::Json(result), if complete { 0 } else { 2 }))
         }
         Command::Migrate {
             command:
@@ -145,7 +234,9 @@ async fn execute(cli: Cli) -> Result<(Value, u8)> {
                 storage::write_plan(&output, &bytes)?;
             }
             Ok((
-                json!({"ok":false,"reason":"plan_not_applicable","activation_ready":false,"plan":plan,"capabilities":capabilities()}),
+                Output::Json(
+                    json!({"ok":false,"reason":"plan_not_applicable","activation_ready":false,"plan":plan,"capabilities":capabilities()}),
+                ),
                 2,
             ))
         }
@@ -170,10 +261,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (value, code) = match execute(cli).await {
+    // A failure is always machine-readable: an operator who asked for text
+    // still gets the typed reason rather than a bare message.
+    let (output, code) = match execute(cli).await {
         Ok(result) => result,
-        Err(error) => (failure(error), 2),
+        Err(error) => (Output::Json(failure(error)), 2),
     };
-    println!("{value}");
+    output.emit();
     ExitCode::from(code)
 }

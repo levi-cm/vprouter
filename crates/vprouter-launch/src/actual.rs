@@ -92,12 +92,41 @@ fn state(a: &Admission, role: ActualRole) -> Result<OwnedFd> {
     }
     Ok(fd)
 }
-fn tun(a: &Admission) -> Result<OwnedFd> {
-    let fd = open(a.process.root(), "dev/net/tun", OFlags::PATH)?;
+/// The HOST `/dev/net/tun` node, measured per runtime-plan.md §1 "/dev/net/tun
+/// (measure first)": the gateway container is launched with an EMPTY `Devices`
+/// list, so `/proc/<pid>/root/dev/net/tun` does not exist inside it and a
+/// resolver that walks the container root can only fail or - worse - accept
+/// whatever a writable container root happens to project at that path.
+///
+/// This resolver therefore takes no `Admission` at all: there is structurally
+/// no container root for it to walk. The host node is attested twice over:
+///
+///   * `storage::Kind::TunDevice` descends `/dev/net/tun` component by component
+///     with `O_NOFOLLOW`, requires uid 0 and no set-id bits on every component,
+///     and requires the leaf to be a character device with `st_rdev` exactly
+///     `makedev(10, 200)` (vprouter-linux/src/storage.rs check/descend); and
+///   * the descriptor this function actually returns is re-stated here with the
+///     exact original char-device check, and bound to that attestation by
+///     (device, inode), so a path swapped between the two reads is refused and
+///     the returned descriptor is never anything but host tun 10:200.
+fn tun() -> Result<OwnedFd> {
+    use vprouter_linux::storage::{Kind, metadata};
+    let attested = metadata(std::path::Path::new("/dev/net/tun"), Kind::TunDevice)
+        .map_err(|_| Error::CapabilityPolicy)?;
+    let root = fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::CapabilityPolicy)?;
+    let fd = open(&root, "dev/net/tun", OFlags::PATH).map_err(|_| Error::CapabilityPolicy)?;
     let s = fs::fstat(&fd).map_err(|_| Error::CapabilityPolicy)?;
     if FileType::from_raw_mode(s.st_mode) != FileType::CharacterDevice
         || fs::major(s.st_rdev) != 10
         || fs::minor(s.st_rdev) != 200
+        || s.st_dev != attested.device
+        || s.st_ino != attested.inode
+        || s.st_uid != 0
     {
         return Err(Error::CapabilityPolicy);
     }
@@ -247,7 +276,7 @@ pub(super) fn launch(
     let ca = ca(a.process.root())?;
     let state = state(a, role)?;
     let tun = if role == ActualRole::Daemon {
-        Some(tun(a)?)
+        Some(tun()?)
     } else {
         None
     };
@@ -322,6 +351,82 @@ pub(super) fn launch(
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    /// WP-C measurement: `tun()` resolves the HOST node and never walks a
+    /// container root. The old resolver took `a.process.root()` and opened
+    /// `dev/net/tun` beneath it; a writable container root could therefore
+    /// project any inode at that path. This plants exactly such a decoy, shows
+    /// the old shape reaches it, and shows the current resolver cannot: it has
+    /// no root parameter, and its result is always the host char device 10:200.
+    #[test]
+    fn tun_resolver_never_walks_the_container_root() {
+        use std::os::fd::AsRawFd;
+        let directory = std::env::temp_dir().join(format!(
+            "vprouter-tun-decoy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(directory.join("dev/net")).unwrap();
+        let decoy = directory.join("dev/net/tun");
+        std::fs::write(&decoy, b"not a device").unwrap();
+        let decoy_id = owned::Identity::of(
+            fs::open(&decoy, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap(),
+        )
+        .unwrap();
+        let fake_root = fs::open(
+            &directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        // The old resolver shape: BENEATH/NO_SYMLINKS does not help, because
+        // the decoy is a real file genuinely beneath the supplied root.
+        let reached = open(&fake_root, "dev/net/tun", OFlags::PATH).unwrap();
+        assert_eq!(owned::Identity::of(&reached).unwrap(), decoy_id);
+        let s = fs::fstat(&reached).unwrap();
+        assert_ne!(
+            FileType::from_raw_mode(s.st_mode),
+            FileType::CharacterDevice,
+            "decoy must not be a device: the point is that it was reachable"
+        );
+
+        // The current resolver takes no root, so it cannot be pointed at the
+        // decoy. On this host /dev/net/tun exists and is 10:200 root-owned.
+        match tun() {
+            Ok(fd) => {
+                let st = fs::fstat(&fd).unwrap();
+                assert_eq!(
+                    FileType::from_raw_mode(st.st_mode),
+                    FileType::CharacterDevice
+                );
+                assert_eq!((fs::major(st.st_rdev), fs::minor(st.st_rdev)), (10, 200));
+                assert_eq!(st.st_uid, 0);
+                assert_ne!(owned::Identity::of(&fd).unwrap(), decoy_id);
+                let host = owned::Identity::of(
+                    fs::open(
+                        "/dev/net/tun",
+                        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(owned::Identity::of(&fd).unwrap(), host);
+                assert!(fd.as_raw_fd() >= 0);
+            }
+            // A host without the tun module refuses; it never substitutes a
+            // container-projected node for the missing host device.
+            Err(e) => assert_eq!(e, Error::CapabilityPolicy),
+        }
+
+        drop((reached, fake_root));
+        std::fs::remove_file(&decoy).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
     #[test]
     fn pinned_native_socket_connect_is_bounded_and_exposes_only_peer_hint() {
         use std::os::unix::{fs::DirBuilderExt, net::UnixListener};

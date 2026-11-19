@@ -56,6 +56,15 @@ path = "src/producer_lab_main.rs"
 harness = false
 
 [[bin]]
+name = "vprouter-owner"
+path = "src/run_main.rs"
+
+[[test]]
+name = "owner_runtime_lab"
+path = "src/runtime/lab_main.rs"
+harness = false
+
+[[bin]]
 name = "vprouter-gateway-init"
 path = "src/init_main.rs"
 

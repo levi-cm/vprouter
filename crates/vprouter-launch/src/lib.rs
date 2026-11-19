@@ -46,6 +46,8 @@ mod programs;
 #[allow(dead_code)]
 mod publisher;
 #[allow(dead_code)]
+pub(crate) mod runtime;
+#[allow(dead_code)]
 mod secret;
 mod spec;
 #[allow(dead_code)]
@@ -62,6 +64,12 @@ pub use error::{Error, Result};
 pub use spec::{LaunchSpec, StagingEvidence};
 use std::path::Path;
 use vprouter_linux::docker::DockerClient;
+
+/// `vprouter-owner` entry: strict argv, single-threaded, pristine. Returns
+/// the process exit code.
+pub fn owner_main(args: &[std::ffi::OsString]) -> i32 {
+    runtime::main(args)
+}
 
 /// Non-clonable evidence. Handles are private, close-on-exec and intentionally
 /// have no Debug, Serialize, raw-FD getter or caller-assertion constructor.

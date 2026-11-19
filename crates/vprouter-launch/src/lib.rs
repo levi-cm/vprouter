@@ -10,7 +10,9 @@ mod attachment;
 #[allow(dead_code)]
 mod daemon;
 #[allow(dead_code)]
-mod enrollment;
+// `pub(crate)` only so the `harness = false` enrollment lab target can reach
+// `enrollment::lab::run`; cf. `pub mod transport_lab`.
+pub(crate) mod enrollment;
 mod evidence;
 #[allow(dead_code)]
 mod execution;

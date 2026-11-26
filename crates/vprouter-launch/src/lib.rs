@@ -26,6 +26,10 @@ mod expiry;
 // `guard_lifecycle` is the guard body (WP-M), called by the owner (WP-L).
 #[allow(dead_code)]
 mod guard_lifecycle;
+/// The privileged `operational_lab` entry (WP-M), test builds only.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use guard_lifecycle::lab as guard_lifecycle_lab;
 #[allow(dead_code)]
 mod guard_link;
 #[allow(dead_code)]

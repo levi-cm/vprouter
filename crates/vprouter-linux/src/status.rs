@@ -350,14 +350,22 @@ pub fn realtime_seconds() -> f64 {
 }
 
 /// The honest all-unknown rows for a configuration, used when no trustworthy
-/// document exists. `display_name` is `None` because the public configuration
-/// does not expose the derived hostnames (see the WP-I report).
+/// document exists. `display_name` carries the derived Tailscale hostname,
+/// taken from [`StructuredConfiguration::hostnames`]: it is a public fact, so
+/// a reader-minted row names the same node the owner would publish instead of
+/// leaving the operator without a name.
 pub fn configured_rows(cfg: &StructuredConfiguration) -> Vec<PublishedExitStatus> {
     cfg.configuration()
         .exits
         .iter()
-        .map(|exit| {
-            PublishedExitStatus::unknown(exit.id.clone(), None, exit.mode.kind(), exit.enabled)
+        .zip(cfg.hostnames())
+        .map(|(exit, (_, hostname))| {
+            PublishedExitStatus::unknown(
+                exit.id.clone(),
+                Some(hostname.to_owned()),
+                exit.mode.kind(),
+                exit.enabled,
+            )
         })
         .collect()
 }
@@ -587,7 +595,16 @@ mod tests {
         assert!(crate::parse_configuration(bytes).is_err());
         let rows = configured_rows(&public);
         assert_eq!(rows[0].exit_id, "primary");
-        assert_eq!(rows[0].display_name, None);
+        // The derived hostname is a public fact, so a reader-minted row names
+        // the node rather than reporting it as untested.
+        assert_eq!(
+            rows[0].display_name.as_deref(),
+            Some("mullvad-site-exit-de-fra-wg-404")
+        );
+        assert_eq!(
+            public.hostnames().collect::<Vec<_>>(),
+            vec![("primary", "mullvad-site-exit-de-fra-wg-404")]
+        );
         assert_eq!(rows[0].exposure, Exposure::ProtectedUnverified);
         assert!(rows[0].enrolled.is_not_tested());
     }

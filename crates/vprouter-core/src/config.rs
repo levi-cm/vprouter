@@ -146,12 +146,23 @@ impl PublicConfigurationReport {
     }
 }
 impl StructuredConfiguration {
-    pub(crate) fn hostnames_by_id(&self) -> HashMap<String, String> {
+    /// The derived Tailscale hostname of every configured exit, as
+    /// `(exit id, hostname)` pairs in the configuration's own exit order.
+    ///
+    /// Public on purpose: a hostname is a public fact, published as the
+    /// status document's `display_name` (P5 §6), so a public-only reader can
+    /// mint rows that carry it without a `ValidatedConfiguration` and without
+    /// assuming the parallel-vector invariant this type keeps internally.
+    pub fn hostnames(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
         self.configuration
             .exits
             .iter()
             .zip(&self.hostnames)
-            .map(|(e, n)| (e.id.clone(), n.clone()))
+            .map(|(e, n)| (e.id.as_str(), n.as_str()))
+    }
+    pub(crate) fn hostnames_by_id(&self) -> HashMap<String, String> {
+        self.hostnames()
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
             .collect()
     }
     pub fn configuration(&self) -> &Configuration {

@@ -13,7 +13,7 @@
 //! style). The parent never reads WireGuard state (`pristine()` for life).
 use super::super::super::{
     kernel::activation::{self as seam, ActivationError, PublicAudit, Receipts},
-    owned::preparation::activation::{Intent, Outcome},
+    owned::preparation::activation::{FreshLifecycle, Intent, Outcome},
 };
 use super::bootstrap::BootstrappedOwner;
 use std::cell::RefCell;
@@ -32,7 +32,7 @@ pub(crate) trait Driver: 'static {
     fn forwarding(&mut self) -> Result<bool>;
     fn links(&mut self, receipts: &Receipts) -> Result<Option<Self::Links>>;
     fn audit(&mut self, links: &Self::Links) -> Result<Option<PublicAudit>>;
-    fn rebootstrap(&mut self) -> Result<Option<[u8; 32]>>;
+    fn rebootstrap(&mut self) -> Result<Option<FreshLifecycle>>;
     fn start_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<()>;
     fn poll_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<bool>;
     fn fail(&mut self, e: ActivationError);
@@ -60,9 +60,13 @@ pub(crate) struct Parts<'a> {
 /// networks and `Enforcement` with the transport owner.
 pub(crate) trait Custody: 'static {
     fn parts(&mut self) -> Result<Parts<'_>>;
-    /// A6: a fresh three-scope Bootstrap lifecycle (never the consumed chain);
-    /// `Ok(Some(digest))` once it is verified and journalled.
-    fn fresh_bootstrap(&mut self) -> Result<Option<[u8; 32]>>;
+    /// A6: a fresh three-scope Bootstrap lifecycle (never the consumed chain).
+    /// `Ok(Some(lifecycle))` once every scope is installed AND read back as
+    /// Bootstrap. It is journalled inside `ActivationResult` (A6), never as
+    /// further `preparation.bootstrap` histories, which stay capped at the
+    /// three chain histories the intent digests. On `Err` the implementation
+    /// has already restored three-scope Offline (`Enforcement::bootstrap`).
+    fn fresh_bootstrap(&mut self) -> Result<Option<FreshLifecycle>>;
 }
 
 /// Product driver: owns the consumed `BootstrappedOwner` (its journal service
@@ -128,7 +132,7 @@ impl Driver for Product {
         let observed = p.observed.as_mut().ok_or(ActivationError::Refused)?;
         seam::audit_public(links, p.host, p.transport, observed).map(Some)
     }
-    fn rebootstrap(&mut self) -> Result<Option<[u8; 32]>> {
+    fn rebootstrap(&mut self) -> Result<Option<FreshLifecycle>> {
         self.custody.fresh_bootstrap()
     }
     fn start_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<()> {
@@ -274,10 +278,10 @@ impl<D: Driver> Native<D> {
                     }
                 }
                 Step::Bootstrap => match self.driver.rebootstrap()? {
-                    Some(digest) => {
+                    Some(fresh) => {
                         let a = self.audit.ok_or(ActivationError::Refused)?;
                         let now = vprouter_core::health::boot_seconds();
-                        self.outcome = Some(Outcome::new(a.digest(), digest, now));
+                        self.outcome = Some(Outcome::new(a.digest(), fresh, now));
                         true
                     }
                     None => false,

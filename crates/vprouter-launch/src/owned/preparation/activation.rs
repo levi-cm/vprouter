@@ -27,13 +27,49 @@ pub(crate) struct Intent {
     requested_at: f64,
     deadline: f64,
 }
-/// A6 `ActivationResult`: public audit and fresh-Bootstrap digests.
+/// A6 `ActivationResult`: public audit and the fresh Bootstrap lifecycle.
+///
+/// The fresh lifecycle is journalled HERE, not as further
+/// `preparation.bootstrap` histories: that list is capped at exactly the three
+/// chain histories (`preparation.rs` refuses a fourth, and the activation
+/// intent's `lifecycle` digests exactly those three). `bootstrap` is the
+/// digest of `fresh` and is re-derived on every read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outcome {
     audit: [u8; 32],
+    fresh: FreshLifecycle,
     bootstrap: [u8; 32],
     verified_at: f64,
+}
+/// One scope of the A6 fresh Bootstrap: the digest of the verified Bootstrap
+/// policy binding for that scope and when its readback completed.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FreshScope {
+    policy: [u8; 32],
+    completed_at: f64,
+}
+/// HOST, TRANSPORT, DATA, in that order.
+pub(crate) type FreshLifecycle = [FreshScope; 3];
+impl FreshScope {
+    pub(crate) fn new(policy: [u8; 32], completed_at: f64) -> Self {
+        Self {
+            policy,
+            completed_at,
+        }
+    }
+}
+const FRESH_DOMAIN: &[u8] = b"vprouter-v2-activation-fresh-bootstrap-v1\0";
+/// Fixed-width, infallible encoding (no JSON float formatting involved).
+fn fresh_digest(fresh: &FreshLifecycle) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(FRESH_DOMAIN.len() + 3 * 40);
+    bytes.extend_from_slice(FRESH_DOMAIN);
+    for scope in fresh {
+        bytes.extend_from_slice(&scope.policy);
+        bytes.extend_from_slice(&scope.completed_at.to_bits().to_be_bytes());
+    }
+    record_digest(&bytes)
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,12 +105,29 @@ impl Intent {
     }
 }
 impl Outcome {
-    pub(crate) fn new(audit: [u8; 32], bootstrap: [u8; 32], verified_at: f64) -> Self {
+    pub(crate) fn new(audit: [u8; 32], fresh: FreshLifecycle, verified_at: f64) -> Self {
         Self {
             audit,
-            bootstrap,
+            bootstrap: fresh_digest(&fresh),
+            fresh,
             verified_at,
         }
+    }
+    /// A fresh lifecycle that completed inside the activation frame, scope by
+    /// scope in order, before the result was taken.
+    fn fresh_admissible(&self, requested_at: f64) -> bool {
+        let mut prior = requested_at;
+        for scope in &self.fresh {
+            if scope.policy == [0; 32]
+                || !scope.completed_at.is_finite()
+                || scope.completed_at < prior
+                || scope.completed_at > self.verified_at
+            {
+                return false;
+            }
+            prior = scope.completed_at;
+        }
+        self.bootstrap == fresh_digest(&self.fresh)
     }
 }
 fn lifecycle(bootstrap: &[bootstrap::History]) -> Result<[u8; 32]> {
@@ -103,10 +156,10 @@ impl History {
             None => Ok(()),
             Some(r)
                 if r.audit != [0; 32]
-                    && r.bootstrap != [0; 32]
                     && r.verified_at.is_finite()
                     && r.verified_at >= i.requested_at
-                    && r.verified_at < i.deadline =>
+                    && r.verified_at < i.deadline
+                    && r.fresh_admissible(i.requested_at) =>
             {
                 Ok(())
             }
@@ -310,6 +363,13 @@ mod tests {
             result: None,
         }
     }
+    fn fresh(at: [f64; 3]) -> FreshLifecycle {
+        [
+            FreshScope::new([2; 32], at[0]),
+            FreshScope::new([3; 32], at[1]),
+            FreshScope::new([4; 32], at[2]),
+        ]
+    }
     #[test]
     fn activation_history_round_trips_and_refuses_unknown_fields() {
         let mut h = history();
@@ -317,7 +377,7 @@ mod tests {
         let text = serde_json::to_string(&h).unwrap();
         assert!(!text.contains("result"));
         assert_eq!(serde_json::from_str::<History>(&text).unwrap(), h);
-        h.result = Some(Outcome::new([1; 32], [2; 32], 101.));
+        h.result = Some(Outcome::new([1; 32], fresh([100., 100.5, 101.]), 101.));
         let text = serde_json::to_string(&h).unwrap();
         assert_eq!(serde_json::from_str::<History>(&text).unwrap(), h);
         let extra = text.replacen('{', "{\"permit\":true,", 1);
@@ -346,19 +406,60 @@ mod tests {
         let mut h = ok.clone();
         h.intent.requested_at = f64::INFINITY;
         refuse(&h, NS, [7; 32], 99.);
-        for (audit, boot, at) in [
-            ([0; 32], [2; 32], 101.),
-            ([1; 32], [0; 32], 101.),
-            ([1; 32], [2; 32], 99.),
-            ([1; 32], [2; 32], 100. + ACTIVATION_SECONDS),
-            ([1; 32], [2; 32], f64::NAN),
+        let good = fresh([101., 102., 103.]);
+        for (audit, f, at) in [
+            ([0; 32], good, 104.),
+            ([1; 32], good, 99.),
+            ([1; 32], good, 100. + ACTIVATION_SECONDS),
+            ([1; 32], good, f64::NAN),
         ] {
             let mut h = ok.clone();
-            h.result = Some(Outcome::new(audit, boot, at));
+            h.result = Some(Outcome::new(audit, f, at));
             refuse(&h, NS, [7; 32], 99.);
         }
         let mut h = ok;
-        h.result = Some(Outcome::new([1; 32], [2; 32], 129.));
+        h.result = Some(Outcome::new([1; 32], fresh([100., 120., 129.]), 129.));
         h.check(NS, [7; 32], 99.).unwrap();
+    }
+    #[test]
+    fn the_fresh_bootstrap_is_journalled_in_the_result_not_the_capped_chain() {
+        let ok = history();
+        let refuse = |f: FreshLifecycle, at: f64| {
+            let mut h = ok.clone();
+            h.result = Some(Outcome::new([1; 32], f, at));
+            assert_eq!(h.check(NS, [7; 32], 99.), Err(Error::OwnershipMismatch));
+        };
+        // Before the intent, after the result, out of scope order, non-finite.
+        refuse(fresh([99., 102., 103.]), 104.);
+        refuse(fresh([101., 102., 105.]), 104.);
+        refuse(fresh([101., 103., 102.]), 104.);
+        refuse(fresh([101., f64::NAN, 103.]), 104.);
+        refuse(fresh([101., 102., f64::INFINITY]), 104.);
+        // A scope with no verified policy is not a completed Bootstrap.
+        let mut f = fresh([101., 102., 103.]);
+        f[1] = FreshScope::new([0; 32], 102.);
+        refuse(f, 104.);
+        // A stored digest that does not cover the stored lifecycle.
+        let mut h = ok.clone();
+        let mut o = Outcome::new([1; 32], fresh([101., 102., 103.]), 104.);
+        o.fresh[2].completed_at = 103.5;
+        h.result = Some(o);
+        assert_eq!(h.check(NS, [7; 32], 99.), Err(Error::OwnershipMismatch));
+        // The digest binds every policy and every completion instant.
+        let base = fresh_digest(&fresh([101., 102., 103.]));
+        assert_ne!(base, fresh_digest(&fresh([101., 102., 103.25])));
+        let mut f = fresh([101., 102., 103.]);
+        f[0].policy[31] ^= 1;
+        assert_ne!(base, fresh_digest(&f));
+        // Serialized result carries the lifecycle and nothing else new.
+        let mut h = ok;
+        h.result = Some(Outcome::new([1; 32], fresh([101., 102., 103.]), 104.));
+        h.check(NS, [7; 32], 99.).unwrap();
+        let text = serde_json::to_string(&h).unwrap();
+        assert!(text.contains("\"fresh\""));
+        let back: History = serde_json::from_str(&text).unwrap();
+        back.check(NS, [7; 32], 99.).unwrap();
+        let forged = text.replacen("\"policy\"", "\"permit\":1,\"policy\"", 1);
+        assert!(serde_json::from_str::<History>(&forged).is_err());
     }
 }

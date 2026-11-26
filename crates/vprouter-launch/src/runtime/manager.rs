@@ -573,6 +573,24 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
     report.exit_code()
 }
 
+/// Lab only: steps 5-9 of the product start after a lab verdict.
+#[cfg(test)]
+pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
+    advance(verdict, &mut ProductStart)
+}
+/// Lab only: the product `Domains` for the synthetic test configuration.
+#[cfg(test)]
+pub(super) fn lab_domains() -> Result<Domains> {
+    let config = status::tests::config();
+    let bytes = serde_json::to_vec(&config).map_err(|_| Error::InvalidSpec)?;
+    let argv = Argv {
+        command: super::argv::Command::Run,
+        manager: ManagerKind::Runit,
+        deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
+    };
+    deployment(&argv, &bytes).map(|d| d.domains)
+}
+
 // ---------------------------------------------------------------------------
 // check / finish (read-only verifiers).
 

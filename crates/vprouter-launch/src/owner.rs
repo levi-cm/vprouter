@@ -429,6 +429,70 @@ impl GuardOwner {
         })
     }
 }
+/// Lab only (`owner_runtime_lab`): a guard-side link over one end of a
+/// socketpair in a forked lab child. The child is not in a guard cgroup, so
+/// `Domains::verify_guard` is not asserted; nothing else differs.
+#[cfg(test)]
+impl GuardOwner {
+    pub(super) fn lab_over(channel: OwnedFd, domains: super::supervision::Domains) -> Result<Self> {
+        let inventory = super::inventory::Registration::owned(&[channel.as_fd()])?;
+        Ok(Self {
+            client: Rc::new(Client {
+                channel,
+                allocation: domains.allocation().into(),
+                exit_id: domains.exit_id().into(),
+                lifecycle: domains.lifecycle().into(),
+                sequence: Cell::new(0),
+                failed: Cell::new(false),
+                _inventory: inventory,
+            }),
+            domains,
+        })
+    }
+}
+/// Lab only: one owner-side turn of the guard link (what `ExternalOwner`
+/// does for `Report`/`Take`), over a raw socketpair end.
+#[cfg(test)]
+pub(super) enum LabTurn {
+    Report(super::guard_link::GuardProgress),
+    Take,
+}
+#[cfg(test)]
+pub(super) fn lab_serve(
+    server: &OwnedFd,
+    queue: &mut std::collections::VecDeque<super::guard_link::GuardRequest>,
+) -> Result<Option<LabTurn>> {
+    let Some(request) = receive::<Request>(server)? else {
+        return Ok(None);
+    };
+    match request.operation {
+        Operation::Report(progress) => {
+            send(
+                server,
+                &Reply {
+                    allocation: request.allocation,
+                    exit_id: request.exit_id,
+                    progress: request.progress,
+                    executor: None,
+                    inspection: None,
+                    request: None,
+                },
+            )?;
+            Ok(Some(LabTurn::Report(progress)))
+        }
+        Operation::Take => {
+            send_take_reply(
+                server,
+                &request.allocation,
+                &request.exit_id,
+                request.progress,
+                queue.pop_front(),
+            )?;
+            Ok(Some(LabTurn::Take))
+        }
+        _ => Err(Error::DescriptorPolicy),
+    }
+}
 /// The guard half of the frozen `guard_link` contract, over the same gated
 /// channel and sequence space as the heartbeat/journal clients. Both calls are
 /// one bounded (2 s) request/reply; the owner answers within its service turn.

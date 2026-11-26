@@ -39,8 +39,24 @@ enum Operation {
     Progress,
     HostAudit,
     Inspect(super::inspection::Request),
-    SpawnExecutor { scope: u8, started_at: f64 },
+    SpawnExecutor {
+        scope: u8,
+        started_at: f64,
+    },
     Journal(Box<super::owned::JournalRequest>),
+    /// `guard_link::OwnerLink::report`: latest guard lifecycle position.
+    Report(super::guard_link::GuardProgress),
+    /// `guard_link::OwnerLink::next_request`: take one queued owner request.
+    Take,
+}
+/// The wire form of a [`super::guard_link::GuardRequest`]. The enrollment
+/// descriptor travels as the single SCM_RIGHTS right of the same datagram;
+/// the owner never reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WireRequest {
+    Enroll { exit: String },
+    Stop,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,11 +66,15 @@ struct Reply {
     progress: Progress,
     executor: Option<super::owned::ExecutorIdentity>,
     inspection: Option<super::inspection::Receipt>,
+    /// Only ever set on the reply to [`Operation::Take`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<WireRequest>,
 }
 struct Packet {
     progress: Progress,
     executor: Option<super::owned::ExecutorIdentity>,
     inspection: Option<super::inspection::Receipt>,
+    request: Option<WireRequest>,
     descriptors: Vec<OwnedFd>,
 }
 /// A private endpoint minted only in the exact gated guard, shared by its
@@ -77,9 +97,14 @@ impl Client {
             progress,
             executor: identity,
             inspection,
+            request,
             descriptors,
         } = self.exchange_packet(operation)?;
-        if identity.is_some() || inspection.is_some() || !descriptors.is_empty() {
+        if identity.is_some()
+            || inspection.is_some()
+            || request.is_some()
+            || !descriptors.is_empty()
+        {
             self.failed.set(true);
             return Err(Error::DescriptorPolicy);
         }
@@ -106,6 +131,8 @@ impl Client {
         let profile = super::handoff::lab_profile::Span::new(
             match &request.operation {
                 Operation::Progress => "rpc_progress",
+                Operation::Report(_) => "rpc_report",
+                Operation::Take => "rpc_take",
                 Operation::HostAudit => "rpc_host_audit",
                 Operation::SpawnExecutor { .. } => "rpc_spawn_executor",
                 Operation::Journal(operation) => match operation.as_ref() {
@@ -166,6 +193,7 @@ impl Client {
             progress: reply.progress,
             executor: reply.executor,
             inspection: reply.inspection,
+            request: reply.request,
             descriptors,
         })
     }
@@ -197,6 +225,7 @@ impl JournalClient {
                 progress,
                 executor,
                 inspection: receipt,
+                request,
                 descriptors: fds,
             } = self
                 .0
@@ -204,6 +233,7 @@ impl JournalClient {
             let receipt = receipt.ok_or(Error::DescriptorPolicy)?;
             receipt.validate_reply(&operation)?;
             if executor.is_some()
+                || request.is_some()
                 || !fds.is_empty()
                 || receipt.job.operation != operation
                 || receipt.job.sequence != progress.sequence
@@ -308,13 +338,18 @@ impl HostAuditClient {
                 progress,
                 executor: identity,
                 inspection,
+                request,
                 mut descriptors,
             } = self
                 .journal
                 .0
                 .exchange_packet(Operation::SpawnExecutor { scope, started_at })?;
             let identity = identity.ok_or(Error::OwnershipMismatch)?;
-            if inspection.is_some() || identity.scope != scope || descriptors.len() != 2 {
+            if inspection.is_some()
+                || request.is_some()
+                || identity.scope != scope
+                || descriptors.len() != 2
+            {
                 return Err(Error::DescriptorPolicy);
             }
             let pinned = descriptors.pop().ok_or(Error::DescriptorPolicy)?;
@@ -394,6 +429,93 @@ impl GuardOwner {
         })
     }
 }
+/// The guard half of the frozen `guard_link` contract, over the same gated
+/// channel and sequence space as the heartbeat/journal clients. Both calls are
+/// one bounded (2 s) request/reply; the owner answers within its service turn.
+impl super::guard_link::OwnerLink for GuardOwner {
+    fn report(&self, progress: super::guard_link::GuardProgress) -> Result<()> {
+        self.client.report(progress)
+    }
+    fn next_request(&self) -> Result<Option<super::guard_link::GuardRequest>> {
+        self.client.take()
+    }
+}
+impl Client {
+    fn report(&self, progress: super::guard_link::GuardProgress) -> Result<()> {
+        self.exchange(Operation::Report(progress))
+    }
+    fn take(&self) -> Result<Option<super::guard_link::GuardRequest>> {
+        let result = (|| {
+            let Packet {
+                progress: _,
+                executor,
+                inspection,
+                request,
+                mut descriptors,
+            } = self.exchange_packet(Operation::Take)?;
+            if executor.is_some() || inspection.is_some() {
+                descriptors.clear();
+                return Err(Error::DescriptorPolicy);
+            }
+            guard_request(request, &mut descriptors, &self.exit_id)
+        })();
+        if result.is_err() {
+            self.failed.set(true);
+        }
+        result
+    }
+}
+/// Owner half of `Take`. The key is dropped (closed) here on every path; the
+/// guard holds its own received copy. Its bytes are never read.
+fn send_take_reply(
+    channel: impl AsFd,
+    allocation: &str,
+    exit_id: &str,
+    progress: Progress,
+    request: Option<super::guard_link::GuardRequest>,
+) -> Result<()> {
+    let (wire, key) = match request {
+        None => (None, None),
+        Some(super::guard_link::GuardRequest::Stop) => (Some(WireRequest::Stop), None),
+        Some(super::guard_link::GuardRequest::Enroll { exit, key }) => {
+            (Some(WireRequest::Enroll { exit }), Some(key))
+        }
+    };
+    let reply = Reply {
+        allocation: allocation.into(),
+        exit_id: exit_id.into(),
+        progress,
+        executor: None,
+        inspection: None,
+        request: wire,
+    };
+    match key {
+        Some(key) => send_descriptor(channel, &reply, key.as_fd()),
+        None => send(channel, &reply),
+    }
+}
+/// Decode one `Take` reply: `Stop`/none carry no right, `Enroll` exactly one,
+/// and only for this guard's own exit. Any mismatch drops (closes) every
+/// received descriptor unread.
+fn guard_request(
+    request: Option<WireRequest>,
+    descriptors: &mut Vec<OwnedFd>,
+    exit_id: &str,
+) -> Result<Option<super::guard_link::GuardRequest>> {
+    use super::guard_link::GuardRequest;
+    match (request, descriptors.len()) {
+        (None, 0) => Ok(None),
+        (Some(WireRequest::Stop), 0) => Ok(Some(GuardRequest::Stop)),
+        (Some(WireRequest::Enroll { exit }), 1) if exit == exit_id => {
+            let key = descriptors.pop().ok_or(Error::DescriptorPolicy)?;
+            Ok(Some(GuardRequest::Enroll { exit, key }))
+        }
+        _ => {
+            descriptors.clear();
+            Err(Error::DescriptorPolicy)
+        }
+    }
+}
 fn send<T: Serialize>(socket: impl AsFd, value: &T) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::DescriptorPolicy)?;
     if bytes.len() > 16384 {
@@ -453,8 +575,18 @@ fn receive_descriptors<T: serde::de::DeserializeOwned>(
     Ok(Some((value, fds)))
 }
 fn send_descriptors(socket: impl AsFd, value: &Reply, fds: &[BorrowedFd<'_>]) -> Result<()> {
+    if fds.len() != 2 {
+        return Err(Error::DescriptorPolicy);
+    }
+    send_rights(socket, value, fds)
+}
+/// The enrollment hand-off: exactly one right, never read by the owner.
+fn send_descriptor(socket: impl AsFd, value: &Reply, fd: BorrowedFd<'_>) -> Result<()> {
+    send_rights(socket, value, &[fd])
+}
+fn send_rights(socket: impl AsFd, value: &Reply, fds: &[BorrowedFd<'_>]) -> Result<()> {
     let bytes = serde_json::to_vec(value).map_err(|_| Error::DescriptorPolicy)?;
-    if bytes.len() > 16384 || fds.len() != 2 {
+    if bytes.len() > 16384 || fds.is_empty() || fds.len() > 2 {
         return Err(Error::DescriptorPolicy);
     }
     let mut buffer = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
@@ -687,7 +819,13 @@ pub(super) struct ExternalOwner {
     spawning: Option<Progress>,
     completions: std::collections::VecDeque<super::expiry::FixedCompletion>,
     completion_error: Option<Error>,
+    /// Latest `guard_link::OwnerLink::report` (latest wins).
+    reported: Option<super::guard_link::GuardProgress>,
+    /// Owner → guard requests, taken by `Operation::Take`, oldest first.
+    requests: std::collections::VecDeque<super::guard_link::GuardRequest>,
 }
+/// Bound on queued owner → guard requests (enrollments + one stop).
+const MAX_GUARD_REQUESTS: usize = 4;
 /// Consuming retirement never relinquishes its canonical service on Err/Drop.
 /// Beginning is borrowed: mismatched or busy inputs stay untouched in their slots.
 pub(super) struct Retirement {
@@ -2123,7 +2261,76 @@ impl ExternalOwner {
             spawning: None,
             completions: std::collections::VecDeque::new(),
             completion_error: None,
+            reported: None,
+            requests: std::collections::VecDeque::new(),
         }
+    }
+    /// The guard's latest lifecycle report, if any.
+    pub(super) fn guard_progress(&self) -> Option<super::guard_link::GuardProgress> {
+        self.reported
+    }
+    /// The terminal reason once this owner terminalized (guard death, failed
+    /// report, deadline, channel loss). Every handle stays retained.
+    pub(super) fn terminal_reason(&self) -> Option<Error> {
+        self.terminal
+    }
+    /// Queue one request for the guard's next `Take`. Refused (returning the
+    /// request, so an enrollment descriptor is closed by the caller, unread)
+    /// once terminal, when full, or for another member's exit.
+    pub(super) fn request(
+        &mut self,
+        request: super::guard_link::GuardRequest,
+    ) -> std::result::Result<(), super::guard_link::GuardRequest> {
+        let foreign = matches!(
+            &request,
+            super::guard_link::GuardRequest::Enroll { exit, .. } if *exit != self.exit_id
+        );
+        if foreign || self.terminal.is_some() || self.requests.len() >= MAX_GUARD_REQUESTS {
+            return Err(request);
+        }
+        self.requests.push_back(request);
+        Ok(())
+    }
+    /// One nonblocking service turn for a caller-driven loop (the owner
+    /// runtime ticks every 250 ms). Unlike `supervise`, TERM is not terminal
+    /// here: the runtime forwards it as `GuardRequest::Stop` and keeps
+    /// servicing so the guard can run its stop half. Returns the terminal
+    /// reason once terminalized.
+    pub(super) fn service_tick(
+        &mut self,
+        journal: &mut super::owned::JournalServer,
+    ) -> Option<Error> {
+        if self.terminal.is_some() {
+            return self.terminal;
+        }
+        if let Err(reason) = super::kernel::poll_early_forks() {
+            self.terminate(Some(journal), reason);
+            return self.terminal;
+        }
+        if let Err(reason) = self.service_completions(journal) {
+            self.completion_error = Some(reason);
+            self.terminate(Some(journal), reason);
+            return self.terminal;
+        }
+        if let Err(reason) = self.service_once(Some(journal)) {
+            self.terminate(Some(journal), reason);
+        }
+        self.terminal
+    }
+    /// Answer `Operation::Take` with the oldest queued request.
+    fn hand_over(&mut self, progress: Progress) -> Result<()> {
+        let now = vprouter_core::health::boot_seconds();
+        if now < progress.sent_at || now - progress.sent_at >= 2. {
+            return Err(Error::Deadline);
+        }
+        self.guard.child.require_live()?;
+        send_take_reply(
+            &self.guard.channel,
+            &self.allocation,
+            &self.exit_id,
+            progress,
+            self.requests.pop_front(),
+        )
     }
     /// Setup errors terminalize in place. The caller retains this same owner,
     /// guard, scopes and expiry actors and continues the deployment drain loop.
@@ -2288,6 +2495,7 @@ impl ExternalOwner {
                 allocation: self.allocation.clone(),
                 exit_id: self.exit_id.clone(),
                 progress,
+                request: None,
                 inspection: None,
                 executor: None,
             },
@@ -2318,6 +2526,7 @@ impl ExternalOwner {
                         exit_id: self.exit_id.clone(),
                         progress,
                         executor: None,
+                        request: None,
                         inspection: Some(receipt),
                     },
                 )?;
@@ -2351,6 +2560,7 @@ impl ExternalOwner {
                         allocation: self.allocation.clone(),
                         exit_id: self.exit_id.clone(),
                         progress,
+                        request: None,
                         inspection: None,
                         executor: Some(identity),
                     },
@@ -2388,6 +2598,8 @@ impl ExternalOwner {
                 request.progress.sequence,
                 match &request.operation {
                     Operation::Progress => "progress",
+                    Operation::Report(_) => "report",
+                    Operation::Take => "take",
                     Operation::HostAudit => "host_audit",
                     Operation::SpawnExecutor { .. } => "spawn_executor",
                     Operation::Journal(_) => "journal",
@@ -2410,6 +2622,15 @@ impl ExternalOwner {
             )?;
             match request.operation {
                 Operation::Progress => self.acknowledge(request.progress)?,
+                Operation::Report(report) => {
+                    self.reported = Some(report);
+                    self.acknowledge(request.progress)?;
+                    // P55 §2.4: a failed guard is handled like a guard death.
+                    if matches!(report, super::guard_link::GuardProgress::Failed { .. }) {
+                        return Err(Error::ChildFailed);
+                    }
+                }
+                Operation::Take => self.hand_over(request.progress)?,
                 Operation::Inspect(operation) => {
                     self.inspection
                         .as_mut()
@@ -3080,6 +3301,7 @@ mod tests {
                     exit_id: request.exit_id,
                     progress: request.progress,
                     executor: None,
+                    request: None,
                     inspection: Some(receipt),
                 },
             )
@@ -3142,6 +3364,7 @@ mod tests {
                     allocation: request.allocation,
                     exit_id: request.exit_id,
                     progress: request.progress,
+                    request: None,
                     inspection: None,
                     executor: None,
                 },
@@ -3170,6 +3393,7 @@ mod tests {
                     allocation: request.allocation,
                     exit_id: request.exit_id,
                     progress: request.progress,
+                    request: None,
                     inspection: None,
                     executor: Some(super::super::owned::ExecutorIdentity {
                         scope: 0,
@@ -3204,6 +3428,7 @@ mod tests {
                         allocation: request.allocation,
                         exit_id: request.exit_id,
                         progress: request.progress,
+                        request: None,
                         inspection: None,
                         executor: None,
                     },
@@ -3275,6 +3500,7 @@ mod tests {
                         allocation: request.allocation,
                         exit_id: request.exit_id,
                         progress: request.progress,
+                        request: None,
                         inspection: None,
                         executor: None,
                     },
@@ -3304,6 +3530,7 @@ mod tests {
                     allocation: request.allocation,
                     exit_id: request.exit_id,
                     progress: request.progress,
+                    request: None,
                     inspection: None,
                     executor: None,
                 };
@@ -3336,6 +3563,7 @@ mod tests {
                     allocation: request.allocation,
                     exit_id: request.exit_id,
                     progress: request.progress,
+                    request: None,
                     inspection: None,
                     executor: None,
                 },
@@ -3405,5 +3633,162 @@ mod tests {
             );
             assert_eq!(watchdog.check(20.), Err(Error::Deadline));
         }
+    }
+
+    static KEY_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// A synthetic, unlinked key file (never real key material).
+    fn synthetic_key() -> std::fs::File {
+        use std::io::{Seek, Write};
+        let path = std::env::temp_dir().join(format!(
+            "vprouter-v2-test-owner-key-{}-{}",
+            std::process::id(),
+            KEY_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.write_all(b"tskey-synthetic-not-a-secret").unwrap();
+        file.rewind().unwrap();
+        file
+    }
+    /// The owner side of one `Take`, run on a peer thread.
+    fn serve_take(
+        server: OwnedFd,
+        handed: Option<super::super::guard_link::GuardRequest>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let request = request(&server);
+            assert!(matches!(request.operation, Operation::Take));
+            send_take_reply(
+                &server,
+                &request.allocation,
+                &request.exit_id,
+                request.progress,
+                handed,
+            )
+            .unwrap();
+        })
+    }
+    #[test]
+    fn guard_report_is_one_acknowledged_exchange() {
+        use super::super::guard_link::{GuardProgress, GuardStep};
+        let (client, server) = client_pair();
+        let blocked = GuardProgress::Blocked {
+            step: GuardStep::Operation,
+            reason: vprouter_core::status_document::StatusReason::EnrollmentRequired,
+        };
+        let peer = std::thread::spawn(move || {
+            let request = request(&server);
+            let Operation::Report(report) = request.operation else {
+                panic!("not a report");
+            };
+            send(
+                &server,
+                &Reply {
+                    allocation: request.allocation,
+                    exit_id: request.exit_id,
+                    progress: request.progress,
+                    executor: None,
+                    inspection: None,
+                    request: None,
+                },
+            )
+            .unwrap();
+            report
+        });
+        client.report(blocked).unwrap();
+        assert_eq!(peer.join().unwrap(), blocked);
+        assert_eq!(client.sequence.get(), 1);
+    }
+    #[test]
+    fn enroll_forwarding_hands_the_unread_descriptor_to_the_guard() {
+        use super::super::guard_link::GuardRequest;
+        use rustix::fs::{SeekFrom, fstat, seek};
+        let key = synthetic_key();
+        let before = fstat(&key).unwrap();
+        let (client, server) = client_pair();
+        let peer = serve_take(
+            server,
+            Some(GuardRequest::Enroll {
+                exit: "one".into(),
+                key: key.into(),
+            }),
+        );
+        let Some(GuardRequest::Enroll { exit, key }) = client.take().unwrap() else {
+            panic!("expected an enrollment");
+        };
+        peer.join().unwrap();
+        assert_eq!(exit, "one");
+        let after = fstat(&key).unwrap();
+        assert_eq!((after.st_dev, after.st_ino), (before.st_dev, before.st_ino));
+        // The owner never read it: the shared file offset is still 0.
+        assert_eq!(seek(&key, SeekFrom::Current(0)).unwrap(), 0);
+        assert!(vprouter_core::secret_boundary::pristine());
+    }
+    #[test]
+    fn take_carries_stop_nothing_or_refuses_mismatched_rights() {
+        use super::super::guard_link::GuardRequest;
+        let (client, server) = client_pair();
+        let peer = serve_take(server, Some(GuardRequest::Stop));
+        assert!(matches!(client.take(), Ok(Some(GuardRequest::Stop))));
+        peer.join().unwrap();
+        let (client, server) = client_pair();
+        let peer = serve_take(server, None);
+        assert!(matches!(client.take(), Ok(None)));
+        peer.join().unwrap();
+        // Another member's exit: refused, closed unread, client poisoned.
+        let (client, server) = client_pair();
+        let peer = serve_take(
+            server,
+            Some(GuardRequest::Enroll {
+                exit: "two".into(),
+                key: synthetic_key().into(),
+            }),
+        );
+        assert!(matches!(client.take(), Err(Error::DescriptorPolicy)));
+        peer.join().unwrap();
+        assert!(matches!(client.take(), Err(Error::Interrupted)));
+        // Enroll without its right, and Stop with one, are both refused.
+        let mut none = Vec::new();
+        assert!(matches!(
+            guard_request(
+                Some(WireRequest::Enroll { exit: "one".into() }),
+                &mut none,
+                "one"
+            ),
+            Err(Error::DescriptorPolicy)
+        ));
+        let mut one = vec![OwnedFd::from(synthetic_key())];
+        assert!(matches!(
+            guard_request(Some(WireRequest::Stop), &mut one, "one"),
+            Err(Error::DescriptorPolicy)
+        ));
+        assert!(one.is_empty(), "refused rights are closed");
+        // A plain exchange never accepts a request-bearing reply.
+        let (client, server) = client_pair();
+        let peer = std::thread::spawn(move || {
+            let request = request(&server);
+            send(
+                &server,
+                &Reply {
+                    allocation: request.allocation,
+                    exit_id: request.exit_id,
+                    progress: request.progress,
+                    executor: None,
+                    request: Some(WireRequest::Stop),
+                    inspection: None,
+                },
+            )
+            .unwrap();
+        });
+        assert!(matches!(
+            client.exchange(Operation::Progress),
+            Err(Error::DescriptorPolicy)
+        ));
+        peer.join().unwrap();
     }
 }

@@ -857,13 +857,13 @@ mod renewal_tests {
         // check cadence that consumes its observations, and inside the
         // handshake horizon that is the role machinery's absolute ceiling.
         assert!(SAMPLE_HORIZON < vprouter_core::state::PROVIDER_CADENCE_SECONDS as f64);
-        assert!(SAMPLE_HORIZON < vprouter_core::state::HANDSHAKE_MAX_SECONDS);
+        const { assert!(SAMPLE_HORIZON < vprouter_core::state::HANDSHAKE_MAX_SECONDS) };
         // The horizon must buy at least one renewal beyond the first window,
         // or `renew` could never succeed at all.
-        assert!(SAMPLE_WINDOW + RENEWAL_WINDOW <= SAMPLE_HORIZON);
+        const { assert!(SAMPLE_WINDOW + RENEWAL_WINDOW <= SAMPLE_HORIZON) };
         // `renew_if_due` fires with a third of a window left, so a renewal is
         // always attempted while the current window is still open, and the
         // attempt itself is bounded by that same remaining window.
-        assert!(RENEWAL_WINDOW / 3. > 0. && RENEWAL_WINDOW / 3. < RENEWAL_WINDOW);
+        const { assert!(RENEWAL_WINDOW / 3. > 0. && RENEWAL_WINDOW / 3. < RENEWAL_WINDOW) };
     }
 }

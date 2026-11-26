@@ -170,6 +170,10 @@ Exact API (WP-E A5 wires its activation audit to these):
 | `WireguardObserver::start_sample` (launch-driven entry) | secret_role/observer.rs:250 |
 | `PendingWireguardObservation` | secret_role/observer.rs:336 |
 | `SAMPLE_WINDOW` (1.5 s per sample) | secret_role/observer.rs:34 |
+| `RENEWAL_WINDOW` (1.5 s per renewal) / `SAMPLE_HORIZON` (4.5 s) | secret_role/observer.rs:38 / 47 |
+| `PendingWireguardObservation::deadline` / `renew` / `renew_if_due` | secret_role/observer.rs:493 / 509 / 545 |
+| `WireguardChild::deadline` / `renew` (parent half) | native-role wireguard.rs:1403 / 1378 |
+| `ConfinedWireguard::deadline` / `renew` (child half) | native-role wireguard.rs:807 / 819 |
 
 `observe_public` dumps exactly what `observe_with_wireguard` dumps minus the
 device query, and additionally returns `wireguard_link`: the planned device's
@@ -189,8 +193,8 @@ only a `PublicWireguard` plus the link it re-read and its end sequence numbers.
 The private and preshared attributes never cross the boundary, so the owner
 stays `secret_boundary::pristine()` and keeps its right to fork further roles.
 
-One child per sample, not one child per observer: a role's whole existence is
-capped at 2 s from preparation by `linux::deadline`, re-checked by
+One child per sample, not one child per observer: a role's window is capped at
+`linux::INTERVAL` (2 s, linux.rs:20) per grant, re-checked by
 `ConfinedWireguard::require` on every operation, and the role's seccomp policy
 permits `recvfrom` on its gate only, never on the result channel, so a live
 child cannot be asked for a second sample. The long-lived part is the handle:
@@ -202,6 +206,46 @@ sequences must be accepted onto both sockets with empty receive queues, and the
 window must still be open. Anything else poisons the handle for life and
 retains the sockets, so a child that may still hold them never has them reused.
 A poisoned handle cannot `retire`.
+
+### Renewable sample window (WP-D request 3)
+
+The operational loop needs an observer that outlives one 2 s grant: provider
+checks run at `PROVIDER_CADENCE_SECONDS` (5 s, core state.rs:12) and the
+handshake horizon is `HANDSHAKE_MAX_SECONDS` (180 s, state.rs:9). Neither was
+relaxed. Instead a grant stays small and is renewed, each renewal bounded and
+authenticated over the same gate that releases the child:
+
+1. `PendingWireguardObservation::renew` (observer.rs:509) re-arms the role's own
+   kill timer FIRST, through `Socket::extend_cleanup_deadline` (socket.rs:398):
+   same timer `Arc` (`Arc::ptr_eq`), a finite strictly-forward end, no read in
+   flight, and the old bound still open. The child's seccomp policy has no
+   `timerfd_settime`, so only the parent can move that timer, and it moves it
+   before the child is told anything.
+2. `WireguardReleaseGate::renew` (native-role gate.rs:187) sends one 41-byte
+   `RENEWAL || request || end.to_le_bytes()` packet on the authenticated gate.
+   It refuses unless the caller is the creating process, the `Origin` is the
+   same `Rc`, the request digest matches, the end is finite and strictly
+   forward, `end <= created_at + linux::LIFE` (180 s from gate creation,
+   linux.rs:24) and fewer than `MAX_RENEWALS` (256, gate.rs:26) renewals have
+   been counted. The counter is incremented before the send, and a short or
+   failed send cancels the gate.
+3. `ConfinedWireguard::renew` (native-role wireguard.rs:819) drains the gate
+   non-blocking, and adopts an end only through `linux::deadline`, which still
+   requires `now < end` and `end - now <= INTERVAL` (2 s). A `RELEASE` byte
+   latches once; anything else - wrong length, foreign digest, a backwards or
+   non-finite end, EOF, a second release - is `Error::Protocol` and the child
+   dies.
+4. The parent then requires the child's own view of the deadline to equal the
+   end it just granted; disagreement cancels the sample.
+
+A gate that has renewed can never birth a child (`take` refuses while
+`renewals != 0`), so renewal cannot be replayed into a second role. At the
+sample level `renew_if_due` (observer.rs:545) renews with `RENEWAL_WINDOW / 3`
+left, and the sample's whole life is capped at `started + SAMPLE_HORIZON`
+(4.5 s), strictly below the 5 s provider cadence. A renewal that never arrives
+is not a stall: the child's armed timer fires, it calls `linux::die(122)` (raw
+wait status 31232), and the observer is poisoned with its sockets retained for
+the life of the process.
 
 ### Guard test
 
@@ -263,8 +307,27 @@ The runner is the `harness = false` target `observation_lab`
 `--ignored` it prints `observation_lab: ignored (...)` and exits 0, so an
 unprivileged `cargo test --features lab` stays green. With `--ignored [N]`
 (default 1000) it calls
-`vprouter_network::observation_lab::sampled_observation(N)`, prints its
-`Evidence`, exits 2 when the sample budget is missed and 1 on a lab failure.
+`vprouter_network::observation_lab::renewal_scenarios()` and then
+`vprouter_network::observation_lab::sampled_observation(N)`, prints each one's
+evidence, exits 2 when the sample budget is missed and 1 on a lab failure.
+
+`renewal_scenarios` (secret_role/observation_lab.rs:459) runs first because it
+is short and a renewal regression should be reported before the long
+measurement. It builds the same synthetic device and drives two cases over a
+deliberately short 0.4 s window (`SHORT_WINDOW`, observation_lab.rs:418):
+
+- renewal: prepare the gate, birth and identify the child, renew BEFORE
+  releasing it, wait past the end the child was born with, then release and
+  complete the sample. The returned `RenewalEvidence` (observation_lab.rs:424)
+  carries the initial and final ends, the renewal count and
+  `survived_initial_end`, and the sample is still checked against the planned
+  device and peer identity with `pristine()` afterwards, one counted sample, a
+  clean `retire` and a read through the returned sockets.
+- missed renewal: the same short window with no renewal and no release. The
+  child dies on its own armed timer; `lab_child_status` reports the raw wait
+  status (31232 = 122 << 8, `linux::die(122)`), `renew`, `release` and `poll`
+  all refuse afterwards, the observer is poisoned for `read`, `sample` and
+  `retire`, every retained child is reaped, and the owner is still `pristine()`.
 
 Measured on the development host (AMD Athlon II X4 640, kernel 6.18, release
 build, 1000 samples, `unshare -n`):
@@ -294,6 +357,29 @@ above:
 a sample is one fork, one confined device query and one report, so its median is
 dominated by how quickly the scheduler runs the child. The p99 stays a quarter
 of its bound throughout.
+
+Re-measured 2026-11-26 after the renewable window landed, same host, release
+build, 1000 samples each, 1-minute load average 12.4-13.2 on 4 cores (6 `rustc`
+processes from an unrelated build, i.e. above the whole load band of the runs
+above):
+
+```
+{"samples":1000,"sample_p50_ms":7.441,"sample_p99_ms":17.881,"sample_max_ms":26.773,"read_p50_ms":1.168,"read_p99_ms":4.676}
+{"samples":1000,"sample_p50_ms":6.019,"sample_p99_ms":14.894,"sample_max_ms":18.022,"read_p50_ms":1.185,"read_p99_ms":4.537}
+{"samples":1000,"sample_p50_ms":7.606,"sample_p99_ms":16.790,"sample_max_ms":23.782,"read_p50_ms":1.178,"read_p99_ms":5.231}
+```
+
+All three runs MISS the 5 ms median (the runner exited 2 each time); p99
+14.9-17.9 ms is at the low end of the range above, and `observe_public` p50
+1.17-1.19 ms is unchanged from WP-D's ~1.17 ms. The renewal work adds no
+syscall to a sample that is not renewed - `renew_if_due` is a `CLOCK_BOOTTIME`
+read and two comparisons per poll iteration, and the role's kill timer is the
+one validation already retained, not a new one - so the median here is not
+separated from the load it was measured under: p50 6.0-7.6 ms sits just above
+WP-D's 3.8-6.8 ms at a load above WP-D's 6.6-12. This is reported as a budget
+miss, not as a pass, and a quiet-host re-measurement is still owed. The same
+1000 samples in a debug build, same day, same load: sample_p50 42.7 ms, p99
+93.4 ms, read_p50 55.2 ms (WP-D's debug baseline was 66.5 / 162.2 / 68.3).
 
 ## Transport, dependencies and secret handling
 

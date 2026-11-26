@@ -269,14 +269,17 @@ pub(crate) async fn unix_request(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     /// Synthetic, generated here. No real key material exists in this tree.
     const KEY: &str = "tskey-auth-synthetic-in-test-only";
 
+    // Every import stays function-scoped. The `localapi_lab` target compiles
+    // this module with `cfg(test)` but without libtest (`harness = false`), so
+    // `#[test]`/`#[tokio::test]` functions are stripped there and a
+    // module-level `use` would be an unused import under `-D warnings`.
+
     #[test]
     fn the_request_body_is_wiped_as_it_is_written_and_declares_its_exact_length() {
+        use super::*;
         let body = format!(r#"{{"AuthKey":"{KEY}"}}"#);
         let mut wiped = WipedBody::new(body.as_bytes());
         // An exact hint is what makes hyper send Content-Length, not chunks.
@@ -302,6 +305,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_sends_the_exact_body_once_with_a_content_length() {
+        use super::*;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let (client, server) = UnixStream::pair().expect("socketpair");
         let body = format!(r#"{{"AuthKey":"{KEY}"}}"#);
         let expected = body.clone();

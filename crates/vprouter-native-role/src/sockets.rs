@@ -736,7 +736,9 @@ mod protocol_tests {
             origin: Rc::new(Origin {
                 creator,
                 request: [1; 32],
-                end: 0.,
+                end: Cell::new(0.),
+                created_at: 0.,
+                renewals: Cell::new(0),
                 reap: RefCell::new(None),
                 released: Cell::new(false),
             }),

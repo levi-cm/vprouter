@@ -13,9 +13,18 @@ pub(crate) fn native_birth_count() -> u64 {
     })
 }
 
+/// The longest end any single role deadline may name, measured from the moment
+/// it is checked. A renewal is a new deadline, so it is bounded by exactly this
+/// interval too: however long a renewed child's total life becomes, the window
+/// a missed renewal leaves open never grows beyond this.
+pub(crate) const INTERVAL: f64 = 2.;
+/// The absolute ceiling on one child's renewed life, measured from its gate's
+/// creation. It is the operational handshake horizon: no role may outlive the
+/// longest state a consumer of its observations can hold.
+pub(crate) const LIFE: f64 = vprouter_core::state::HANDSHAKE_MAX_SECONDS;
 pub(crate) fn deadline(end: f64) -> Result<()> {
     let now = vprouter_core::health::boot_seconds();
-    if !end.is_finite() || !now.is_finite() || now >= end || end - now > 2. {
+    if !end.is_finite() || !now.is_finite() || now >= end || end - now > INTERVAL {
         return Err(Error::Deadline);
     }
     Ok(())

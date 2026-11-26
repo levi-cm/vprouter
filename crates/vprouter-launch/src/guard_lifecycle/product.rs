@@ -40,9 +40,17 @@ use vprouter_linux::docker::lifecycle::ContainerId;
 
 /// Operator public configuration (schema 2): the owner's own `CONFIG`.
 pub(crate) const CONFIG: &str = super::super::runtime::manager::CONFIG;
-/// Docker stop grace. With the confined child's three transport stages the
-/// whole verb must still finish before the next heartbeat is late.
-const STOP_GRACE: u8 = 10;
+/// Docker stop grace. The confined verb's budget is three transport stages
+/// of `3 s + grace` (`docker_lifecycle::Request::budget`), and `run` refuses
+/// any deadline shorter than that budget, so the guard adds [`STOP_SLACK`].
+/// Budget plus slack plus one heartbeat interval must fit inside the heartbeat
+/// contract: with 6 s the verb is bounded by 27 + 1 s and 28 + 15 <= 45.
+/// Docker's own default (10 s) would give 39 s and is refused by
+/// `stop_container` before any fork.
+pub(crate) const STOP_GRACE: u8 = 6;
+/// Fixed slack between computing the deadline and `docker_lifecycle::run`
+/// re-reading the boot clock; without it `end - now < budget` always refuses.
+pub(crate) const STOP_SLACK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Public, per-exit facts this guard derived from the protected configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,11 +161,19 @@ impl Product {
             container: None,
         }
     }
-    /// Lab only: a container the lab itself created and labelled.
+    /// Lab only: a configuration path the lab wrote (root-owned, under
+    /// `/run/vprouter-v2-test-<nonce>/`) and, optionally, a container the lab
+    /// itself created and labelled `vprouter.test=<nonce>`.
     #[cfg(test)]
-    pub(crate) fn lab_holding(deployment: [u8; 32], exit_id: &str, container: ContainerId) -> Self {
+    pub(crate) fn lab(
+        deployment: [u8; 32],
+        exit_id: &str,
+        config: PathBuf,
+        container: Option<ContainerId>,
+    ) -> Self {
         let mut product = Self::new(deployment, exit_id);
-        product.container = Some(container);
+        product.config = config;
+        product.container = container;
         product
     }
     fn container(&mut self) -> Step<Advance> {
@@ -180,10 +196,11 @@ impl Product {
         let budget = request.budget()?;
         // The engine beats immediately before each stop stage; the verb must
         // complete before the following beat would be late.
-        if budget + HEARTBEAT_INTERVAL > HEARTBEAT_CONTRACT {
+        let bound = budget + STOP_SLACK;
+        if bound + HEARTBEAT_INTERVAL > HEARTBEAT_CONTRACT {
             return Err(StepError::Failed(Error::Deadline));
         }
-        let end = vprouter_core::health::boot_seconds() + budget.as_secs_f64();
+        let end = vprouter_core::health::boot_seconds() + bound.as_secs_f64();
         let outcome = docker_lifecycle::run(&request, end)?;
         if outcome.container.is_some() {
             return Err(StepError::Failed(Error::ContainerMismatch));
@@ -231,17 +248,5 @@ impl Driver for Product {
             | StopStage::MonitorStop
             | StopStage::DaemonStop => Ok(Stopped::Absent),
         }
-    }
-}
-
-/// Lab entry: the product stop of one container this lab created.
-#[cfg(test)]
-pub(crate) fn lab_stop_container(deployment: [u8; 32], exit: &str, id: &str) -> Result<bool> {
-    let id = ContainerId::parse(id).map_err(|_| Error::ContainerMismatch)?;
-    let mut product = Product::lab_holding(deployment, exit, id);
-    match product.stop(StopStage::ContainerStop) {
-        Ok(stopped) => Ok(stopped == Stopped::Done),
-        Err(StepError::Failed(e)) => Err(e),
-        Err(StepError::Unavailable(_)) => Err(Error::LaunchUnavailable),
     }
 }

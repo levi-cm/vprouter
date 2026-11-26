@@ -573,10 +573,20 @@ fn product_binds_configuration_to_deployment_and_exit() {
 
 #[test]
 fn product_refuses_each_unreachable_step_with_its_own_seam() {
+    // An unreadable configuration is a missing dependency, never a failure;
+    // a world-writable one is refused by the same protected reader.
+    for path in ["/nonexistent/vprouter-v2-test/config.json", "/tmp"] {
+        let mut p = product::Product::lab([0; 32], "a", path.into(), None);
+        assert_eq!(
+            p.step(GuardStep::Container),
+            Err(StepError::Unavailable(Seam::Configuration)),
+            "{path}"
+        );
+    }
     let mut p = product::Product::new([0; 32], "a");
     let un = |s| Err(StepError::Unavailable(s));
-    // No /etc/vprouter/v2/config.json in a unit test; whichever refusal the
-    // host gives, the step never reaches Docker and never reports success.
+    // The real CONFIG may or may not exist on the build host; whichever
+    // refusal it gives, the step never reaches Docker and never succeeds.
     match p.step(GuardStep::Container) {
         Err(StepError::Unavailable(Seam::Configuration | Seam::ImageVerification))
         | Err(StepError::Failed(_)) => {}
@@ -622,4 +632,20 @@ fn product_maps_only_the_two_known_ladder_refusals_to_seams() {
             StepError::Failed(error)
         );
     }
+}
+
+#[test]
+fn the_product_container_stop_fits_inside_the_heartbeat_contract() {
+    use super::super::kernel::docker_lifecycle::Request;
+    let id = vprouter_linux::docker::lifecycle::ContainerId::parse(&"a".repeat(64)).unwrap();
+    let budget = Request::Stop(id.clone(), product::STOP_GRACE)
+        .budget()
+        .unwrap();
+    assert!(
+        budget + product::STOP_SLACK + HEARTBEAT_INTERVAL <= HEARTBEAT_CONTRACT,
+        "{budget:?}"
+    );
+    // Docker's default grace would not fit, so the product never uses it.
+    let default = Request::Stop(id, 10).budget().unwrap();
+    assert!(default + HEARTBEAT_INTERVAL > HEARTBEAT_CONTRACT);
 }

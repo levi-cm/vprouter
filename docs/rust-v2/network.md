@@ -364,27 +364,29 @@ dominated by how quickly the scheduler runs the child. The p99 stays a quarter
 of its bound throughout.
 
 Re-measured 2026-11-26 after the renewable window landed, same host, release
-build, 1000 samples each, 1-minute load average 12.4-13.2 on 4 cores (6 `rustc`
-processes from an unrelated build, i.e. above the whole load band of the runs
-above):
+build, 5 x 1000 samples, each line tagged with the 1-minute load average it ran
+under (4 cores shared with other implementers' builds):
 
 ```
-{"samples":1000,"sample_p50_ms":7.441,"sample_p99_ms":17.881,"sample_max_ms":26.773,"read_p50_ms":1.168,"read_p99_ms":4.676}
-{"samples":1000,"sample_p50_ms":6.019,"sample_p99_ms":14.894,"sample_max_ms":18.022,"read_p50_ms":1.185,"read_p99_ms":4.537}
-{"samples":1000,"sample_p50_ms":7.606,"sample_p99_ms":16.790,"sample_max_ms":23.782,"read_p50_ms":1.178,"read_p99_ms":5.231}
+load 12.4-13.2 (6 `rustc` from an unrelated build), budget MISSED, runner exit 2:
+  {"samples":1000,"sample_p50_ms":7.441,"sample_p99_ms":17.881,"sample_max_ms":26.773,"read_p50_ms":1.168,"read_p99_ms":4.676}
+  {"samples":1000,"sample_p50_ms":6.019,"sample_p99_ms":14.894,"sample_max_ms":18.022,"read_p50_ms":1.185,"read_p99_ms":4.537}
+  {"samples":1000,"sample_p50_ms":7.606,"sample_p99_ms":16.790,"sample_max_ms":23.782,"read_p50_ms":1.178,"read_p99_ms":5.231}
+load 9.5-9.7, budget MET, runner exit 0:
+  {"samples":1000,"sample_p50_ms":4.250,"sample_p99_ms":12.752,"sample_max_ms":15.448,"read_p50_ms":1.169,"read_p99_ms":4.272}
+  {"samples":1000,"sample_p50_ms":4.843,"sample_p99_ms":13.709,"sample_max_ms":31.484,"read_p50_ms":1.183,"read_p99_ms":4.288}
 ```
 
-All three runs MISS the 5 ms median (the runner exited 2 each time); p99
-14.9-17.9 ms is at the low end of the range above, and `observe_public` p50
-1.17-1.19 ms is unchanged from WP-D's ~1.17 ms. The renewal work adds no
-syscall to a sample that is not renewed - `renew_if_due` is a `CLOCK_BOOTTIME`
-read and two comparisons per poll iteration, and the role's kill timer is the
-one validation already retained, not a new one - so the median here is not
-separated from the load it was measured under: p50 6.0-7.6 ms sits just above
-WP-D's 3.8-6.8 ms at a load above WP-D's 6.6-12. This is reported as a budget
-miss, not as a pass, and a quiet-host re-measurement is still owed. The same
-1000 samples in a debug build, same day, same load: sample_p50 42.7 ms, p99
-93.4 ms, read_p50 55.2 ms (WP-D's debug baseline was 66.5 / 162.2 / 68.3).
+Same verdict as WP-D's, for the same reason: the 5 ms median is met inside the
+load band WP-D measured (6.6-12) and missed above it, and p99 12.8-17.9 ms stays
+well inside its loose bound throughout. `observe_public` p50 1.17-1.19 ms is
+unchanged from WP-D's ~1.17 ms. The renewal work adds no syscall to a sample
+that is not renewed: `renew_if_due` is a `CLOCK_BOOTTIME` read and two
+comparisons per poll iteration, and the role's kill timer is the one validation
+already retained, not a new one. The three misses are reported as misses, not
+reinterpreted. The same 1000 samples in a debug build, same day, load 12-13:
+sample_p50 42.7 ms, p99 93.4 ms, read_p50 55.2 ms (WP-D's debug baseline was
+66.5 / 162.2 / 68.3).
 
 ## Transport, dependencies and secret handling
 

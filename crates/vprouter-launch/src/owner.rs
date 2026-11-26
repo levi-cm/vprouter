@@ -685,6 +685,27 @@ impl PendingOwner {
         }
         Ok(pending)
     }
+    /// Product step 7 (P55 §3.3): fork the product guard. Its body is WP-M's
+    /// `guard_lifecycle::run`, linked back to this owner over the gate
+    /// channel (`GuardOwner: OwnerLink`). Not reachable from the product
+    /// runtime yet: a `PlannedAttempt` and an owned `JournalServer` both need
+    /// the `LaunchSpec` of a running container (`Seam::GuardExecutors`).
+    pub(super) fn fork_product(
+        domains: super::supervision::Domains,
+        owner: &super::supervision::OwnerDomain,
+        plan: super::owned::PlannedAttempt,
+        inputs: super::inventory::GuardInputs,
+        journal: &mut super::owned::JournalServer,
+        digest: [u8; 32],
+    ) -> Result<Self> {
+        Self::fork(domains, owner, plan, inputs, journal, |owner| {
+            super::guard_lifecycle::run(
+                owner,
+                owner,
+                super::guard_lifecycle::GuardStart::new(digest),
+            )
+        })
+    }
     fn require_journal(&self, journal: &super::owned::JournalServer) -> Result<()> {
         if self.creator != std::process::id()
             || journal.allocation() != self.domains.allocation()

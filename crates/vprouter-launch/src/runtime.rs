@@ -13,6 +13,7 @@
 //! - [`watchdog`]: watchdog gating and the runit feed;
 //! - [`admission`]: the confined host-admission child;
 //! - [`control`]: the `control.sock` server and the WP-G enrollment seam;
+//! - [`guard`]: the forked product guard slot, enroll forwarding, guard stop;
 //! - [`lifecycle`]: the lifecycle driver and the WP-F activation seam;
 //! - [`stop`]: the TERM stop sequence and its typed report;
 //! - [`manager`]: run/finish/check entry points over WP-A supervision.
@@ -21,6 +22,7 @@ pub(crate) mod argv;
 pub(crate) mod child;
 pub(crate) mod control;
 pub(crate) mod dir;
+pub(crate) mod guard;
 pub(crate) mod lifecycle;
 pub(crate) mod manager;
 pub(crate) mod reconcile;

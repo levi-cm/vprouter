@@ -40,6 +40,17 @@
   180 s (`vprouter-core/src/health.rs:328` and the publication bound at
   `attachment/operational/running.rs:198`).
 
+## Under the guard (WP-M)
+
+`guard_lifecycle::run` drives this continuation as its Operation and Serving
+steps (`guard-lifecycle.md`). O1's `LaunchUnavailable` is reported as
+`Blocked{Operation, provider_unverified}` (A1–A6 are already durable, so
+`activation_pending` would be false); O2's missing enrollment is
+`Blocked{Operation, enrollment_required}`. The bundle's `authority` is
+`AuditAuthority::Remote(owner.host_audit(spec))`. Initial enrollment is
+circular as ordered: `EnrollmentContext` needs the O3 LocalAPI while O2
+requires `AuthorizedEnrollment` (see `guard-lifecycle.md`).
+
 ## NOT_TESTED
 
 - The O1-O5 ladder itself, and the fault-at-every-step-ends-Offline ladder.

@@ -50,8 +50,9 @@ pub(crate) struct RoleInputs<'a> {
     /// writes this socket, it only hands it over.
     pub localapi: BorrowedFd<'a>,
     /// The admitted `vprouter-worker-enroll` image and the identity the guard
-    /// requires it to carry. `programs::Role` has no `WorkerEnroll` variant
-    /// yet, so the digest is a parameter instead of a bundle lookup.
+    /// requires it to carry. The product must take these from
+    /// `programs::ReviewedBundle::enroll_image()`; they stay parameters so the
+    /// lab can admit a synthetic image.
     pub image: BorrowedFd<'a>,
     pub image_sha256: &'a str,
     pub image_bytes: u64,

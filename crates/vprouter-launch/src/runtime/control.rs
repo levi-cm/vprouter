@@ -185,9 +185,9 @@ fn decide(
                     } else {
                         match context.enroll(&exit, key) {
                             Ok(()) => Reply::Accepted { exit },
-                            // No frozen `enrollment_unavailable` refusal yet
-                            // (requested in the report).
-                            Err(_) => refused(Refusal::Internal),
+                            // The guard cannot take an enrollment now (no
+                            // activated custody, or the guard is gone).
+                            Err(_) => refused(Refusal::EnrollmentUnavailable),
                         }
                     }
                 }
@@ -462,7 +462,7 @@ mod tests {
         let enroll = Request::Enroll { exit: "a".into() };
         let (reply, _) = exchange(me(), &mut fake, &enroll, Some(key.as_fd()));
         // Seam is Unavailable today -> typed refusal, never Accepted.
-        assert_eq!(reply, Reply::refused(Refusal::Internal));
+        assert_eq!(reply, Reply::refused(Refusal::EnrollmentUnavailable));
         assert_eq!(fake.enrolled, [("a".into(), 0, 28)]);
         fake.accept = true;
         let (reply, _) = exchange(me(), &mut fake, &enroll, Some(key.as_fd()));

@@ -200,7 +200,7 @@ can still read the refusal.
 |-------------------------|-----------------------------------------------------------------------------------------|
 | `Status`                | `Status{document}` (the last published document), else `StatusUnavailable`              |
 | `Probe`                 | `Refused{ProbeUnavailable}` (`Stopping` after the latch)                                 |
-| `Enroll{exit}` + 1 FD   | `UnknownExit` / `ExitDisabled` / `UnsafeAuthKey`; else, with a live guard, the FD is queued **unread** as `GuardRequest::Enroll` and crosses to the guard by SCM_RIGHTS (`pristine()` stays true). With no guard, or a guard that refuses, it goes to `control::enroll` / is closed unread → `Refused{Internal}` |
+| `Enroll{exit}` + 1 FD   | `UnknownExit` / `ExitDisabled` / `UnsafeAuthKey`; else, with a live guard, the FD is queued **unread** as `GuardRequest::Enroll` and crosses to the guard by SCM_RIGHTS (`pristine()` stays true). With no guard, or a guard that refuses, it goes to `control::enroll` / is closed unread → `Refused{EnrollmentUnavailable}` |
 | non-root peer           | `PeerNotRoot` (nothing read)                                                             |
 | bad protocol / garbage  | `UnsupportedProtocol` / `MalformedRequest`                                              |
 | FD mismatch             | `MissingAuthKey` / `UnexpectedDescriptor`                                               |

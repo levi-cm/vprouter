@@ -184,6 +184,7 @@ def services(manager, deployment, release):
         add(log, mode=0o700, kind='directory')
     return require_product_path(sorted(files, key=lambda f: f['path']))
 
+
 def ownership_manifest(manager, instance, release, state_format, artifact_hashes=None):
     """Every draft-installed leaf/owned dir; shared ancestors are preconditions.
 

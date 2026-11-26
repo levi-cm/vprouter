@@ -2,6 +2,7 @@
 //! the policy state (Bootstrap permit vs Offline), link state and journal; it
 //! records any ordering violation instead of panicking inside the driver.
 use super::super::super::super::owned::Identity;
+use super::super::super::super::owned::preparation::activation::FreshScope;
 use super::*;
 use std::{cell::RefCell, rc::Rc};
 
@@ -165,7 +166,7 @@ impl Driver for Fake {
         self.0.borrow_mut().audited = true;
         Ok(Some(PublicAudit::lab([5; 32], 60.)))
     }
-    fn rebootstrap(&mut self) -> Result<Option<[u8; 32]>> {
+    fn rebootstrap(&mut self) -> Result<Option<FreshLifecycle>> {
         let ok = {
             let w = self.0.borrow();
             w.audited && w.policy == Policy::Offline
@@ -175,7 +176,8 @@ impl Driver for Fake {
             return Ok(None);
         }
         self.0.borrow_mut().policy = Policy::Bootstrap;
-        Ok(Some([6; 32]))
+        let at = vprouter_core::health::boot_seconds();
+        Ok(Some([FreshScope::new([6; 32], at); 3]))
     }
     fn start_result(&mut self, i: &Intent, _: &Outcome) -> Result<()> {
         self.require(self.0.borrow().policy == Policy::Bootstrap, "result order");
@@ -381,7 +383,7 @@ fn product_requires_a_bootstrapped_owner_and_leaves_slot_untouched() {
         fn parts(&mut self) -> Result<Parts<'_>> {
             Err(ActivationError::Refused)
         }
-        fn fresh_bootstrap(&mut self) -> Result<Option<[u8; 32]>> {
+        fn fresh_bootstrap(&mut self) -> Result<Option<FreshLifecycle>> {
             Err(ActivationError::Refused)
         }
     }

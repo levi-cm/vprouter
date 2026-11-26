@@ -77,3 +77,8 @@ path = "src/init_main.rs"
 name = "actual_lab"
 path = "src/actual_lab_main.rs"
 harness = false
+
+[[test]]
+name = "operational_lab"
+path = "src/guard_lifecycle/lab_main.rs"
+harness = false

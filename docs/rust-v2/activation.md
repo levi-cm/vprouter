@@ -11,14 +11,16 @@
 | A3 | read-only forwarding/IPv6 admission | `kernel/activation.rs::admit_forwarding` | real: host `ip_forward == 1`, DATA `ip_forward == 1`, DATA IPv6 disabled; never writes a sysctl |
 | A4 | `NativeNetwork::activate_bound` over chain receipts | `kernel/activation.rs::bind_links` | real: receipts must equal the journalled A1 identities, else `Refused` |
 | A5 | secret-free public audit | `kernel/activation.rs::audit_public` | real: `ObservedData` (adopted on first audit) + `BoundLinks::audit_public`, `pristine()` asserted before and after |
-| A6 | fresh three-scope Bootstrap, then journal `ActivationResult` | `Custody::fresh_bootstrap` | **not wired**: the release-gated fresh lifecycle and its journal slot are still missing (see NOT_TESTED) |
+| A6 | fresh three-scope Bootstrap, then journal `ActivationResult` | `Custody::fresh_bootstrap` -> `Outcome::fresh` | wired (WP-M): `RetainedCustody` installs and reads back Bootstrap; the three `FreshScope{policy, completed_at}` are journalled inside `ActivationResult` (the `bootstrap` cap stays 3) |
 
 The producers borrow everything through `Custody::parts()`
 (`attachment/operational/activation.rs`): move receipts
 (`BoundReceipts::from_moves`), the three scope networks, DATA's namespace fd,
-the Offline witness and the `HostAuthority`. The custody chain's owner must
-implement `Custody`; until it does, nothing constructs a product
-`PendingActivation`.
+the Offline witness and the `HostAuthority`. `RetainedCustody`
+(`attachment/operational/custody.rs`, WP-M) is the owning implementation; its
+witness `OwnedOffline` is `EnforcementOffline`'s identical check over an owned
+`Enforcement` (see `guard-lifecycle.md`). The guard does not yet receive a
+chain, so the product reports `Blocked{Activation, activation_pending}`.
 
 ## Invariants
 
@@ -67,19 +69,20 @@ implement `Custody`; until it does, nothing constructs a product
 
 ## NOT_TESTED
 
-- The product `Custody` implementation. No owner of the custody chain
-  implements it yet, so the launch producers have never run against a live
-  chain. The lab drives the same network calls directly.
+- `RetainedCustody` against a live chain. It exists (WP-M) but no product
+  path hands the guard the moves, `Enforcement` and `HostAuthority`, so the
+  launch producers have never run against a live chain. The lab drives the
+  same network calls directly.
 - The launch `admit_forwarding` producer in a live namespace. Its verdict
   mapping is unit-tested; the lab's A3 is an equivalent read-only procfs
   readback in the network crate (refused at 0, admitted at 1).
-- A6 product path. The lab proves `Enforcement::bootstrap` plus
-  `verify(Stage::Bootstrap)` after A5 on the same three scopes. The
-  release-gated fresh lifecycle (`kernel/bootstrap.rs`) and its journal slot
-  do not exist: the journal still caps `bootstrap` at 3 entries.
+- A6 against a live chain. The lab proves `Enforcement::bootstrap` plus
+  `verify(Stage::Bootstrap)` after A5 on the same three scopes; the launch
+  side is unit-tested with a fake custody
+  (`the_fresh_bootstrap_is_journalled_in_the_result_not_the_capped_chain`).
 - A dedicated netfilter Offline job (`netfilter_role` `Pending::Offline`).
-  `EnforcementOffline` re-installs and reads back through `Enforcement`
-  directly.
+  Deliberately not introduced: `OwnedOffline` re-installs and reads back
+  through `Enforcement` directly, as `EnforcementOffline` does.
 - `start/poll_activation_{intent,result}` against a live journal writer. Only
   the history schema and validation are unit-tested.
 - A veth born in TRANSPORT. The tests create it in HOST via

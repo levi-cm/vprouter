@@ -3,6 +3,7 @@
 //! permit or READY, and every resource remains nonquiet and originally owned.
 pub(crate) mod activation;
 pub(crate) mod bootstrap;
+pub(crate) mod custody;
 mod producer;
 pub(crate) mod running;
 use super::super::{

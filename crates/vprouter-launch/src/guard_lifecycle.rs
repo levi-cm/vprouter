@@ -5,10 +5,20 @@
 //! by the integrator: WP-L calls exactly these from the guard closure of
 //! `PendingOwner::fork`. WP-M may add private fields to [`GuardStart`] and
 //! fill them inside `new` from what `GuardOwner` and the domains provide.
-use super::guard_link::{GuardProgress, GuardStep, OwnerLink};
+//!
+//! [`engine`] owns ordering, progress, request servicing and the heartbeat;
+//! [`product`] owns resources and names every dependency it cannot reach as a
+//! typed seam. See `docs/rust-v2/guard-lifecycle.md`.
+use super::Result;
+use super::guard_link::OwnerLink;
 use super::owner::GuardOwner;
-use super::{Error, Result};
-use vprouter_core::status_document::StatusReason;
+
+pub(crate) mod engine;
+#[cfg(test)]
+pub(crate) mod lab;
+pub(crate) mod product;
+#[cfg(test)]
+mod tests;
 
 /// What the guard needs to start a lifecycle that the owner can give it
 /// without reading profiles or secrets.
@@ -26,14 +36,27 @@ impl GuardStart {
     }
 }
 
-/// Guard lifecycle entry. Returns when the lifecycle is terminal (stop, or a
-/// failure after terminalization). Until WP-M lands, it reports BLOCKED at the
-/// first step and returns `LaunchUnavailable`.
+impl engine::Heart for GuardOwner {
+    fn beat(&self) -> Result<()> {
+        self.heartbeat()
+    }
+}
+/// CLOCK_BOOTTIME and a bounded blocking sleep (never a spin).
+pub(crate) struct BootClock;
+impl engine::Clock for BootClock {
+    fn now(&self) -> f64 {
+        vprouter_core::health::boot_seconds()
+    }
+    fn sleep(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Guard lifecycle entry. Returns `Ok(())` only after a complete guard stop
+/// half; a failed step is reported as `Failed{step}` and returned as `Err`.
+/// A BLOCKED step parks the guard (heartbeat and requests still serviced)
+/// until `Stop`, or until `Enroll` resolves an `enrollment_required` park.
 pub(crate) fn run(owner: &GuardOwner, link: &dyn OwnerLink, start: GuardStart) -> Result<()> {
-    let _ = (owner, start);
-    link.report(GuardProgress::Blocked {
-        step: GuardStep::Container,
-        reason: StatusReason::GuardUnavailable,
-    })?;
-    Err(Error::LaunchUnavailable)
+    let mut driver = product::Product::new(start.deployment, owner.domains().exit_id());
+    engine::Engine::new(link, owner, &BootClock).run(&mut driver)
 }

@@ -28,8 +28,10 @@ mod live_tests;
 mod notify;
 #[allow(dead_code)]
 mod removal;
+/// Reachable as `supervision::runit::{check, finish, ...}` for the owner
+/// runtime's `vprouter-owner check|finish` (WP-L).
 #[allow(dead_code)]
-mod runit;
+pub(super) mod runit;
 mod systemd;
 #[allow(unused_imports)]
 pub(super) use notify::{Notification, Notify, SdNotify, SupervisedContained};
@@ -37,8 +39,9 @@ pub(super) use notify::{Notification, Notify, SdNotify, SupervisedContained};
 pub(super) use removal::RemovalRefusal;
 #[allow(unused_imports)]
 pub(super) use runit::{
-    CheckRefusal, FinishReport, ManagerWatchdog, Phase, ProvenanceRefusal, Runit, RunitPaths,
-    SupervisionStamp, WatchdogExit, WatchdogFeeder,
+    CheckRefusal, FEED_INTERVAL, FinishReport, HEARTBEAT, ManagerWatchdog, Phase,
+    ProvenanceRefusal, RunExit, Runit, RunitPaths, SupervisionStamp, WATCHDOG, WatchdogExit,
+    WatchdogFeeder, feed_pair, judge_check, parse_finish_args, read_stamp,
 };
 
 /// Service-manager discriminant, from argv (`--manager {systemd,runit}`).

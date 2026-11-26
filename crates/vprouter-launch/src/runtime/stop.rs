@@ -1,14 +1,16 @@
 //! TERM stop sequence (P55 §3.7). The order is fixed:
 //!
 //! 1. stop latch (no new control requests are served: `Stopping`);
-//! 2. LocalAPI withdraw;
-//! 3. three-scope Offline + readback;
-//! 4. monitor stop;
-//! 5. `Executors::finish_terminal`;
-//! 6. tailscaled stop;
-//! 7. container stop;
-//! 8. journal terminal;
-//! 9. `STOPPING=1` (runit: Stopping stamp), exit 0.
+//! 2. guard stop: `GuardRequest::Stop`, then a bounded wait
+//!    ([`super::guard::STOP_WAIT`]) for `Running{Stopping}` or guard exit;
+//! 3. LocalAPI withdraw (guard-owned);
+//! 4. three-scope Offline + readback (guard-owned);
+//! 5. monitor stop (guard-owned);
+//! 6. `Executors::finish_terminal`;
+//! 7. tailscaled stop (guard-owned);
+//! 8. container stop (guard-owned);
+//! 9. journal terminal;
+//! 10. `STOPPING=1` (runit: Stopping stamp), exit 0.
 //!
 //! Host quarantine is **retained**: no step releases it. A step that was
 //! never started in this invocation is `NotStarted` (nothing to undo); a step
@@ -22,6 +24,7 @@ use super::Seam;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Step {
     Latch,
+    GuardStop,
     LocalApiWithdraw,
     ScopesOffline,
     Monitor,
@@ -31,8 +34,9 @@ pub(crate) enum Step {
     JournalTerminal,
     Notify,
 }
-pub(crate) const SEQUENCE: [Step; 9] = [
+pub(crate) const SEQUENCE: [Step; 10] = [
     Step::Latch,
+    Step::GuardStop,
     Step::LocalApiWithdraw,
     Step::ScopesOffline,
     Step::Monitor,
@@ -46,7 +50,7 @@ impl Step {
     /// The seam that will one day implement this step.
     pub(crate) const fn seam(self) -> Option<Seam> {
         match self {
-            Self::Latch | Self::Notify => None,
+            Self::Latch | Self::GuardStop | Self::Notify => None,
             Self::LocalApiWithdraw => Some(Seam::LocalApiWithdraw),
             Self::ScopesOffline => Some(Seam::ScopesOffline),
             Self::Monitor => Some(Seam::Monitor),
@@ -92,7 +96,7 @@ pub(crate) trait Stopper {
     fn run(&mut self, step: Step) -> StepStatus;
 }
 
-/// Run all nine steps in order, collecting a typed report.
+/// Run all ten steps in order, collecting a typed report.
 pub(crate) fn run(stopper: &mut dyn Stopper) -> Report {
     Report {
         steps: SEQUENCE.iter().map(|&s| (s, stopper.run(s))).collect(),
@@ -100,13 +104,17 @@ pub(crate) fn run(stopper: &mut dyn Stopper) -> Report {
     }
 }
 
-/// What the product owner has to stop today: the latch and the notify are
-/// real; everything between is `NotStarted` if the lifecycle never reached
-/// it, otherwise `NotTested` (no product producer).
+/// What the product owner has to stop today: the latch, the guard stop and
+/// the notify are real; `Executors` is the guard slot's `finish_terminal`;
+/// every other step is `NotStarted` if the lifecycle never reached it,
+/// otherwise `NotTested` (no product producer).
 pub(crate) struct Product<'a> {
     /// Highest lifecycle progress this invocation reached.
     pub(crate) lifecycle_started: bool,
     pub(crate) latch: &'a mut dyn FnMut() -> bool,
+    /// The forked guard, if step 7 ever produced one.
+    pub(crate) guard: Option<&'a mut dyn super::guard::Slot>,
+    pub(crate) guard_wait: std::time::Duration,
     pub(crate) notify: &'a mut dyn FnMut() -> bool,
 }
 impl Stopper for Product<'_> {
@@ -118,11 +126,20 @@ impl Stopper for Product<'_> {
                 StepStatus::Failed
             }
         };
-        match step.seam() {
-            None if step == Step::Latch => ok((self.latch)()),
-            None => ok((self.notify)()),
-            Some(_) if !self.lifecycle_started => StepStatus::NotStarted,
-            Some(seam) => StepStatus::NotTested(seam),
+        let guard = self
+            .guard
+            .as_mut()
+            .map(|g| &mut **g as &mut dyn super::guard::Slot);
+        match (step, guard) {
+            (Step::Latch, _) => ok((self.latch)()),
+            (Step::GuardStop, guard) => super::guard::stop(guard, self.guard_wait),
+            (Step::Notify, _) => ok((self.notify)()),
+            (Step::Executors, Some(guard)) => guard.finish_terminal(),
+            _ => match step.seam() {
+                Some(_) if !self.lifecycle_started => StepStatus::NotStarted,
+                Some(seam) => StepStatus::NotTested(seam),
+                None => StepStatus::Failed,
+            },
         }
     }
 }
@@ -163,11 +180,14 @@ mod tests {
         let report = run(&mut Product {
             lifecycle_started: true,
             latch: &mut latch,
+            guard: None,
+            guard_wait: super::super::guard::STOP_WAIT,
             notify: &mut notify,
         });
         assert_eq!(report.exit_code(), 0);
         for (step, status) in &report.steps {
             match step.seam() {
+                None if *step == Step::GuardStop => assert_eq!(*status, StepStatus::NotStarted),
                 None => assert_eq!(*status, StepStatus::Verified),
                 Some(seam) => assert_eq!(*status, StepStatus::NotTested(seam)),
             }
@@ -181,6 +201,8 @@ mod tests {
         let report = run(&mut Product {
             lifecycle_started: false,
             latch: &mut yes,
+            guard: None,
+            guard_wait: super::super::guard::STOP_WAIT,
             notify: &mut no,
         });
         assert!(
@@ -211,5 +233,72 @@ mod tests {
         assert_eq!(s.0, SEQUENCE);
         assert_eq!(report.exit_code(), 1);
         assert!(report.host_quarantine_retained);
+    }
+
+    #[test]
+    fn guard_stop_precedes_executors_journal_and_notify() {
+        use super::super::guard::{STOP_WAIT, tests::Fake};
+        use std::cell::RefCell;
+        let order = RefCell::new(Vec::new());
+        let mut latch = || {
+            order.borrow_mut().push("latch");
+            true
+        };
+        let mut notify = || {
+            order.borrow_mut().push("notify");
+            true
+        };
+        let mut fake = Fake {
+            stops_after: Some(1),
+            ..Fake::default()
+        };
+        let report = run(&mut Product {
+            lifecycle_started: true,
+            latch: &mut latch,
+            guard: Some(&mut fake),
+            guard_wait: STOP_WAIT,
+            notify: &mut notify,
+        });
+        assert_eq!(report.steps[1], (Step::GuardStop, StepStatus::Verified));
+        assert_eq!(
+            report
+                .steps
+                .iter()
+                .find(|(s, _)| *s == Step::Executors)
+                .map(|(_, st)| *st),
+            Some(StepStatus::Verified)
+        );
+        // Stop is sent and acknowledged before finish_terminal.
+        let first = |c| fake.calls.iter().position(|x| *x == c).unwrap();
+        assert!(first("request") < first("service"));
+        assert!(first("service") < first("finish_terminal"));
+        assert_eq!(*order.borrow(), ["latch", "notify"]);
+        let position = |step| SEQUENCE.iter().position(|s| *s == step).unwrap();
+        assert!(position(Step::Latch) < position(Step::GuardStop));
+        assert!(position(Step::GuardStop) < position(Step::Executors));
+        assert!(position(Step::Executors) < position(Step::JournalTerminal));
+        assert!(position(Step::JournalTerminal) < position(Step::Notify));
+        assert!(report.host_quarantine_retained);
+        assert_eq!(report.exit_code(), 0);
+        // A guard that never acknowledges: bounded, and the owner exits 1
+        // so the manager's finish verifier runs; later steps still run.
+        let mut wedged = Fake::default();
+        let mut yes = || true;
+        let mut notified = false;
+        let mut notify = || {
+            notified = true;
+            true
+        };
+        let report = run(&mut Product {
+            lifecycle_started: true,
+            latch: &mut yes,
+            guard: Some(&mut wedged),
+            guard_wait: std::time::Duration::from_millis(30),
+            notify: &mut notify,
+        });
+        assert_eq!(report.steps[1], (Step::GuardStop, StepStatus::Failed));
+        assert_eq!(report.exit_code(), 1);
+        assert!(notified);
+        assert!(wedged.calls.contains(&"finish_terminal"));
     }
 }

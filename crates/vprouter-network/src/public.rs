@@ -390,12 +390,6 @@ pub(crate) mod tests {
             7,
             NO_WIREGUARD,
         ),
-        (
-            "crates/vprouter-worker/src/engine.rs",
-            "self.network",
-            1,
-            PENDING_A5,
-        ),
     ];
     /// The `#[cfg(test)]` gating that makes every `TEST_ONLY` row true.
     const GATED: &[(&str, &str)] = &[
@@ -419,6 +413,9 @@ pub(crate) mod tests {
         "crates/vprouter-network/src/secret_role/observer.rs",
         // WP-K: the A4/A5 activation product path.
         "crates/vprouter-network/src/guarded/activation.rs",
+        // WP-F (e9dd2a1): the worker engine now samples through its own
+        // `WireguardObserver`; it must never regress to the tainting read.
+        "crates/vprouter-worker/src/engine.rs",
     ];
     /// The needles are assembled at run time so that this guard's own text
     /// cannot satisfy the inventory it enforces.
@@ -533,18 +530,18 @@ pub(crate) mod tests {
                 "unknown class"
             );
         }
-        // The migration list itself: the one product read still to convert
-        // (WP-F's worker engine). WP-K moved guarded.rs transport/data onto
-        // `ObservedData`. Any further WG-bearing product read fails above as
-        // undeclared, and converting one of these fails the row check.
+        // The migration list itself is now empty: WP-K moved guarded.rs
+        // transport/data onto `ObservedData` and WP-F moved the worker engine
+        // onto `WireguardObserver`. Any new WG-bearing product read fails
+        // above as undeclared.
         let pending: Vec<_> = DECLARED
             .iter()
             .filter(|(_, _, _, class)| *class == PENDING_A5)
             .map(|(f, r, c, _)| (*f, *r, *c))
             .collect();
-        assert_eq!(
-            pending,
-            [("crates/vprouter-worker/src/engine.rs", "self.network", 1)]
+        assert!(
+            pending.is_empty(),
+            "unexpected A5 migration rows: {pending:?}"
         );
     }
 }

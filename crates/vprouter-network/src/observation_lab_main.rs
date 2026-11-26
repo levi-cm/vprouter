@@ -14,6 +14,15 @@ fn main() {
         println!("observation_lab: ignored (root inside a disposable `unshare -n` only)");
         return;
     };
+    // The renewable-deadline half first: it is short, and a renewal
+    // regression should be reported before the long measurement runs.
+    match vprouter_network::observation_lab::renewal_scenarios() {
+        Ok(evidence) => println!("{evidence:?}"),
+        Err(failure) => {
+            eprintln!("observation_lab: renewal: {failure}");
+            std::process::exit(1);
+        }
+    }
     match vprouter_network::observation_lab::sampled_observation(samples) {
         Ok(evidence) => {
             println!("{evidence:?}");

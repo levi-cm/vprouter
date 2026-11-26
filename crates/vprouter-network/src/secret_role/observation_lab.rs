@@ -408,3 +408,195 @@ fn sample_through_children(device: &Device, samples: usize) -> Result<Evidence, 
         read_p99_micros: quantile(&reads, 0.99),
     })
 }
+
+/// The deliberately short first window the renewal scenarios open, well under
+/// the ordinary `SAMPLE_WINDOW`. Both scenarios wait until it has passed, so a
+/// child that is still working afterwards can only be working because a
+/// renewal moved the deadline it was born with, and a child that is gone can
+/// only have been killed by that deadline.
+#[cfg(feature = "lab")]
+const SHORT_WINDOW: f64 = 0.4;
+
+/// What the renewal scenarios observed. The ends are BOOTTIME seconds, the
+/// same clock every deadline in the role machinery is expressed in.
+#[cfg(feature = "lab")]
+#[derive(Clone, Copy, Debug)]
+pub struct RenewalEvidence {
+    /// The end the renewed child was born with.
+    pub initial_end: f64,
+    /// The end it finished under. Always strictly greater than `initial_end`.
+    pub final_end: f64,
+    /// Renewals the renewed sample needed, including the one before release.
+    pub renewals: u32,
+    /// Whether that sample was accepted after `initial_end` had passed. This
+    /// is the renewal claim itself: without a renewal there is no such sample.
+    pub survived_initial_end: bool,
+    /// Raw wait status of the child whose renewal was missed. It is
+    /// `linux::die(122)` through the role's own armed timer, collected before
+    /// anything on this side cancelled or released it.
+    pub missed_status: Option<i32>,
+    /// Whether the missed renewal poisoned its observer for life.
+    pub observer_poisoned: bool,
+}
+
+/// Sleep until the BOOTTIME deadline `end` has certainly passed.
+#[cfg(feature = "lab")]
+fn wait_past(end: f64) {
+    loop {
+        let now = vprouter_core::health::boot_seconds();
+        if !now.is_finite() || now > end {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(((end - now) * 1e3) as u64 + 5));
+    }
+}
+
+/// Both halves of the renewable-deadline claim (WP-D request 3), in one
+/// process, on one synthetic device: a renewed child outlives the window it
+/// was born with and is still accepted, and a child whose renewal never
+/// arrives is killed by that window instead.
+#[cfg(feature = "lab")]
+pub fn renewal_scenarios() -> Result<RenewalEvidence, Failure> {
+    admit()?;
+    let device = synthetic_device()?;
+    // The link is deleted by `Device::drop`, whatever the outcome below is.
+    let (initial_end, final_end, renewals, survived_initial_end) = renewed_sample(&device)?;
+    let (missed_status, observer_poisoned) = missed_renewal_sample(&device)?;
+    Ok(RenewalEvidence {
+        initial_end,
+        final_end,
+        renewals,
+        survived_initial_end,
+        missed_status,
+        observer_poisoned,
+    })
+}
+
+/// One sample driven the way an owner drives it, with a short first window and
+/// a renewal sent while the child is still waiting on its gate: the child must
+/// adopt the new end there, and the one release must still be the only
+/// release. Returns the initial end, the final end, the renewals used, and
+/// whether acceptance happened after the initial end had passed.
+#[cfg(feature = "lab")]
+fn renewed_sample(device: &Device) -> Result<(f64, f64, u32, bool), Failure> {
+    let namespace =
+        std::fs::File::open("/proc/self/ns/net").map_err(|_| Failure::Unexpected("own netns"))?;
+    let mut slot = Some(NativeNetwork::open(device.plan.clone())?);
+    let first = slot
+        .as_mut()
+        .ok_or(Failure::Unexpected("slot"))?
+        .observe_public()?;
+    let mut observer = WireguardObserver::adopt(&mut slot, namespace.as_fd(), &first)?;
+    let read = observer.read()?;
+    let request = observer.next_request()?;
+    let initial = vprouter_core::health::boot_seconds() + SHORT_WINDOW;
+    let (mut release, child_gate) = vprouter_native_role::prepare_wireguard_gate(request, initial)
+        .map_err(|_| Failure::Unexpected("gate"))?;
+    let outcome = (|| {
+        let mut pending = observer.start_sample(request, initial, child_gate)?;
+        pending.validate_prepared()?;
+        let witness = pending.birth()?;
+        pending.identify()?;
+        if pending.deadline()? != initial {
+            return Err(Failure::Unexpected("initial end"));
+        }
+        let mut renewals = 1;
+        let mut end = pending.renew(&mut release)?;
+        if end <= initial || pending.deadline()? != end {
+            return Err(Failure::Unexpected("renewal did not move the end"));
+        }
+        wait_past(initial);
+        // Only now, past the end it was born with, is the child released.
+        release
+            .release(&witness)
+            .map_err(|_| Failure::Unexpected("release"))?;
+        let observed = loop {
+            if let Some(observed) = pending.poll()? {
+                break observed;
+            }
+            let current = pending.renew_if_due(&mut release)?;
+            if current > end {
+                renewals += 1;
+                end = current;
+            }
+            std::thread::yield_now();
+        };
+        let accepted_at = vprouter_core::health::boot_seconds();
+        Ok((observed, end, renewals, accepted_at > initial))
+    })();
+    let (observed, end, renewals, survived) = outcome?;
+    check(device, read, &observed)?;
+    if !vprouter_core::secret_boundary::pristine() {
+        return Err(Failure::Tainted);
+    }
+    if observer.samples() != 1 {
+        return Err(Failure::Unexpected("sample count"));
+    }
+    // Accepted, so the sockets come back and still work.
+    let mut network = observer.retire()?;
+    network.observe_public()?;
+    Ok((initial, end, renewals, survived))
+}
+
+/// The same short window with no renewal at all. The child is never released
+/// and never told a new end, so the timer its creator armed for the initial
+/// end fires while it waits on its gate and it dies there. Returns the raw
+/// wait status and whether the abandoned sample poisoned its observer.
+#[cfg(feature = "lab")]
+fn missed_renewal_sample(device: &Device) -> Result<(Option<i32>, bool), Failure> {
+    let namespace =
+        std::fs::File::open("/proc/self/ns/net").map_err(|_| Failure::Unexpected("own netns"))?;
+    let mut slot = Some(NativeNetwork::open(device.plan.clone())?);
+    let first = slot
+        .as_mut()
+        .ok_or(Failure::Unexpected("slot"))?
+        .observe_public()?;
+    let mut observer = WireguardObserver::adopt(&mut slot, namespace.as_fd(), &first)?;
+    let request = observer.next_request()?;
+    let initial = vprouter_core::health::boot_seconds() + SHORT_WINDOW;
+    let (mut release, child_gate) = vprouter_native_role::prepare_wireguard_gate(request, initial)
+        .map_err(|_| Failure::Unexpected("gate"))?;
+    let status = (|| {
+        let mut pending = observer.start_sample(request, initial, child_gate)?;
+        pending.validate_prepared()?;
+        let witness = pending.birth()?;
+        pending.identify()?;
+        wait_past(initial);
+        // Bounded, because this side never kills the child: either its own
+        // timer already did or the claim is false.
+        let give_up = vprouter_core::health::boot_seconds() + 1.;
+        let mut status = pending.lab_child_status()?;
+        while status.is_none() && vprouter_core::health::boot_seconds() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+            status = pending.lab_child_status()?;
+        }
+        if !status.is_some_and(|raw| raw != 0) {
+            return Err(Failure::Unexpected("missed renewal left the child alive"));
+        }
+        // A window that has closed is never reopened, and nothing about this
+        // sample can succeed any more.
+        if pending.renew(&mut release).is_ok() {
+            return Err(Failure::Unexpected("renewal past the end"));
+        }
+        if release.release(&witness).is_ok() {
+            return Err(Failure::Unexpected("release past the end"));
+        }
+        if pending.poll().is_ok() {
+            return Err(Failure::Unexpected("acceptance past the end"));
+        }
+        Ok(status)
+    })();
+    let status = status?;
+    // Dropping that sample retained its sockets forever and poisoned the
+    // observer: it never reads, samples, or gives the sockets back again.
+    let poisoned =
+        observer.read().is_err() && observer.sample().is_err() && observer.retire().is_err();
+    crate::poll_retained_secret_roles();
+    if !crate::retained_secret_children_reaped() {
+        return Err(Failure::Unexpected("retained children"));
+    }
+    if !vprouter_core::secret_boundary::pristine() {
+        return Err(Failure::Tainted);
+    }
+    Ok((status, poisoned))
+}

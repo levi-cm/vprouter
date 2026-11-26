@@ -194,6 +194,42 @@ fn refusal_reason(refusal: Refusal) -> StatusReason {
     }
 }
 
+/// The operator-facing gloss for a typed refusal. The wire code stays the
+/// machine-readable field; this is a fixed string chosen by the CLI, never
+/// owner-supplied text, so nothing untrusted reaches the terminal. The match
+/// is exhaustive on purpose: a new `Refusal` must not reach an operator as a
+/// bare code.
+fn refusal_detail(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::PeerNotRoot => "the owner saw a non-root peer; run this command as root",
+        Refusal::UnsupportedProtocol => {
+            "the owner speaks a different control protocol; CLI and owner are not the same release"
+        }
+        Refusal::MalformedRequest | Refusal::OversizeRequest => {
+            "the owner rejected the request frame; CLI and owner are not the same release"
+        }
+        Refusal::MissingAuthKey => "no auth-key descriptor reached the owner",
+        Refusal::UnexpectedDescriptor => "a descriptor was passed with a request that takes none",
+        Refusal::UnsafeAuthKey => {
+            "the auth-key file is not a root-owned 0600/0400 regular file; fix its owner and mode"
+        }
+        Refusal::UnknownExit => "no exit with that id is configured for this deployment",
+        Refusal::ExitDisabled => "that exit is disabled in the configuration; enable it first",
+        Refusal::EnrollmentInProgress => {
+            "an enrollment for that exit is already running; wait for it to finish"
+        }
+        // P55 §3.4: the owner only enrolls from an activated custody state.
+        Refusal::EnrollmentUnavailable => {
+            "the owner cannot enroll right now: it is not in an activated custody state (check `vprouter status` for the phase), or this build has no enrollment seam"
+        }
+        Refusal::ProbeUnavailable => "the owner could not take a fresh sample",
+        Refusal::StatusUnavailable => "the owner has no published status document yet",
+        Refusal::Busy => "the owner is serving another request; retry",
+        Refusal::Stopping => "the owner is shutting down",
+        Refusal::Internal => "the owner faulted while handling the request; check its journal",
+    }
+}
+
 /// The result of `status` or `probe`: a frozen reader verdict, plus the typed
 /// refusal when the owner answered with one.
 pub struct Observation {
@@ -218,6 +254,7 @@ impl Observation {
             "actively_verified": self.source == SOURCE_PROBE && assessment.fresh,
             "activation_ready": false,
             "refusal": self.refusal,
+            "refusal_detail": self.refusal.map(refusal_detail),
             // The frozen verdict exactly as `status_document` defines it: each
             // per-exit field is `{value, verified_at_boot}` or the literal
             // "not_tested" (IMPLEMENTATION.md:40-42). Every float in a
@@ -257,6 +294,7 @@ impl Observation {
         );
         if let Some(refusal) = self.refusal {
             let _ = writeln!(out, "refusal     {}", word(serde_json::to_value(refusal)));
+            let _ = writeln!(out, "detail      {}", refusal_detail(refusal));
         }
         let _ = writeln!(
             out,
@@ -341,6 +379,7 @@ impl Enrollment {
             "ok": self.accepted,
             "reason": self.reason,
             "refusal": self.refusal,
+            "refusal_detail": self.refusal.map(refusal_detail),
             "source": SOURCE_ENROLL,
             "exit": self.exit,
             "accepted": self.accepted,
@@ -361,6 +400,9 @@ impl Enrollment {
             "refusal     {}",
             word(serde_json::to_value(self.refusal))
         );
+        if let Some(refusal) = self.refusal {
+            let _ = writeln!(out, "detail      {}", refusal_detail(refusal));
+        }
         let _ = writeln!(
             out,
             "reason      {}",
@@ -711,6 +753,60 @@ mod tests {
         assert!(!text.contains("tskey-auth-synthetic-in-test-only"));
         assert!(!text.contains(key.to_str().expect("fixture path")));
 
+        assert!(secret_boundary::pristine());
+    }
+
+    #[test]
+    fn an_owner_refusal_is_reported_with_a_fixed_operator_message() {
+        let cfg = config();
+        let digest = digest();
+        let tree = Tree::new();
+        let runtime = tree.runtime();
+        let directory = tree.deployment(&digest);
+        let key = tree.auth_key("auth.key", 0o600, b"tskey-auth-synthetic-in-test-only");
+        let server = Server::start(
+            directory.join("control.sock"),
+            Reply::refused(Refusal::EnrollmentUnavailable),
+        );
+        let outcome = runtime.enroll(&cfg, "primary", &key);
+        server.served();
+        assert_eq!(outcome.code(), 2);
+        let value = outcome.json();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["refusal"], "enrollment_unavailable");
+        assert_eq!(
+            value["refusal_detail"],
+            Value::from(refusal_detail(Refusal::EnrollmentUnavailable))
+        );
+        // The operator sees the gloss, not just the code.
+        assert!(outcome.text().contains("activated custody state"));
+
+        // Every typed code has a non-empty, distinct gloss, and none of them
+        // can be mistaken for owner-supplied text.
+        let mut seen = std::collections::BTreeSet::new();
+        for refusal in [
+            Refusal::PeerNotRoot,
+            Refusal::UnsupportedProtocol,
+            Refusal::MalformedRequest,
+            Refusal::OversizeRequest,
+            Refusal::MissingAuthKey,
+            Refusal::UnexpectedDescriptor,
+            Refusal::UnsafeAuthKey,
+            Refusal::UnknownExit,
+            Refusal::ExitDisabled,
+            Refusal::EnrollmentInProgress,
+            Refusal::EnrollmentUnavailable,
+            Refusal::ProbeUnavailable,
+            Refusal::StatusUnavailable,
+            Refusal::Busy,
+            Refusal::Stopping,
+            Refusal::Internal,
+        ] {
+            let detail = refusal_detail(refusal);
+            assert!(!detail.is_empty());
+            assert!(detail.is_ascii() && !detail.contains('\n'));
+            assert!(seen.insert(detail), "duplicate gloss for {refusal:?}");
+        }
         assert!(secret_boundary::pristine());
     }
 

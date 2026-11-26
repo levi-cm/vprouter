@@ -197,30 +197,49 @@ pub(crate) mod tests {
     /// so the fixture cannot drift from the wire encoding it must survive.
     /// These are fixture bytes, never a live device: no key material exists.
     pub(crate) fn reply(preshared: [u8; 32]) -> Vec<u8> {
+        reply_as(
+            4,
+            "wgsynthetic",
+            [2; 32],
+            PEER_PUBLIC,
+            "198.51.100.7:51820".parse().unwrap(),
+            1_700_000_000,
+            preshared,
+        )
+    }
+    /// The same fixture over a caller's device identity, so an audit test can
+    /// drive the real child projector with a reply its plan accepts. The
+    /// private key is always present in the frame: dropping it is the
+    /// projector's job, never the fixture's.
+    pub(crate) fn reply_as(
+        index: u32,
+        name: &str,
+        device_public_key: [u8; 32],
+        peer_public_key: [u8; 32],
+        endpoint: std::net::SocketAddr,
+        handshake_seconds: i64,
+        preshared: [u8; 32],
+    ) -> Vec<u8> {
         let mut message = GenlMessage::from_payload(WireguardMessage {
             cmd: WireguardCmd::GetDevice,
             attributes: vec![
-                W::IfIndex(4),
-                W::IfName("wgsynthetic".into()),
+                W::IfIndex(index),
+                W::IfName(name.into()),
                 W::PrivateKey(PRIVATE),
-                W::PublicKey([2; 32]),
+                W::PublicKey(device_public_key),
                 W::ListenPort(51820),
                 W::Fwmark(0),
                 W::Peers(vec![WireguardPeer(vec![
-                    P::PublicKey(PEER_PUBLIC),
+                    P::PublicKey(peer_public_key),
                     P::PresharedKey(preshared),
-                    P::Endpoint(
-                        "198.51.100.7:51820"
-                            .parse::<std::net::SocketAddr>()
-                            .unwrap(),
-                    ),
+                    P::Endpoint(endpoint),
                     P::AllowedIps(vec![WireguardAllowedIp(vec![
                         I::Family(WireguardAddressFamily::Ipv4),
                         I::IpAddr(Ipv4Addr::UNSPECIFIED.into()),
                         I::Cidr(0),
                     ])]),
                     P::LastHandshake(WireguardTimeSpec {
-                        seconds: 1_700_000_000,
+                        seconds: handshake_seconds,
                         nano_seconds: 262_671_874,
                     }),
                     P::RxBytes(4096),

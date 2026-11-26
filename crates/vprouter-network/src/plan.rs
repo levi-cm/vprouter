@@ -102,6 +102,32 @@ impl Plan {
     pub fn device_public_key(&self) -> [u8; 32] {
         self.public_key
     }
+    /// The planned public identity of a device projection: index, name, device
+    /// public key, exactly one peer, and that peer's key, endpoint and allowed
+    /// IPs.
+    ///
+    /// Socket-free on purpose. This is the SAME check
+    /// `NativeNetwork::checked_wireguard` applies to a tainting `GetDevice`
+    /// reply, so a secret-free audit over a confined observer's
+    /// `PublicWireguard` needs no netlink handle to make it and cannot be
+    /// tempted to open one.
+    pub fn check_public_wireguard(&self, w: &crate::Wireguard, index: u32) -> Result<()> {
+        if w.index != index
+            || w.name != self.wireguard_name()
+            || w.public_key != self.public_key
+            || w.peers.len() != 1
+        {
+            return Err(Error::Drifted);
+        }
+        let p = &w.peers[0];
+        if p.public_key != self.peer
+            || p.endpoint != self.endpoint.into()
+            || p.allowed_ips != [(Ipv4Addr::UNSPECIFIED.into(), 0)]
+        {
+            return Err(Error::Drifted);
+        }
+        Ok(())
+    }
     pub fn transport_addresses(&self) -> (Ipv4Addr, Ipv4Addr) {
         let ip: Ipv4Addr = self
             .allocation

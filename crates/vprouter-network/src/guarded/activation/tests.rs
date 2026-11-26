@@ -678,3 +678,327 @@ fn guard_product_reads_are_secret_free() {
     }
     assert!(!include_str!("../activation.rs").contains(call.as_str()));
 }
+
+/// A5/O1/O3 over pre-joined public evidence (WP-N request 1). No kernel, no
+/// socket and no namespace: every input here is a value a secret-free read
+/// (`observe_metadata`, `observe_public`, one confined `WireguardObserver`
+/// sample) could have produced, so the whole audit grammar is exercised in
+/// libtest, which cannot fork a confined role.
+mod evidence_tests {
+    use super::*;
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs() as i64
+    }
+    /// The DATA device as the confined child's real projector produces it,
+    /// from a reply that carries the private key the projector must drop.
+    fn observed(handshake_unix: i64) -> PublicWireguard {
+        let p = plan();
+        crate::public::public_wireguard(&crate::public::tests::reply_as(
+            4,
+            p.wireguard_name(),
+            p.device_public_key(),
+            p.peer,
+            p.endpoint().into(),
+            handshake_unix,
+            [0; 32],
+        ))
+        .expect("public projection")
+    }
+    /// The A4 DATA baseline: bootstrap IPv4 shape, device-free.
+    fn data_baseline() -> Snapshot {
+        let mut s = crate::tests::snapshot(&plan());
+        s.routes.retain(|r| r.destination.is_ipv4());
+        s.wireguard = None;
+        s
+    }
+    fn joined(w: &PublicWireguard) -> Snapshot {
+        Snapshot {
+            wireguard: Some(w.device.clone()),
+            ..data_baseline()
+        }
+    }
+    fn bound() -> BoundLinks {
+        let (record, plan) = public();
+        let baseline = data_baseline();
+        BoundLinks {
+            host: down_member(1_000_001).links[0].clone(),
+            transport: baseline.links[0].clone(),
+            wireguard: baseline.links[1].clone(),
+            namespaces: [(4, 1), (4, 2), (4, 3)],
+            host_authority: HostAuthority {
+                model: Rc::new(RefCell::new(model_with_down(1_000_001))),
+                allowed: Rc::new(record.exits.clone()),
+                record: Rc::new(record),
+                creator: std::process::id(),
+            },
+            // The transport scope has its own exact baseline; these tests drive
+            // the DATA grammar, so its model is the empty dump.
+            transport_expected: Snapshot::default(),
+            data_expected: baseline,
+            plan,
+        }
+    }
+    fn evidence(rows: Vec<(Snapshot, PublicWireguard)>) -> PublicEvidence {
+        PublicEvidence {
+            host: None,
+            transport: Snapshot::default(),
+            data: rows,
+            observed_at: 1_000.,
+        }
+    }
+    fn one(w: &PublicWireguard) -> PublicEvidence {
+        evidence(vec![(joined(w), w.clone())])
+    }
+    /// A tailscaled TUN with the fixed profile the daemon shape requires.
+    fn tun(index: u32) -> Link {
+        let mut tun = data_baseline().links[1].clone();
+        tun.name = "tailscale0".into();
+        tun.index = index;
+        tun.kind = "tun".into();
+        tun.mtu = 1280;
+        tun.alias.clear();
+        tun.tun_info = [(3, 1), (4, 0), (5, 1), (6, 0), (7, 0)]
+            .into_iter()
+            .map(|(kind, value)| (kind, vec![value]))
+            .collect();
+        tun
+    }
+    fn daemon_shape(w: &PublicWireguard, index: u32) -> Snapshot {
+        let mut s = joined(w);
+        s.links.push(tun(index));
+        s.rules.extend(daemon_rules());
+        s
+    }
+
+    #[test]
+    fn observed_audit_accepts_public_evidence_and_maps_drift_per_scope() {
+        let bound = bound();
+        let w = observed(now_unix() - 5);
+        assert_eq!(bound.audit_observed(&one(&w)).unwrap(), w);
+
+        // TRANSPORT drift is reported as TRANSPORT drift, before DATA is read.
+        let mut transport = one(&w);
+        transport.transport.links.push(tun(9));
+        assert_eq!(bound.audit_observed(&transport), Err(Error::TransportDrift));
+        // A DATA shape that is not the A4 baseline, including the daemon shape
+        // an operational pin would accept, is DATA drift for a plain audit.
+        for shape in [
+            {
+                let mut s = joined(&w);
+                s.routes.pop();
+                s
+            },
+            daemon_shape(&w, 9),
+        ] {
+            assert_eq!(
+                bound.audit_observed(&evidence(vec![(shape, w.clone())])),
+                Err(Error::DataDrift)
+            );
+        }
+        // The planned public identity: a foreign device key, a foreign peer
+        // endpoint or the wrong link index is drift, never an accepted audit.
+        let foreign = observed(now_unix() - 5);
+        for (shape, observed) in [
+            {
+                let mut w = foreign.clone();
+                w.device.public_key = [9; 32];
+                (joined(&w), w)
+            },
+            {
+                let mut w = foreign.clone();
+                w.device.peers[0].endpoint = "203.0.113.9:51820".parse().unwrap();
+                (joined(&w), w)
+            },
+            {
+                let mut w = foreign.clone();
+                w.device.index = 5;
+                (joined(&w), w)
+            },
+        ] {
+            assert_eq!(
+                bound.audit_observed(&evidence(vec![(shape, observed)])),
+                Err(Error::Drifted)
+            );
+        }
+    }
+
+    #[test]
+    fn public_evidence_refuses_unjoined_oversized_or_device_bearing_rows() {
+        let bound = bound();
+        let w = observed(now_unix() - 5);
+        // The join must have happened, and against this exact projection.
+        let mut unjoined = one(&w);
+        unjoined.data[0].0.wireguard = None;
+        assert_eq!(bound.audit_observed(&unjoined), Err(Error::Drifted));
+        let mut crossed = one(&w);
+        crossed.data[0].0.wireguard.as_mut().unwrap().index = 7;
+        assert_eq!(bound.audit_observed(&crossed), Err(Error::Drifted));
+        // Two DATA observations of different devices are not one observation.
+        let mut other = w.clone();
+        other.device.index = 7;
+        assert_eq!(
+            bound.audit_observed(&evidence(vec![
+                (joined(&w), w.clone()),
+                (joined(&other), other.clone()),
+            ])),
+            Err(Error::Drifted)
+        );
+        // A foreign dump is bounded before it is walked.
+        let base = data_baseline();
+        let fill: [&dyn Fn(&mut Snapshot); 4] = [
+            &|s: &mut Snapshot| s.links = vec![tun(9); MAX_EVIDENCE_ROWS + 1],
+            &|s: &mut Snapshot| {
+                s.addresses = vec![base.addresses[0].clone(); MAX_EVIDENCE_ROWS + 1]
+            },
+            &|s: &mut Snapshot| s.routes = vec![base.routes[0].clone(); MAX_EVIDENCE_ROWS + 1],
+            &|s: &mut Snapshot| s.rules = vec![base.rules[0].clone(); MAX_EVIDENCE_ROWS + 1],
+        ];
+        for mutate in fill {
+            let mut oversized = one(&w);
+            mutate(&mut oversized.data[0].0);
+            assert_eq!(bound.audit_observed(&oversized), Err(Error::Oversized));
+            let mut transport = one(&w);
+            mutate(&mut transport.transport);
+            assert_eq!(bound.audit_observed(&transport), Err(Error::Oversized));
+        }
+        // HOST and TRANSPORT are metadata-only reads. A device in either could
+        // only have come from a tainting GetDevice: it is foreign evidence.
+        let mut host = one(&w);
+        host.host = Some(joined(&w));
+        assert_eq!(bound.audit_observed(&host), Err(Error::Foreign));
+        let mut transport = one(&w);
+        transport.transport.wireguard = Some(w.device.clone());
+        assert_eq!(bound.audit_observed(&transport), Err(Error::Foreign));
+        // A report whose counters do not line up with its peers is malformed.
+        let mut counters = one(&w);
+        counters.data[0].1.counters.clear();
+        assert_eq!(bound.audit_observed(&counters), Err(Error::Malformed));
+        // No observation, more than the bound, or no usable clock anchor.
+        assert_eq!(
+            bound.audit_observed(&evidence(vec![])),
+            Err(Error::InvalidInput)
+        );
+        let mut three = one(&w);
+        three.data = vec![three.data[0].clone(); MAX_EVIDENCE_SAMPLES + 1];
+        assert_eq!(bound.audit_observed(&three), Err(Error::InvalidInput));
+        for anchor in [f64::NAN, f64::INFINITY, -1.] {
+            let mut clock = one(&w);
+            clock.observed_at = anchor;
+            assert_eq!(bound.audit_observed(&clock), Err(Error::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn observed_daemon_pin_needs_two_agreeing_samples_and_binds_the_retained_tun() {
+        let bound = bound();
+        let w = observed(now_unix() - 5);
+        let shape = daemon_shape(&w, 9);
+        let two = evidence(vec![(shape.clone(), w.clone()), (shape.clone(), w.clone())]);
+        // A single sample cannot authorize a pin: a transitional shape must not
+        // become the retained baseline.
+        assert!(matches!(
+            bound.pin_daemon_observed(&evidence(vec![(shape.clone(), w.clone())]), None),
+            Err(Error::InvalidInput)
+        ));
+        let daemon = bound.pin_daemon_observed(&two, None).unwrap();
+        assert_eq!(daemon.tun, tun(9));
+        assert_eq!(daemon.namespace, (4, 3));
+        assert_eq!(daemon.wg_index, 4);
+        // The second observation is checked against the TUN the first proposed.
+        let moved = evidence(vec![
+            (shape.clone(), w.clone()),
+            (daemon_shape(&w, 11), w.clone()),
+        ]);
+        assert!(matches!(
+            bound.pin_daemon_observed(&moved, None),
+            Err(Error::DataDrift)
+        ));
+        // The bootstrap shape carries no daemon at all.
+        assert!(matches!(
+            bound.pin_daemon_observed(
+                &evidence(vec![(joined(&w), w.clone()), (joined(&w), w.clone())]),
+                None
+            ),
+            Err(Error::DataDrift)
+        ));
+
+        // Re-audit of the pinned shape, and the retained TUN is binding.
+        assert_eq!(
+            bound
+                .audit_daemon_observed(&evidence(vec![(shape.clone(), w.clone())]), &daemon)
+                .unwrap(),
+            w
+        );
+        assert_eq!(
+            bound
+                .audit_daemon_observed(&evidence(vec![(daemon_shape(&w, 11), w.clone())]), &daemon),
+            Err(Error::DataDrift)
+        );
+        // Daemon links minted against another chain are refused outright.
+        let elsewhere = |namespace, wg_index, alias: &str| DaemonLinks {
+            namespace,
+            wg_index,
+            alias: alias.to_owned(),
+            tun: daemon.tun.clone(),
+            declaration: None,
+        };
+        for foreign in [
+            elsewhere((4, 9), daemon.wg_index, &daemon.alias),
+            elsewhere(daemon.namespace, 5, &daemon.alias),
+            elsewhere(daemon.namespace, daemon.wg_index, "other"),
+        ] {
+            assert_eq!(
+                bound.audit_daemon_observed(&evidence(vec![(shape.clone(), w.clone())]), &foreign),
+                Err(Error::NamespaceUnverified)
+            );
+        }
+    }
+
+    #[test]
+    fn observed_daemon_health_anchors_the_age_at_collection_start() {
+        let bound = bound();
+        let w = observed(now_unix() - 5);
+        let shape = daemon_shape(&w, 9);
+        let two = evidence(vec![(shape.clone(), w.clone()), (shape.clone(), w.clone())]);
+        let daemon = bound.pin_daemon_observed(&two, None).unwrap();
+        let fresh = evidence(vec![(shape, w.clone())]);
+        let (at, age) = bound.audit_daemon_observed_health(&fresh, &daemon).unwrap();
+        // The anchor is the evidence's own collection start, not a later clock
+        // read, so a slow audit can never report a fresher handshake.
+        assert_eq!(at, fresh.observed_at());
+        assert!((4.0..8.0).contains(&age), "age {age}");
+        // Outside the 180 s handshake horizon is drift, never a stale verdict.
+        let stale = observed(now_unix() - 181);
+        assert_eq!(
+            bound.audit_daemon_observed_health(
+                &evidence(vec![(daemon_shape(&stale, 9), stale.clone())]),
+                &daemon
+            ),
+            Err(Error::Drifted)
+        );
+    }
+
+    /// The private key is in the fixture reply and must never leave the child.
+    /// Its own guard is in `public.rs`; this pins that the audit family, which
+    /// is what the operational stage calls, cannot reintroduce it.
+    #[test]
+    fn audited_evidence_carries_no_key_material() {
+        let bound = bound();
+        let w = observed(now_unix() - 5);
+        let accepted = bound.audit_observed(&one(&w)).unwrap();
+        let private = crate::public::tests::PRIVATE;
+        for rendered in [
+            format!("{accepted:?}"),
+            format!("{:?}", one(&w)),
+            serde_json::to_string(&accepted).unwrap(),
+        ] {
+            assert!(!rendered.contains(&private.map(|b| b.to_string()).join(", ")));
+            assert!(!rendered.contains(&private.map(|b| b.to_string()).join(",")));
+            assert!(!rendered.contains("Private") && !rendered.contains("reshared"));
+        }
+    }
+}

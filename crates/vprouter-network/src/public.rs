@@ -432,6 +432,10 @@ pub(crate) mod tests {
         "crates/vprouter-network/src/secret_role/observer.rs",
         // WP-K: the A4/A5 activation product path.
         "crates/vprouter-network/src/guarded/activation.rs",
+        // WP-N: the socket-free public identity grammar
+        // (`Plan::check_public_wireguard`) the A5/O1/O3 audits apply to a
+        // confined observer's projection. It must never grow a device read.
+        "crates/vprouter-network/src/plan.rs",
         // WP-F (e9dd2a1): the worker engine now samples through its own
         // `WireguardObserver`; it must never regress to the tainting read.
         "crates/vprouter-worker/src/engine.rs",
@@ -446,6 +450,101 @@ pub(crate) mod tests {
             format!("device{}(", "_reply"),
         ]
     }
+
+    /// WP-N guard. The in-process WireGuard provisioning calls. None of them
+    /// is an observation, so the needles above miss them, yet each one ends at
+    /// `native.rs` `configuration` -> `checked_wireguard` -> `device_reply`,
+    /// which marks ingress BEFORE the request. Their CALLER is therefore
+    /// tainted for life: it can never adopt an `ObservedData`
+    /// (`WireguardObserver::adopt` refuses a parent that is not `pristine()`)
+    /// and can never fork a confined role again
+    /// (`vprouter_native_role::linux::preflight`). A secret-free audit is
+    /// impossible in such a process, so this inventory records exactly which
+    /// files provision in their own process and why that is allowed there.
+    fn provisioning_needles() -> [String; 3] {
+        [
+            format!("create_wireguard{}_down", ""),
+            format!("move_wireguard{}_down", ""),
+            format!("checked{}_wireguard(", ""),
+        ]
+    }
+    const CREATE: usize = 0;
+    const MOVE: usize = 1;
+    const CHECK: usize = 2;
+    /// `native.rs` defines all three; its own internal calls are part of the
+    /// definition.
+    const DEFINITION: &str = "native.rs: the definition and its internal calls";
+    /// Inside a `ConfinedWireguard` role body (`run_provision`, `run_move`,
+    /// `run_query`: diverging, one job, then the child dies). This is the
+    /// product chain: the key work and the GetDevice happen in a child that
+    /// never forks anything, and the parent receives only a public receipt.
+    const ROLE_CHILD: &str = "confined role child: diverges, dies before any fork";
+    /// A lab component that provisions WireGuard from a parsed private
+    /// `Profile` in its own process (`GuardTransport::activate`). Correct for
+    /// what it is - a component lab, callers only in `transport_lab.rs` - but
+    /// it means that process can never run a secret-free audit, so its
+    /// structural audits cannot be moved onto `ObservedData` without moving
+    /// its WireGuard birth into the confined role first.
+    const TAINTED_PARENT: &str = "provisions in its own process: tainted parent, lab only";
+    const PROVISIONING: &[(&str, usize, usize, &str)] = &[
+        (
+            "crates/vprouter-launch/src/transport.rs",
+            CREATE,
+            1,
+            TAINTED_PARENT,
+        ),
+        (
+            "crates/vprouter-launch/src/transport.rs",
+            MOVE,
+            1,
+            TAINTED_PARENT,
+        ),
+        ("crates/vprouter-network/src/lab.rs", CREATE, 2, TEST_ONLY),
+        ("crates/vprouter-network/src/lab.rs", MOVE, 1, TEST_ONLY),
+        (
+            "crates/vprouter-network/src/native.rs",
+            CREATE,
+            7,
+            DEFINITION,
+        ),
+        ("crates/vprouter-network/src/native.rs", MOVE, 2, DEFINITION),
+        (
+            "crates/vprouter-network/src/native.rs",
+            CHECK,
+            2,
+            DEFINITION,
+        ),
+        (
+            "crates/vprouter-network/src/secret_role.rs",
+            CHECK,
+            1,
+            ROLE_CHILD,
+        ),
+        (
+            "crates/vprouter-network/src/secret_role/movement.rs",
+            MOVE,
+            1,
+            ROLE_CHILD,
+        ),
+        (
+            "crates/vprouter-network/src/secret_role/movement.rs",
+            CHECK,
+            1,
+            ROLE_CHILD,
+        ),
+        (
+            "crates/vprouter-network/src/secret_role/provision.rs",
+            CREATE,
+            2,
+            ROLE_CHILD,
+        ),
+        (
+            "crates/vprouter-network/src/secret_role/provision.rs",
+            CHECK,
+            1,
+            ROLE_CHILD,
+        ),
+    ];
 
     fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("readable crate tree") {
@@ -474,10 +573,12 @@ pub(crate) mod tests {
             .expect("workspace root above crates/<crate>")
             .to_owned();
         let [call, definition, gate, primitive] = needles();
+        let provisioning = provisioning_needles();
         let mut files = Vec::new();
         rust_sources(&root.join("crates"), &mut files);
         assert!(files.len() > 50, "crate tree not found: {files:?}");
         let mut found: Vec<(String, String)> = Vec::new();
+        let mut provisioned: Vec<(String, usize, usize)> = Vec::new();
         let mut definitions = 0;
         let mut ingress = Vec::new();
         for file in &files {
@@ -491,6 +592,12 @@ pub(crate) mod tests {
             if name.starts_with("crates/vprouter-network/") {
                 for _ in 0..text.matches(gate.as_str()).count() {
                     ingress.push(name.clone());
+                }
+            }
+            for (which, needle) in provisioning.iter().enumerate() {
+                let count = text.matches(needle.as_str()).count();
+                if count > 0 {
+                    provisioned.push((name.clone(), which, count));
                 }
             }
             let mut rest = text.as_str();
@@ -525,6 +632,12 @@ pub(crate) mod tests {
                     .expect("readable source")
                     .contains(primitive.as_str()),
                 "{name} must not reach the raw device reply"
+            );
+            // A secret-free path may not provision either: one such call and
+            // every later sample in that process refuses.
+            assert!(
+                !provisioned.iter().any(|(f, _, _)| f == name),
+                "{name} must never provision WireGuard in its own process"
             );
         }
         for (name, who) in &found {
@@ -561,6 +674,54 @@ pub(crate) mod tests {
         assert!(
             pending.is_empty(),
             "unexpected A5 migration rows: {pending:?}"
+        );
+        // WP-N: the same two-way inventory over in-process provisioning.
+        for (name, which, count) in &provisioned {
+            let row = PROVISIONING
+                .iter()
+                .find(|(f, w, _, _)| f == name && w == which)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "undeclared in-process WG provisioning: {name} uses `{}`",
+                        provisioning[*which]
+                    )
+                });
+            assert_eq!(
+                *count, row.2,
+                "{name} drifted from its declared `{}` count",
+                provisioning[*which]
+            );
+        }
+        for (name, which, count, class) in PROVISIONING {
+            assert!(
+                provisioned
+                    .iter()
+                    .any(|(f, w, c)| f == name && w == which && c == count),
+                "declared provisioning {name} `{}` is gone or changed",
+                provisioning[*which]
+            );
+            assert!(
+                *class == DEFINITION
+                    || *class == ROLE_CHILD
+                    || *class == TEST_ONLY
+                    || *class == TAINTED_PARENT,
+                "unknown provisioning class"
+            );
+        }
+        // The product chain provisions ONLY inside the confined role, and the
+        // one tainted parent left is the component lab.
+        let parents: Vec<_> = PROVISIONING
+            .iter()
+            .filter(|(_, _, _, class)| *class == TAINTED_PARENT)
+            .map(|(f, _, _, _)| *f)
+            .collect();
+        assert_eq!(
+            parents,
+            [
+                "crates/vprouter-launch/src/transport.rs",
+                "crates/vprouter-launch/src/transport.rs"
+            ],
+            "a new process provisions WireGuard in its own parent"
         );
     }
 }

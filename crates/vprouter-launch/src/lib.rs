@@ -22,6 +22,12 @@ mod execution;
 pub mod execution_lab;
 #[allow(dead_code)]
 mod expiry;
+// Wave 2.5 owner/guard seam: `guard_link` is frozen by the integrator,
+// `guard_lifecycle` is the guard body (WP-M), called by the owner (WP-L).
+#[allow(dead_code)]
+mod guard_lifecycle;
+#[allow(dead_code)]
+mod guard_link;
 #[allow(dead_code)]
 mod handoff;
 #[allow(dead_code)]

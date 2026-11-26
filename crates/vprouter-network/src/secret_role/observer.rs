@@ -639,14 +639,18 @@ impl Drop for PendingWireguardObservation<'_> {
             self.observer
                 .poisoned
                 .get_or_insert(s.failure.unwrap_or(Error::Interrupted));
-            RETAINED.with(|r| {
-                r.borrow_mut().push(Abandoned {
-                    creator: s.creator,
-                    _network: s.network,
-                    child: s.child.take(),
-                    _completed: s.completed.take(),
-                })
+            let mut held = Some(Abandoned {
+                creator: s.creator,
+                _network: s.network,
+                child: s.child.take(),
+                _completed: s.completed.take(),
             });
+            // `try_with`, because a destructor that runs at thread teardown may
+            // find this list already gone. Then the resources are leaked
+            // outright, which is the same outcome as retaining them and never
+            // the one a panic in a destructor would give: an abort.
+            let _ = RETAINED.try_with(|r| r.borrow_mut().extend(held.take()));
+            std::mem::forget(held);
         }
     }
 }

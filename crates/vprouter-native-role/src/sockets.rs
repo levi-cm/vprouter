@@ -497,7 +497,11 @@ pub struct SocketCompletion {
 fn retain(mut n: Guarded) {
     if n.creator == std::process::id() {
         n.cancel(Error::Interrupted);
-        RETAINED.with(|r| r.borrow_mut().push(n));
+        // A teardown that has already dropped this list leaks the resources
+        // instead of panicking in a destructor; see `wireguard::retain`.
+        let mut held = Some(n);
+        let _ = RETAINED.try_with(|r| r.borrow_mut().extend(held.take()));
+        std::mem::forget(held);
     }
 }
 impl Drop for SocketChild {

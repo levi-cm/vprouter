@@ -1169,7 +1169,11 @@ pub(crate) fn add_capacity() {
     LIVE.with(|live| live.set((std::process::id(), live_count() + 1)));
 }
 pub(crate) fn remove_capacity() {
-    LIVE.with(|live| {
+    // `try_with`, because this runs from destructors: at thread teardown the
+    // charge is being released by the same teardown that already dropped this
+    // thread local, and a panic there aborts the process instead of letting
+    // the retained descriptors simply leak, which is the safe outcome.
+    let _ = LIVE.try_with(|live| {
         live.set((
             std::process::id(),
             live_count()
@@ -1294,9 +1298,20 @@ impl Drop for WireguardChild {
                 return;
             }
             n.cancel(Error::Interrupted);
-            RETAINED.with(|r| r.borrow_mut().push(n));
+            retain(n);
         }
     }
+}
+/// Retain an unaccepted child's resources for the life of the process.
+///
+/// If this thread's retention list is already gone, the process is tearing
+/// down and the resources are leaked outright instead: nothing a child may
+/// still be using is ever closed, and a panic in a destructor at teardown
+/// would abort rather than leak.
+fn retain(n: Guarded) {
+    let mut held = Some(n);
+    let _ = RETAINED.try_with(|r| r.borrow_mut().extend(held.take()));
+    std::mem::forget(held);
 }
 impl WireguardChild {
     fn get(&self) -> Result<&Native> {

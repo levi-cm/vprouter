@@ -43,11 +43,16 @@ pub(crate) struct Unavailable(pub(crate) Seam);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Seam {
-    /// Host-scope quarantine install + readback (no product producer).
+    /// Host-scope quarantine install + readback. No product producer:
+    /// `vprouter_netfilter::Policy::new` needs the gateway endpoint and WAN,
+    /// which do not exist before the container (WP-L report request).
     HostQuarantine,
-    /// Durable journal replay outside the lab-built `JournalServer`.
+    /// Durable journal replay into [`reconcile`]. `owned::JournalServer` is
+    /// only built per `PlannedAttempt`; no pre-container reader exists.
     JournalReplay,
-    /// `PendingOwner` guard fork + three expiry executors from product inputs.
+    /// `PendingOwner::fork_product` + three expiry executors. Wired in
+    /// `owner.rs`/[`guard`], but its `PlannedAttempt`, `JournalServer` and
+    /// executor policies need a running container's `LaunchSpec`.
     GuardExecutors,
     /// docker_lifecycle create-or-start + `StagingProducer` + spine.
     Lifecycle,
@@ -69,7 +74,9 @@ pub(crate) enum Seam {
     Container,
     /// Journal terminal record.
     JournalTerminal,
-    /// WP-A `runit::{check, finish}` are private to `supervision::runit`.
+    /// runit supervision not proven. `check`/`finish` now call WP-A's
+    /// `supervision::runit` verifiers; this remains the typed reason when the
+    /// supervised stamp cannot be produced or read.
     RunitVerifier,
     /// systemd `finish`: host quarantine/veth/journal readers.
     StopVerifier,

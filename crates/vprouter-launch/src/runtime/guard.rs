@@ -1,6 +1,6 @@
 //! The owner's handle on its forked product guard (P55 §3.3 step 7).
 //!
-//! The guard is forked by `owner::fork_product_guard` (the guard closure is
+//! The guard is forked by `owner::PendingOwner::fork_product` (its closure is
 //! exactly `guard_lifecycle::run(owner, owner, GuardStart::new(digest))`) and
 //! is then driven one nonblocking turn per owner tick through [`Slot`]. The
 //! owner never interprets the guard's work beyond the frozen

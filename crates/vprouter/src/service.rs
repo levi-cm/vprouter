@@ -205,8 +205,11 @@ fn refusal_detail(refusal: Refusal) -> &'static str {
         Refusal::UnsupportedProtocol => {
             "the owner speaks a different control protocol; CLI and owner are not the same release"
         }
-        Refusal::MalformedRequest | Refusal::OversizeRequest => {
+        Refusal::MalformedRequest => {
             "the owner rejected the request frame; CLI and owner are not the same release"
+        }
+        Refusal::OversizeRequest => {
+            "the request frame exceeded the owner's fixed size limit; CLI and owner are not the same release"
         }
         Refusal::MissingAuthKey => "no auth-key descriptor reached the owner",
         Refusal::UnexpectedDescriptor => "a descriptor was passed with a request that takes none",

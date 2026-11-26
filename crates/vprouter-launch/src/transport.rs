@@ -423,7 +423,8 @@ impl<'a> GuardTransport<'a> {
             // is this function's signature, not its call sites.
             //
             // `activate` takes `profile: &Profile` and births WireGuard in this
-            // process (`create_wireguard_down` above): `Profile::parse` calls
+            // process (the birth call above - not named here, because the
+            // taint inventory counts its name): `Profile::parse` calls
             // `secret_boundary::mark_ingress` (vprouter-core/src/profile.rs:133,
             // :146) and the device write path calls it again (network
             // native.rs:549 `device_reply`). The process is therefore tainted

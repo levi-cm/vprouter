@@ -1,4 +1,4 @@
-# Owner runtime (`vprouter-owner`, WP-H)
+# Owner runtime (`vprouter-owner`, WP-H, WP-L)
 
 `vprouter-owner` is the per-deployment owner process. It runs under systemd
 (`Type=notify`, `WatchdogSec=90`) or runit (`run` / `finish` / `check`
@@ -10,6 +10,16 @@ product owner admits the host, then publishes `BLOCKED guard_unavailable`
 (host quarantine has no product producer). It stays up, keeps the watchdog
 fed, serves `control.sock`, and re-probes on a bounded backoff. It never sends
 `READY=1` and never claims containment it has not read back.
+
+WP-L wired the owner side of the owner/guard seam (`guard_link.rs`, frozen):
+the product guard fork (`owner::PendingOwner::fork_product`), the owner's
+guard slot (`runtime/guard.rs`), the `GuardProgress` → status mapping, the
+enrollment hand-off, the guard stop step, the readiness bound, and the WP-A
+runit `check`/`finish` verifiers. The guard slot stays **empty in product**:
+`PendingOwner::fork` needs a `PlannedAttempt` and an owned `JournalServer`,
+and the expiry executors need the attachment netns and policies. All of
+these come from a running gateway container's `LaunchSpec`, so steps 5–7
+remain typed `Unavailable` and the owner does not reach SUPERVISED.
 
 ## Invariants
 
@@ -81,9 +91,14 @@ socket.
 5. Host quarantine install + readback. *Seam `HostQuarantine`: unavailable.*
 6. Journal replay, then the pure reconciliation (below). *Seam
    `JournalReplay`: unavailable.*
-7. `PendingOwner` guard + three expiry executors. *Seam `GuardExecutors`.*
+7. `PendingOwner::fork_product` guard + three expiry executors. The guard
+   closure is exactly
+   `|owner| guard_lifecycle::run(owner, owner, GuardStart::new(digest))`.
+   *Seam `GuardExecutors`: its inputs need a container `LaunchSpec`.*
 8. Attest `SupervisedContained`, then `READY=1` (systemd) or the runit
-   supervised stamp. This happens only after step 5 was read back.
+   supervised stamp. This happens only after steps 5 and 7 were read back.
+   A guard that is `Blocked` (for example at `enrollment_required`) is still
+   a ready service: the document says SUPERVISED with the typed reason.
 9. Lifecycle driver (`lifecycle.rs`): container create-or-start, then
    `StagingProducer`, bootstrap spine, `PendingActivation`, and finally the
    WP-F seam `lifecycle::activate`. Any `Unavailable` keeps the owner
@@ -95,8 +110,49 @@ The main loop ticks every 250 ms. Each tick does the following:
 - checks for TERM;
 - runs the admission re-probe when due;
 - runs `advance()`, which publishes and sends a `STATUS=` line on change;
+- checks the readiness bound (below);
+- services the guard slot, if any, and folds its progress into the
+  published condition;
 - serves up to 4 pending `control.sock` connections;
 - feeds the watchdog on its cadence.
+
+### Readiness bound
+
+Once admission says `Admitted`, the owner must reach SUPERVISED within
+`READINESS_BOUND` = 60 s (`manager.rs`), or it exits 1 so the manager restarts
+it. The bound is shorter than the 90 s watchdog, so a stuck start is the
+owner's own non-zero exit, never a hang or a watchdog kill. An admission
+refusal is not a start attempt: the owner stays BLOCKED with the host reason
+and re-probes. Time-to-SUPERVISED is measured from admission
+(`Readiness::admitted_at`); no product run reaches SUPERVISED yet, so there
+is no measurement.
+
+### Guard slot (`guard.rs`, `owner.rs`)
+
+The owner drives its guard through `guard::Slot`, one nonblocking service
+turn per tick. The product implementation `guard::Forked` wraps the released
+`owner::ExternalOwner` and its `JournalServer`. The guard's side of the frozen
+link is `impl OwnerLink for GuardOwner` over the gate channel:
+- `report(progress)` is one acknowledged exchange (`Operation::Report`);
+- `next_request()` is one `Operation::Take`, answered with nothing, `Stop`,
+  or `Enroll{exit}` plus exactly one descriptor (SCM_RIGHTS);
+- the owner queues at most 4 requests (`MAX_GUARD_REQUESTS`).
+
+`GuardProgress` maps onto the document by `status::guard_condition`:
+
+| guard progress           | attested | condition                         |
+|--------------------------|----------|-----------------------------------|
+| `Failed`                 | *        | FAILED `guard_unavailable`        |
+| `Running{Stopping}`      | *        | STOPPING                          |
+| `Running{..}`            | yes      | SUPERVISED                        |
+| `Running{..}`            | no       | STARTING                          |
+| `Blocked{reason}`        | yes      | SUPERVISED, BLOCKED `reason`      |
+| `Blocked{reason}`        | no       | BLOCKED `reason`                  |
+
+Reader-side codes, `exit_disabled` and `stopping` are narrowed to
+`guard_unavailable`. A `Failed` report, guard death, missed heartbeat or
+channel loss is terminal: the expiry executors fire, the owner publishes
+FAILED, runs the stop sequence and exits 1 (P55 §2.4).
 
 ### Watchdog gating (`watchdog.rs`)
 
@@ -144,7 +200,7 @@ can still read the refusal.
 |-------------------------|-----------------------------------------------------------------------------------------|
 | `Status`                | `Status{document}` (the last published document), else `StatusUnavailable`              |
 | `Probe`                 | `Refused{ProbeUnavailable}` (`Stopping` after the latch)                                 |
-| `Enroll{exit}` + 1 FD   | `UnknownExit` / `ExitDisabled` / `UnsafeAuthKey`, or the FD goes to WP-G `control::enroll`. Today that returns `Err(Unavailable)` → `Refused{Internal}` |
+| `Enroll{exit}` + 1 FD   | `UnknownExit` / `ExitDisabled` / `UnsafeAuthKey`; else, with a live guard, the FD is queued **unread** as `GuardRequest::Enroll` and crosses to the guard by SCM_RIGHTS (`pristine()` stays true). With no guard, or a guard that refuses, it goes to `control::enroll` / is closed unread → `Refused{Internal}` |
 | non-root peer           | `PeerNotRoot` (nothing read)                                                             |
 | bad protocol / garbage  | `UnsupportedProtocol` / `MalformedRequest`                                              |
 | FD mismatch             | `MissingAuthKey` / `UnexpectedDescriptor`                                               |
@@ -152,14 +208,18 @@ can still read the refusal.
 ## Stop sequence (`stop.rs`, on TERM)
 
 1. Latch (`control.sock` answers `Stopping`).
-2. LocalAPI withdraw.
-3. Three-scope Offline + readback.
-4. Monitor stop.
-5. `Executors::finish_terminal`.
-6. tailscaled stop.
-7. Container stop.
-8. Journal terminal.
-9. `STOPPING=1` (runit: the Stopping stamp), then exit 0.
+2. Guard stop: `GuardRequest::Stop`, then a bounded wait
+   (`guard::STOP_WAIT` = 15 s) for `Running{Stopping}` or guard exit. No
+   guard: `not_started`. No acknowledgement within the bound: `failed`.
+3. LocalAPI withdraw.
+4. Three-scope Offline + readback.
+5. Monitor stop.
+6. `Executors::finish_terminal` (the guard slot's; `not_tested{executors}`
+   because `ExternalOwner` keeps its executors private).
+7. tailscaled stop.
+8. Container stop.
+9. Journal terminal.
+10. `STOPPING=1` (runit: the Stopping stamp), then exit 0.
 
 Host quarantine is retained. A step the lifecycle never reached is
 `not_started`. A step without a product producer is `not_tested{seam}`. A
@@ -168,11 +228,17 @@ steps still run after a failure.
 
 `check` and `finish` are read-only verifiers:
 - `check` (systemd) succeeds only for a fresh, supervised `status.json` of
-  this boot and deployment. `check` (runit) always exits 1, because WP-A's
-  `runit::check` is private (seam `RunitVerifier`).
-- `finish` cannot verify stop quarantine yet (seam `StopVerifier`). It
-  rewrites the last document as `FAILED stop_quarantine_unverified` and exits
-  1.
+  this boot and deployment. `check` (runit) calls WP-A
+  `runit::check(RunitPaths::product(digest))`: exit 0 only if the current
+  invocation stamped `supervised` less than 45 s ago and its owner still
+  lives in the owner leaf. Any refusal is printed and exits 1.
+- `finish` (runit) first runs WP-A `runit::finish` with the parsed runsv exit
+  pair: it stamps `stopped`, kills, drains and removes the owner and watchdog
+  leaves (never a role scope), and returns the restart delay. A malformed
+  pair touches nothing.
+- `finish` (both managers) cannot verify stop quarantine yet (seam
+  `StopVerifier`). It rewrites the last document as
+  `FAILED stop_quarantine_unverified`, sleeps the runit delay, and exits 1.
 
 ## Status reasons (frozen WP-I set; nothing invented)
 
@@ -197,27 +263,41 @@ nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test owner_run
 ```
 
 `owner_runtime_lab` is a `harness = false` single-threaded runner. libtest's
-thread would fail the fork gate. It runs 12 unprivileged fork scenarios:
+thread would fail the fork gate. It runs 17 unprivileged fork scenarios:
 - admission verdicts: admitted, each refusal, panic, and wedged-then-killed;
 - `NetAdminOnly` confinement;
 - reaping on drop;
-- `pristine()` after every scenario.
+- `pristine()` after every scenario;
+- WP-L, each with a real forked guard over the real `GuardOwner` wire:
+  - lab admission (`Probe::start_with`) then product start: BLOCKED at host
+    quarantine, never supervised, and the readiness bound trips;
+  - WP-M's current `guard_lifecycle::run` body: it reports
+    `Blocked{Container, guard_unavailable}` (attested: SUPERVISED/BLOCKED),
+    then returns `LaunchUnavailable` (guard death: FAILED);
+  - enrollment: the descriptor reaches the guard with the same dev/ino at
+    offset 0, the owner stays `pristine()`, a dead guard refuses it;
+  - TERM: guard stop is acknowledged by `Running{Stopping}` (not by exit),
+    the ten steps run in order, quarantine is retained, exit 0;
+  - kill -9 of a serving guard: death seen on the next service turn, the
+    feed stops, the document is FAILED and not supervised.
 
-Like every `#[path = "../lib.rs"]` lab in this crate, it currently fails to
-compile until `evidence.rs` stops using `crate::` paths.
+The lab needs no privileges and touches no netns, cgroup, docker or runit
+state.
 
 ## NOT_TESTED
 
 - Every seam in `runtime.rs::Seam`:
   - host quarantine;
   - journal replay;
-  - guard + executors;
+  - guard + executors from product inputs (the fork, link, slot, stop and
+    enrollment are lab-tested over a real fork; expiry executors firing on
+    guard death are not);
   - lifecycle;
   - WP-F activation;
   - WP-G enrollment;
   - the seven stop steps 2–8;
-  - runit check;
-  - systemd finish verifier.
+  - systemd finish verifier / stop-quarantine verification.
+- SUPERVISED for real, and therefore time-to-SUPERVISED.
 - A privileged runit run of `vprouter-owner`. It is skipped because the
   product service path `/etc/sv/vprouter-v2-owner-<digest>` fails WP-A
   provenance under a `vprouter-v2-test-*` name, and because the run would

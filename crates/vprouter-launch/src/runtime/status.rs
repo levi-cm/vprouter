@@ -44,6 +44,9 @@ pub(crate) enum Blocked {
     Ambiguous,
     Seam(Seam),
     ImagePin,
+    /// The guard reported `GuardProgress::Blocked`; always a producer-side
+    /// code (see [`guard_condition`]).
+    Guard(StatusReason),
 }
 impl Blocked {
     pub(crate) fn reason(self) -> StatusReason {
@@ -60,6 +63,7 @@ impl Blocked {
             Self::Host(_) | Self::AdmissionUnknown => StatusReason::UnsupportedPlatform,
             Self::Ambiguous => StatusReason::AmbiguousResources,
             Self::ImagePin => StatusReason::ImagePinMismatch,
+            Self::Guard(reason) => reason,
             Self::Seam(seam) => match seam {
                 Seam::Activation => StatusReason::ActivationPending,
                 Seam::Enrollment => StatusReason::EnrollmentRequired,
@@ -83,6 +87,72 @@ impl Blocked {
 impl Unavailable {
     pub(crate) fn blocked(self) -> Blocked {
         Blocked::Seam(self.0)
+    }
+}
+
+/// Fold the guard's latest `GuardProgress` into the owner condition.
+///
+/// `attested` is whether `SupervisedContained` was attested in this
+/// invocation (quarantine read back, executors armed). Before that the guard's
+/// progress can never make the owner supervised.
+///
+/// - `Running{Stopping}`: the guard is tearing down → `Stopping`.
+/// - `Running{_}`: the lifecycle is advancing → `Supervised(None)`
+///   (never READY: the owner has no exit observation producer).
+/// - `Blocked{reason}`: the guard waits (e.g. `enrollment_required`); the
+///   service stays supervised with that typed reason. A reader-side or
+///   `stopping` code from the guard is not a producer statement and is
+///   narrowed to `guard_unavailable`.
+/// - `Failed{_}`: P55 §2.4 guard death; the owner terminates → `Failed`.
+pub(crate) fn guard_condition(
+    progress: super::super::guard_link::GuardProgress,
+    attested: bool,
+) -> Condition {
+    use super::super::guard_link::{GuardProgress, GuardStep};
+    match progress {
+        GuardProgress::Failed { .. } => Condition::Failed(StatusReason::GuardUnavailable),
+        GuardProgress::Running {
+            step: GuardStep::Stopping,
+        } => Condition::Stopping,
+        GuardProgress::Running { .. } if attested => Condition::Supervised(None),
+        GuardProgress::Running { .. } => Condition::Starting,
+        GuardProgress::Blocked { reason, .. } => {
+            let blocked = Blocked::Guard(guard_reason(reason));
+            if attested {
+                Condition::Supervised(Some(blocked))
+            } else {
+                Condition::Blocked(blocked)
+            }
+        }
+    }
+}
+/// Only producer-side, non-terminal codes may come from the guard.
+fn guard_reason(reason: StatusReason) -> StatusReason {
+    use StatusReason::*;
+    match reason {
+        EnrollmentRequired
+        | AmbiguousResources
+        | StopQuarantineUnverified
+        | HostFirewallLegacyUnsupported
+        | HostIpv4ForwardingDisabled
+        | UnsupportedPlatform
+        | SupervisionUnverified
+        | ActivationPending
+        | GuardUnavailable
+        | ProviderUnverified
+        | HandshakeIncomplete
+        | PolicyUnapproved
+        | ImagePinMismatch => reason,
+        ExitDisabled
+        | Stopping
+        | OwnerNotRunning
+        | StatusUnavailable
+        | StatusMalformed
+        | StatusStale
+        | StatusBootMismatch
+        | StatusForeignDeployment
+        | ControlUnavailable
+        | ControlRefused => GuardUnavailable,
     }
 }
 
@@ -335,6 +405,105 @@ pub(crate) mod tests {
         ];
         for (seam, reason) in expect {
             assert_eq!(Blocked::Seam(seam).reason(), reason);
+        }
+    }
+
+    #[test]
+    fn guard_progress_maps_to_a_phase_and_a_typed_reason() {
+        use super::super::super::guard_link::{GuardProgress, GuardStep};
+        let rows = exit_rows(&config());
+        let blocked = |reason| GuardProgress::Blocked {
+            step: GuardStep::Operation,
+            reason,
+        };
+        let cases = [
+            (
+                GuardProgress::Running {
+                    step: GuardStep::Container,
+                },
+                true,
+                Phase::Supervised,
+                None,
+                true,
+            ),
+            (
+                GuardProgress::Running {
+                    step: GuardStep::Container,
+                },
+                false,
+                Phase::Starting,
+                None,
+                false,
+            ),
+            (
+                GuardProgress::Running {
+                    step: GuardStep::Stopping,
+                },
+                true,
+                Phase::Stopping,
+                Some(StatusReason::Stopping),
+                false,
+            ),
+            // Enrollment wait: still a supervised (READY=1) service.
+            (
+                blocked(StatusReason::EnrollmentRequired),
+                true,
+                Phase::Blocked,
+                Some(StatusReason::EnrollmentRequired),
+                true,
+            ),
+            (
+                blocked(StatusReason::EnrollmentRequired),
+                false,
+                Phase::Blocked,
+                Some(StatusReason::EnrollmentRequired),
+                false,
+            ),
+            // The WP-M stub.
+            (
+                GuardProgress::Blocked {
+                    step: GuardStep::Container,
+                    reason: StatusReason::GuardUnavailable,
+                },
+                true,
+                Phase::Blocked,
+                Some(StatusReason::GuardUnavailable),
+                true,
+            ),
+            // A reader-side code is never re-published.
+            (
+                blocked(StatusReason::StatusStale),
+                true,
+                Phase::Blocked,
+                Some(StatusReason::GuardUnavailable),
+                true,
+            ),
+            (
+                blocked(StatusReason::Stopping),
+                true,
+                Phase::Blocked,
+                Some(StatusReason::GuardUnavailable),
+                true,
+            ),
+            // Guard death.
+            (
+                GuardProgress::Failed {
+                    step: GuardStep::Serving,
+                },
+                true,
+                Phase::Failed,
+                Some(StatusReason::GuardUnavailable),
+                false,
+            ),
+        ];
+        for (progress, attested, phase, reason, supervised) in cases {
+            let condition = guard_condition(progress, attested);
+            let doc = document(&identity(), &rows, condition, CLOCK).unwrap();
+            assert_eq!(
+                (doc.phase, doc.reason, doc.supervised),
+                (phase, reason, supervised),
+                "{progress:?} attested={attested}"
+            );
         }
     }
 }

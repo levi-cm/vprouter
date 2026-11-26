@@ -18,12 +18,27 @@
 //! have no product producer today and report `Unavailable`, so the product
 //! owner publishes BLOCKED (`guard_unavailable`), stays up, keeps feeding its
 //! watchdog and re-probes admission on [`super::admission::Backoff`].
-use super::super::supervision::{Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain};
+//!
+//! Readiness is bounded: once admission said `Admitted`, the owner must reach
+//! SUPERVISED within [`READINESS_BOUND`] or it exits non-zero (the manager
+//! restarts it); it never sits admitted-but-unsupervised. An admission
+//! refusal is not a start attempt: the owner stays up, BLOCKED with the typed
+//! host reason, and re-probes.
+//!
+//! Once step 7 produced a guard ([`super::guard::Slot`]), every tick services
+//! it, folds its `GuardProgress` into the published condition
+//! ([`status::guard_condition`]), gates the watchdog feed on it, forwards
+//! `control.sock` enrollments to it unread, and a guard `Failed` report or
+//! death takes the P55 §2.4 guard-death path (FAILED, stop, exit 1).
+use super::super::supervision::{
+    Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain, RunitPaths, runit,
+};
 use super::super::{Error, Result};
 use super::admission::{Backoff, Probe, Verdict};
 use super::argv::{Argv, FinishArgs};
 use super::control::{self, Listener, PeerPolicy};
 use super::dir::RuntimeDir;
+use super::guard::{self, Slot};
 use super::lifecycle;
 use super::reconcile::{self, Outcome};
 use super::status::{self, Blocked, Clock, Condition, Identity};
@@ -37,6 +52,33 @@ use vprouter_core::status_document::{ExitStatus, ManagerName, StatusDocument, St
 /// Operator public configuration (schema 2). Profiles are never opened.
 pub(crate) const CONFIG: &str = "/etc/vprouter/v2/config.json";
 const TICK: Duration = Duration::from_millis(250);
+/// Admitted → SUPERVISED bound. Shorter than the 90 s manager watchdog so the
+/// owner's own non-zero exit, not a watchdog kill, reports a stuck start.
+pub(crate) const READINESS_BOUND: Duration = Duration::from_secs(60);
+
+/// The readiness bound as a pure state machine over verdict times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Readiness {
+    admitted_at: Option<Instant>,
+    supervised: bool,
+}
+impl Readiness {
+    /// Record one settled start attempt.
+    pub(crate) fn settled(&mut self, verdict: Verdict, settled: Settled, now: Instant) {
+        if matches!(settled, Settled::Supervised(_)) {
+            self.supervised = true;
+        } else if verdict == Verdict::Admitted && self.admitted_at.is_none() {
+            self.admitted_at = Some(now);
+        }
+    }
+    /// True once admitted for at least `bound` without reaching SUPERVISED.
+    pub(crate) fn overdue(&self, now: Instant, bound: Duration) -> bool {
+        !self.supervised
+            && self
+                .admitted_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= bound)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure start order (steps 5-9).
@@ -207,6 +249,10 @@ struct Owner {
     condition: Condition,
     document: Option<StatusDocument>,
     stopping: bool,
+    /// Step 7's guard, once forked. Empty in the product owner today.
+    guard: Option<Box<dyn Slot>>,
+    /// `SupervisedContained` was attested in this invocation.
+    attested: bool,
 }
 impl Owner {
     fn publish(&mut self, condition: Condition) -> Result<()> {
@@ -232,7 +278,11 @@ impl control::Context for Owner {
         self.stopping
     }
     fn enroll(&mut self, exit: &str, key: OwnedFd) -> std::result::Result<(), Unavailable> {
-        control::enroll(exit, key)
+        guard::enroll(
+            self.guard.as_deref_mut().map(|g| g as &mut dyn Slot),
+            exit,
+            key,
+        )
     }
 }
 
@@ -355,6 +405,8 @@ pub(super) fn run(argv: &Argv) -> i32 {
         condition: Condition::Starting,
         document: None,
         stopping: false,
+        guard: None,
+        attested: false,
     };
     if let Err(e) = owner.publish(Condition::Starting) {
         return fail("publish", e);
@@ -369,6 +421,8 @@ pub(super) fn run(argv: &Argv) -> i32 {
     let mut probe: Option<Probe> = None;
     let mut next_probe = Instant::now();
     let mut lifecycle_started = false;
+    let mut readiness = Readiness::default();
+    let mut guard_failed = false;
     loop {
         let now = Instant::now();
         // Runit: the watchdog's death is fatal.
@@ -380,6 +434,42 @@ pub(super) fn run(argv: &Argv) -> i32 {
         }
         if signals.stop_requested().unwrap_or(true) {
             break;
+        }
+        if readiness.overdue(now, READINESS_BOUND) {
+            eprintln!(
+                "vprouter-owner: not supervised {}s after admission: {}",
+                READINESS_BOUND.as_secs(),
+                status_line(owner.condition)
+            );
+            return 1;
+        }
+        // The guard: one service turn, then its progress is the condition.
+        if let Some(slot) = owner.guard.as_mut() {
+            let condition = match slot.service() {
+                Some(_) => status::guard_condition(
+                    super::super::guard_link::GuardProgress::Failed {
+                        step: slot
+                            .progress()
+                            .map_or(super::super::guard_link::GuardStep::Container, guard_step),
+                    },
+                    owner.attested,
+                ),
+                None => slot.progress().map_or(owner.condition, |p| {
+                    status::guard_condition(p, owner.attested)
+                }),
+            };
+            if condition != owner.condition {
+                let _ = notify.send(Notification::Status(&status_line(condition)));
+                if let Err(e) = owner.publish(condition) {
+                    return fail("publish", e);
+                }
+            }
+            if matches!(condition, Condition::Failed(_)) {
+                // P55 §2.4 guard death: the executors already fired inside
+                // the slot; terminalize through the stop sequence, exit 1.
+                guard_failed = true;
+                break;
+            }
         }
         // Step 4 and onwards: one admission probe at a time.
         if probe.is_none()
@@ -398,7 +488,9 @@ pub(super) fn run(argv: &Argv) -> i32 {
         if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
             probe = None;
             let settled = advance(verdict, &mut ProductStart);
+            readiness.settled(verdict, settled, now);
             lifecycle_started |= matches!(settled, Settled::Supervised(_));
+            owner.attested |= matches!(settled, Settled::Supervised(_));
             match settled {
                 Settled::Waiting => next_probe = now + Duration::from_secs(5),
                 Settled::Supervised(_) => backoff.reset(),
@@ -417,8 +509,12 @@ pub(super) fn run(argv: &Argv) -> i32 {
         }
         listener.serve_pending(PeerPolicy::Root, &mut owner);
         cadence.progress(Instant::now());
-        // Watchdog gating: no guard is forked by the product owner yet.
-        if cadence.should_feed(now, Guard::NotStarted, timing) {
+        // Watchdog gating: a forked guard must still be heartbeating.
+        let heartbeat = owner
+            .guard
+            .as_ref()
+            .map_or(Guard::NotStarted, |g| g.heartbeat());
+        if cadence.should_feed(now, heartbeat, timing) {
             seq += 1;
             let fed = match watchdog.as_mut() {
                 Some((feed, _)) => feed.feed().map(drop),
@@ -442,10 +538,22 @@ pub(super) fn run(argv: &Argv) -> i32 {
             rustix::time::Timespec::try_from(TICK).ok().as_ref(),
         );
     }
-    stop_sequence(&mut owner, &mut notify, lifecycle_started)
+    let code = stop_sequence(&mut owner, &mut notify, lifecycle_started);
+    if guard_failed { 1 } else { code }
+}
+
+fn guard_step(
+    progress: super::super::guard_link::GuardProgress,
+) -> super::super::guard_link::GuardStep {
+    use super::super::guard_link::GuardProgress as P;
+    match progress {
+        P::Running { step } | P::Blocked { step, .. } | P::Failed { step } => step,
+    }
 }
 
 fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool) -> i32 {
+    // The slot (and every handle it retains) outlives the stop report.
+    let mut guard = owner.guard.take();
     let mut latch = || {
         owner.stopping = true;
         owner.publish(Condition::Stopping).is_ok()
@@ -454,12 +562,33 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
     let report = stop::run(&mut stop::Product {
         lifecycle_started,
         latch: &mut latch,
+        guard: guard.as_deref_mut().map(|g| g as &mut dyn Slot),
+        guard_wait: guard::STOP_WAIT,
         notify: &mut notify_stop,
     });
+    owner.guard = guard;
     if let Ok(line) = serde_json::to_string(&report) {
         eprintln!("vprouter-owner: stop {line}");
     }
     report.exit_code()
+}
+
+/// Lab only: steps 5-9 of the product start after a lab verdict.
+#[cfg(test)]
+pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
+    advance(verdict, &mut ProductStart)
+}
+/// Lab only: the product `Domains` for the synthetic test configuration.
+#[cfg(test)]
+pub(super) fn lab_domains() -> Result<Domains> {
+    let config = status::tests::config();
+    let bytes = serde_json::to_vec(&config).map_err(|_| Error::InvalidSpec)?;
+    let argv = Argv {
+        command: super::argv::Command::Run,
+        manager: ManagerKind::Runit,
+        deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
+    };
+    deployment(&argv, &bytes).map(|d| d.domains)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,15 +596,19 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
 
 pub(super) fn check(argv: &Argv) -> i32 {
     match argv.manager {
-        // WP-A's `runit::check` is private to `supervision::runit`.
+        // WP-A: the current invocation stamped `supervised` < 45 s ago and
+        // its owner still lives in the owner leaf.
         ManagerKind::Runit => {
-            eprintln!(
-                "vprouter-owner: check: {}",
-                status_line(Condition::Blocked(
-                    Unavailable(Seam::RunitVerifier).blocked()
-                ))
-            );
-            1
+            let verdict = RunitPaths::product(&argv.deployment)
+                .map_err(|_| None)
+                .and_then(|paths| runit::check(&paths).map_err(Some));
+            match verdict {
+                Ok(_) => 0,
+                Err(refusal) => {
+                    eprintln!("vprouter-owner: check: {refusal:?}");
+                    1
+                }
+            }
         }
         ManagerKind::Systemd => {
             let verdict = RuntimeDir::product(&argv.deployment)
@@ -505,16 +638,48 @@ pub(crate) fn supervised_now(
 }
 
 pub(super) fn finish(argv: &Argv, exit: Option<FinishArgs>) -> i32 {
-    let _ = exit;
-    let seam = match argv.manager {
-        ManagerKind::Runit => Seam::RunitVerifier,
-        ManagerKind::Systemd => Seam::StopVerifier,
+    let delay = match argv.manager {
+        ManagerKind::Runit => runit_finish(&argv.deployment, exit.as_ref()),
+        ManagerKind::Systemd => Duration::ZERO,
     };
-    eprintln!("vprouter-owner: finish: unverified ({seam:?})");
+    // Host quarantine/veth/journal readers do not exist yet on either
+    // manager: the stop state is never proven, so the document says so.
+    eprintln!(
+        "vprouter-owner: finish: unverified ({:?})",
+        Seam::StopVerifier
+    );
     if let Ok(dir) = RuntimeDir::product(&argv.deployment) {
         let _ = write_failed(&dir, Clock::now());
     }
+    std::thread::sleep(delay);
     1
+}
+
+/// runit `./finish`: WP-A stamps `stopped` and kill+drains+removes the owner
+/// and watchdog leaves (never a role scope), then the restart backoff is
+/// slept (the returned delay). A malformed pair touches nothing.
+fn runit_finish(digest: &str, exit: Option<&FinishArgs>) -> Duration {
+    let Some(args) = exit else {
+        eprintln!("vprouter-owner: finish: no runsv exit pair");
+        return Duration::ZERO;
+    };
+    let (Ok(paths), Ok(exit)) = (
+        RunitPaths::product(digest),
+        runit::parse_finish_args(&args.as_array()),
+    ) else {
+        eprintln!("vprouter-owner: finish: invalid runsv exit pair");
+        return Duration::ZERO;
+    };
+    let report = runit::finish(&paths, exit);
+    eprintln!(
+        "vprouter-owner: finish: {:?} stamped={} owner_removed={} watchdog_removed={} code={}",
+        report.exit,
+        report.stamped,
+        report.owner_removed,
+        report.watchdog_removed,
+        report.exit_code()
+    );
+    report.delay
 }
 
 /// Rewrite the last document as `FAILED/stop_quarantine_unverified`, keeping
@@ -831,5 +996,68 @@ mod tests {
         assert!(!after.supervised);
         assert_eq!(after.exits.len(), sup.exits.len());
         assert!(vprouter_core::secret_boundary::pristine());
+    }
+
+    #[test]
+    fn readiness_is_bounded_from_admission_to_supervised() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let blocked = Settled::Blocked(Blocked::Seam(Seam::HostQuarantine));
+        // A refused host is not a start attempt: never overdue.
+        let mut r = Readiness::default();
+        let refused = Verdict::Refused(Refusal::HostFirewallLegacyUnsupported);
+        r.settled(
+            refused,
+            Settled::Blocked(Blocked::Host(Refusal::HostFirewallLegacyUnsupported)),
+            t0,
+        );
+        assert!(!r.overdue(at(3600), READINESS_BOUND));
+        // Admitted but stuck: overdue exactly at the bound, from the FIRST
+        // admitted attempt (re-probes do not restart the clock).
+        r.settled(Verdict::Admitted, blocked, at(10));
+        r.settled(Verdict::Admitted, blocked, at(40));
+        assert!(!r.overdue(at(69), READINESS_BOUND));
+        assert!(r.overdue(at(70), READINESS_BOUND));
+        // Supervised in time: never overdue afterwards.
+        let mut r = Readiness::default();
+        r.settled(Verdict::Admitted, blocked, t0);
+        r.settled(
+            Verdict::Admitted,
+            Settled::Supervised(Some(Blocked::Guard(StatusReason::EnrollmentRequired))),
+            at(5),
+        );
+        assert!(!r.overdue(at(3600), READINESS_BOUND));
+        // The bound fires before the 90 s manager watchdog would.
+        assert!(READINESS_BOUND < super::super::super::supervision::WATCHDOG);
+    }
+
+    #[test]
+    fn enrollment_wait_is_still_a_ready_service() {
+        // Guard BLOCKED at enrollment_required after attest: READY was sent,
+        // the document is supervised, and `check` accepts it.
+        use super::super::super::guard_link::{GuardProgress, GuardStep};
+        let condition = status::guard_condition(
+            GuardProgress::Blocked {
+                step: GuardStep::Operation,
+                reason: StatusReason::EnrollmentRequired,
+            },
+            true,
+        );
+        assert_eq!(status_line(condition), "blocked enrollment_required");
+        let identity = status::tests::identity();
+        let clock = status::tests::CLOCK;
+        let doc = status::document(
+            &identity,
+            &status::exit_rows(&status::tests::config()),
+            condition,
+            clock,
+        )
+        .unwrap();
+        assert!(supervised_now(
+            &doc,
+            clock.realtime + 1.,
+            &identity.boot_id,
+            &identity.deployment
+        ));
     }
 }

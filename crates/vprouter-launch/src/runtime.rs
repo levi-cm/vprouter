@@ -13,6 +13,7 @@
 //! - [`watchdog`]: watchdog gating and the runit feed;
 //! - [`admission`]: the confined host-admission child;
 //! - [`control`]: the `control.sock` server and the WP-G enrollment seam;
+//! - [`guard`]: the forked product guard slot, enroll forwarding, guard stop;
 //! - [`lifecycle`]: the lifecycle driver and the WP-F activation seam;
 //! - [`stop`]: the TERM stop sequence and its typed report;
 //! - [`manager`]: run/finish/check entry points over WP-A supervision.
@@ -21,6 +22,7 @@ pub(crate) mod argv;
 pub(crate) mod child;
 pub(crate) mod control;
 pub(crate) mod dir;
+pub(crate) mod guard;
 pub(crate) mod lifecycle;
 pub(crate) mod manager;
 pub(crate) mod reconcile;
@@ -41,11 +43,16 @@ pub(crate) struct Unavailable(pub(crate) Seam);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Seam {
-    /// Host-scope quarantine install + readback (no product producer).
+    /// Host-scope quarantine install + readback. No product producer:
+    /// `vprouter_netfilter::Policy::new` needs the gateway endpoint and WAN,
+    /// which do not exist before the container (WP-L report request).
     HostQuarantine,
-    /// Durable journal replay outside the lab-built `JournalServer`.
+    /// Durable journal replay into [`reconcile`]. `owned::JournalServer` is
+    /// only built per `PlannedAttempt`; no pre-container reader exists.
     JournalReplay,
-    /// `PendingOwner` guard fork + three expiry executors from product inputs.
+    /// `PendingOwner::fork_product` + three expiry executors. Wired in
+    /// `owner.rs`/[`guard`], but its `PlannedAttempt`, `JournalServer` and
+    /// executor policies need a running container's `LaunchSpec`.
     GuardExecutors,
     /// docker_lifecycle create-or-start + `StagingProducer` + spine.
     Lifecycle,
@@ -67,7 +74,9 @@ pub(crate) enum Seam {
     Container,
     /// Journal terminal record.
     JournalTerminal,
-    /// WP-A `runit::{check, finish}` are private to `supervision::runit`.
+    /// runit supervision not proven. `check`/`finish` now call WP-A's
+    /// `supervision::runit` verifiers; this remains the typed reason when the
+    /// supervised stamp cannot be produced or read.
     RunitVerifier,
     /// systemd `finish`: host quarantine/veth/journal readers.
     StopVerifier,

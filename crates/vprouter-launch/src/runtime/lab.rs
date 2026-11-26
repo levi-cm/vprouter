@@ -2,6 +2,11 @@
 //! on spawned threads, so the single-threaded fork gate refuses there; these
 //! run from `owner_runtime_lab` (`harness = false`) on the main thread.
 //! Unprivileged: no netns, cgroup, docker or runit state is touched.
+//!
+//! WP-L scenarios fork a lab guard child that runs over the real owner/guard
+//! wire (`GuardOwner: OwnerLink`, SCM_RIGHTS enrollment), including WP-M's
+//! current `guard_lifecycle::run` body, and drive the owner's status mapping,
+//! readiness bound and stop sequence against it.
 use super::admission::{BOUND, Probe, Verdict};
 use super::child::{self, Confine, Ended};
 use std::time::{Duration, Instant};
@@ -95,7 +100,415 @@ pub fn run() -> Result<(), String> {
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "dropped child reaped",
     )?;
+    pristine("guard")?;
+    readiness_bound_after_lab_admission()?;
+    stub_guard_reports_blocked_then_dies()?;
+    enrollment_descriptor_crosses_unread()?;
+    term_stops_the_guard_first_and_retains_quarantine()?;
+    guard_kill_is_the_guard_death_path()?;
     pristine("exit")?;
-    println!("owner_runtime_lab: 12 scenarios ok");
+    println!("owner_runtime_lab: 17 scenarios ok");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// WP-L: owner/guard seams.
+
+use super::super::guard_link::{GuardProgress, GuardRequest, GuardStep};
+use super::super::owner::{GuardOwner, LabTurn, lab_serve};
+use super::guard::Slot;
+use super::status::{Blocked, Condition};
+use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
+use vprouter_core::status_document::{Phase, StatusReason};
+
+const LAB_DIGEST: [u8; 32] = [0x5a; 32];
+
+fn pair() -> Result<(OwnedFd, OwnedFd), String> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|e| format!("socketpair: {e:?}"))
+}
+
+/// Fork a lab guard: `body` gets the guard-side `GuardOwner` link.
+fn fork_guard(body: impl FnOnce(&GuardOwner) -> i32) -> Result<(child::Child, OwnedFd), String> {
+    let domains = super::manager::lab_domains().map_err(|e| format!("domains: {e:?}"))?;
+    let (guard_end, owner_end) = pair()?;
+    let child = child::fork(Confine::DeathBound, move || {
+        match GuardOwner::lab_over(guard_end, domains) {
+            Ok(owner) => body(&owner),
+            Err(_) => 90,
+        }
+    })
+    .map_err(|e| format!("fork guard: {e:?}"))?;
+    Ok((child, owner_end))
+}
+
+/// The owner side of a lab guard, as the runtime drives a forked guard.
+struct LabSlot {
+    child: child::Child,
+    server: OwnedFd,
+    queue: VecDeque<GuardRequest>,
+    progress: Option<GuardProgress>,
+    ended: Option<Ended>,
+    takes: usize,
+}
+impl LabSlot {
+    fn new((child, server): (child::Child, OwnedFd)) -> Self {
+        Self {
+            child,
+            server,
+            queue: VecDeque::new(),
+            progress: None,
+            ended: None,
+            takes: 0,
+        }
+    }
+}
+impl Slot for LabSlot {
+    fn service(&mut self) -> Option<super::super::Error> {
+        // Drain every pending guard message before looking at its exit.
+        while let Ok(Some(turn)) = lab_serve(&self.server, &mut self.queue) {
+            match turn {
+                LabTurn::Report(progress) => self.progress = Some(progress),
+                LabTurn::Take => self.takes += 1,
+            }
+        }
+        if self.ended.is_none() {
+            self.ended = self.child.try_wait().ok().flatten();
+        }
+        self.ended.map(|_| super::super::Error::ChildFailed)
+    }
+    fn progress(&self) -> Option<GuardProgress> {
+        self.progress
+    }
+    fn request(&mut self, request: GuardRequest) -> Result<(), GuardRequest> {
+        if self.ended.is_some() {
+            return Err(request);
+        }
+        self.queue.push_back(request);
+        Ok(())
+    }
+    fn heartbeat(&self) -> super::watchdog::Guard {
+        match self.ended {
+            Some(_) => super::watchdog::Guard::Lost,
+            None => super::watchdog::Guard::Heartbeat(Duration::ZERO),
+        }
+    }
+    fn finish_terminal(&mut self) -> super::stop::StepStatus {
+        // No expiry executors exist in this lab.
+        super::stop::StepStatus::NotTested(super::Seam::Executors)
+    }
+}
+
+fn until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) -> Result<(), String> {
+    let end = Instant::now() + bound;
+    while !done() {
+        if Instant::now() > end {
+            return Err(format!("{what}: timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn document(
+    condition: Condition,
+) -> Result<vprouter_core::status_document::StatusDocument, String> {
+    super::status::document(
+        &super::status::tests::identity(),
+        &super::status::exit_rows(&super::status::tests::config()),
+        condition,
+        super::status::tests::CLOCK,
+    )
+    .map_err(|e| format!("document: {e:?}"))
+}
+
+/// Lab admission says Admitted; the product steps after it are seams, so
+/// the owner is BLOCKED (not supervised) and the readiness bound trips.
+fn readiness_bound_after_lab_admission() -> Result<(), String> {
+    use super::manager::{READINESS_BOUND, Readiness, Settled};
+    let probe = Probe::start_with(|| Ok(())).map_err(|e| format!("{e:?}"))?;
+    let verdict = settle(probe);
+    require(verdict == Verdict::Admitted, "lab admission")?;
+    let started = Instant::now();
+    let settled = super::manager::lab_product_settle(verdict);
+    require(
+        settled == Settled::Blocked(Blocked::Seam(super::Seam::HostQuarantine)),
+        "product start blocks at host quarantine",
+    )?;
+    let doc = document(settled.condition())?;
+    require(
+        doc.phase == Phase::Blocked
+            && !doc.supervised
+            && doc.reason == Some(StatusReason::GuardUnavailable),
+        "blocked, never supervised",
+    )?;
+    let mut readiness = Readiness::default();
+    readiness.settled(verdict, settled, started);
+    require(
+        !readiness.overdue(started, READINESS_BOUND),
+        "not yet overdue",
+    )?;
+    require(
+        readiness.overdue(started + READINESS_BOUND, READINESS_BOUND),
+        "overdue at the bound: owner exits non-zero",
+    )?;
+    println!("owner_runtime_lab: readiness_bound_after_lab_admission ok");
+    Ok(())
+}
+
+/// WP-M's current guard body over the real wire: it reports
+/// `Blocked{Container, guard_unavailable}` and returns `LaunchUnavailable`.
+fn stub_guard_reports_blocked_then_dies() -> Result<(), String> {
+    let mut slot = LabSlot::new(fork_guard(
+        |owner| match super::super::guard_lifecycle::run(
+            owner,
+            owner,
+            super::super::guard_lifecycle::GuardStart::new(LAB_DIGEST),
+        ) {
+            Err(super::super::Error::LaunchUnavailable) => 3,
+            _ => 4,
+        },
+    )?);
+    until("stub report", Duration::from_secs(5), || {
+        slot.service();
+        slot.progress.is_some()
+    })?;
+    let progress = slot.progress.ok_or("no report")?;
+    require(
+        progress
+            == GuardProgress::Blocked {
+                step: GuardStep::Container,
+                reason: StatusReason::GuardUnavailable,
+            },
+        "stub progress",
+    )?;
+    let attested = super::status::guard_condition(progress, true);
+    require(
+        attested == Condition::Supervised(Some(Blocked::Guard(StatusReason::GuardUnavailable))),
+        "attested stub maps to supervised BLOCKED",
+    )?;
+    let doc = document(attested)?;
+    require(
+        doc.supervised && doc.phase == Phase::Blocked,
+        "supervised BLOCKED document",
+    )?;
+    until("stub exit", Duration::from_secs(5), || {
+        slot.service().is_some()
+    })?;
+    require(
+        slot.ended == Some(Ended::Exited(3)),
+        "stub returned LaunchUnavailable",
+    )?;
+    let dead = super::status::guard_condition(
+        GuardProgress::Failed {
+            step: GuardStep::Container,
+        },
+        true,
+    );
+    require(
+        document(dead)?.phase == Phase::Failed,
+        "guard death is FAILED",
+    )?;
+    println!("owner_runtime_lab: stub_guard_reports_blocked_then_dies ok");
+    Ok(())
+}
+
+/// `control.sock` enroll → `GuardRequest::Enroll` → the guard's `Take`
+/// receives the same open file, unread (offset 0), across a real fork.
+fn enrollment_descriptor_crosses_unread() -> Result<(), String> {
+    use rustix::fs::{SeekFrom, fstat, seek};
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = super::dir::tests::Scratch::new("labkey");
+    let path = scratch.0.join("k");
+    std::fs::write(&path, b"tskey-synthetic-not-a-secret").map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let key: OwnedFd = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())?
+        .into();
+    let stat = fstat(&key).map_err(|e| e.to_string())?;
+    let (dev, ino) = (stat.st_dev, stat.st_ino);
+    let mut slot = LabSlot::new(fork_guard(move |owner| {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match super::super::guard_link::OwnerLink::next_request(owner) {
+                Ok(Some(GuardRequest::Enroll { exit, key })) => {
+                    let same = fstat(&key).is_ok_and(|s| (s.st_dev, s.st_ino) == (dev, ino));
+                    let unread = seek(&key, SeekFrom::Current(0)).is_ok_and(|o| o == 0);
+                    return if exit == "a" && same && unread { 0 } else { 5 };
+                }
+                Ok(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+                _ => return 6,
+            }
+        }
+    })?);
+    super::guard::enroll(Some(&mut slot), "a", key).map_err(|e| format!("enroll: {e:?}"))?;
+    until("guard exit", Duration::from_secs(5), || {
+        slot.service().is_some()
+    })?;
+    require(
+        slot.ended == Some(Ended::Exited(0)),
+        "guard got the unread key",
+    )?;
+    require(slot.queue.is_empty(), "handed over")?;
+    require(vprouter_core::secret_boundary::pristine(), "owner pristine")?;
+    // Another exit's enrollment never reaches this guard.
+    let mut slot = LabSlot::new(fork_guard(|_| 0)?);
+    until("exit", Duration::from_secs(5), || slot.service().is_some())?;
+    let key: OwnedFd = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())?
+        .into();
+    require(
+        super::guard::enroll(Some(&mut slot), "a", key).is_err(),
+        "dead guard refuses enrollment",
+    )?;
+    println!("owner_runtime_lab: enrollment_descriptor_crosses_unread ok");
+    Ok(())
+}
+
+/// TERM: the stop sequence asks the guard first, waits for `Stopping`, then
+/// runs the owner half; host quarantine is never released.
+fn term_stops_the_guard_first_and_retains_quarantine() -> Result<(), String> {
+    let mut slot = LabSlot::new(fork_guard(|owner| {
+        use super::super::guard_link::OwnerLink;
+        let running = GuardProgress::Running {
+            step: GuardStep::Serving,
+        };
+        if owner.report(running).is_err() {
+            return 7;
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            match owner.next_request() {
+                Ok(Some(GuardRequest::Stop)) => {
+                    let stopping = GuardProgress::Running {
+                        step: GuardStep::Stopping,
+                    };
+                    // Stay alive after acknowledging: the owner must not
+                    // need the exit to proceed.
+                    if owner.report(stopping).is_err() {
+                        return 8;
+                    }
+                    std::thread::sleep(Duration::from_secs(600));
+                }
+                Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => return 9,
+            }
+        }
+        10
+    })?);
+    until("serving", Duration::from_secs(5), || {
+        slot.service();
+        slot.progress.is_some()
+    })?;
+    let mut order = Vec::new();
+    let mut latch = || true;
+    let mut notify = || true;
+    let report = super::stop::run(&mut super::stop::Product {
+        lifecycle_started: true,
+        latch: &mut latch,
+        guard: Some(&mut slot),
+        guard_wait: super::guard::STOP_WAIT,
+        notify: &mut notify,
+    });
+    order.extend(report.steps.iter().map(|(s, _)| *s));
+    require(order == super::stop::SEQUENCE, "fixed order")?;
+    require(
+        report.steps[1]
+            == (
+                super::stop::Step::GuardStop,
+                super::stop::StepStatus::Verified,
+            ),
+        "guard acknowledged Stop",
+    )?;
+    require(
+        slot.ended.is_none(),
+        "acknowledged by Stopping, not by exit",
+    )?;
+    require(
+        slot.progress
+            == Some(GuardProgress::Running {
+                step: GuardStep::Stopping,
+            }),
+        "guard is stopping",
+    )?;
+    require(report.host_quarantine_retained, "quarantine retained")?;
+    require(report.exit_code() == 0, "stop exit 0")?;
+    // The retained slot is dropped only now: kill + reap.
+    let pid = slot.child.pid();
+    drop(slot);
+    require(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "guard reaped",
+    )?;
+    println!("owner_runtime_lab: term_stops_the_guard_first_and_retains_quarantine ok");
+    Ok(())
+}
+
+/// kill -9 of a serving guard: the owner sees the death on its next service
+/// turn, publishes FAILED (never supervised) and gates the watchdog feed.
+fn guard_kill_is_the_guard_death_path() -> Result<(), String> {
+    let mut slot = LabSlot::new(fork_guard(|owner| {
+        use super::super::guard_link::OwnerLink;
+        let _ = owner.report(GuardProgress::Running {
+            step: GuardStep::Serving,
+        });
+        std::thread::sleep(Duration::from_secs(600));
+        11
+    })?);
+    until("serving", Duration::from_secs(5), || {
+        slot.service();
+        slot.progress.is_some()
+    })?;
+    require(
+        super::status::guard_condition(slot.progress.ok_or("no progress")?, true)
+            == Condition::Supervised(None),
+        "serving guard is supervised",
+    )?;
+    require(
+        matches!(slot.heartbeat(), super::watchdog::Guard::Heartbeat(_)),
+        "live guard feeds",
+    )?;
+    let pid = slot.child.pid();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid as i32).ok_or("pid")?,
+        rustix::process::Signal::KILL,
+    )
+    .map_err(|e| format!("kill: {e:?}"))?;
+    until("death seen", Duration::from_secs(5), || {
+        slot.service().is_some()
+    })?;
+    require(slot.ended == Some(Ended::Signalled), "SIGKILL observed")?;
+    require(
+        slot.heartbeat() == super::watchdog::Guard::Lost,
+        "dead guard stops the feed",
+    )?;
+    let dead = super::status::guard_condition(
+        GuardProgress::Failed {
+            step: GuardStep::Serving,
+        },
+        true,
+    );
+    let doc = document(dead)?;
+    require(
+        doc.phase == Phase::Failed && !doc.supervised,
+        "FAILED, not supervised",
+    )?;
+    require(
+        super::guard::enroll(Some(&mut slot), "a", {
+            let (a, _b) = pair()?;
+            a
+        })
+        .is_err(),
+        "a dead guard takes no request",
+    )?;
+    println!("owner_runtime_lab: guard_kill_is_the_guard_death_path ok");
     Ok(())
 }

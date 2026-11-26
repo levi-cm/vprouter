@@ -41,13 +41,29 @@ manifest = r["ownership_manifest"]("systemd", "max-vprouter", "candidate-1", "st
 GID/owner/SHA256 records. Inputs use a bounded lowercase ASCII identifier grammar;
 newline, quotes, `%`, environment expansion, slash/dot aliases, Unicode and NUL
 refuse. Commands, environment, unit suffixes and paths cannot be interpolated.
-Systemd uses the original instance name, plus `-quarantine` and `-capture` units;
-runit uses `/etc/sv/<instance>/{quarantine,capture,router}`. Shared `/etc/systemd/
-system`, `/etc/sv`, `/opt/vprouter/releases` ancestors must already be trusted;
-they are preconditions, never owned or removed by this manifest.
+Systemd generates exactly one template,
+`/etc/systemd/system/vprouter-v2-owner@.service`, instantiated as
+`vprouter-v2-owner@<deployment-digest>.service`; runit generates
+`/etc/sv/vprouter-v2-owner-<deployment-digest>/{down,run,finish,check,log/run}`
+and the 0700 log directory `/var/log/vprouter-v2-<deployment-digest>/`. The
+digest is `sha256("vprouter-v2-deployment-owner-v1:" + instance)` and must stay
+byte-identical to `Domains::owner_digest`
+(crates/vprouter-launch/src/supervision.rs) and
+`vprouter_core::status_document::deployment_digest`, or the generated names are
+not the ones the owner verifies at runtime. Shared `/etc/systemd/system`,
+`/etc/sv`, `/opt/vprouter/releases` ancestors must already be trusted; they are
+preconditions, never owned or removed by this manifest.
 
-`ownership_manifest(..., artifact_hashes)` optionally takes the COMPLETE five-bin
-name-to-SHA256 map for ONE chosen architecture. It adds a root-owned0700 immutable
+Nothing under `host/` is generated, installed or started. The v1 product was a
+Python orchestrator run by `host/vprouter@.service`; it is retired and those
+files remain only as migration-baseline and leak-lab inputs (see
+[host/README.md](../../host/README.md)). `require_product_path()` refuses to
+emit any generated file whose path or content names `orchestrate.py`, `python3`,
+`/etc/vprouter/`, `vprouter@` or `docker-compose`, so a regression that revived
+the v1 path would fail release preparation rather than a live host.
+
+`ownership_manifest(..., artifact_hashes)` optionally takes the COMPLETE
+seven-binary name-to-SHA256 map for ONE chosen architecture. It adds a root-owned0700 immutable
 release directory, root-owned0444 release descriptor and root-owned0555 binaries.
 Omitting hashes yields a service/descriptor draft with no binary installation
 claim. Full verified binary hashes remain a mandatory planning prerequisite.
@@ -80,24 +96,61 @@ The full transition and durability matrices are in
 
 ## Systemd and runit drafts and reboot contract
 
-Systemd drafts have an empty CapabilityBoundingSet/AmbientCapabilities,
-NoNewPrivileges, ProtectSystem=strict, ProtectHome, PrivateTmp, restricted SUID,
-UMask0077, RestartSec5, StartLimit3/60s, startup30s/shutdown15s, control-group kill
-and CPU/memory/tasks accounting. They contain only `/usr/bin/false` entrypoints,
-no Install section and no cleanup ExecStop. They are deliberately unusable.
-The independent quarantine draft has Type=notify/WatchdogSec90; the other drafts
-require it and order quarantine -> capture -> router -> client target after
-network-online. A notify setting cannot make an absent enforcer functional.
-The existing worker heartbeat limit45s is a separate guard obligation.
+The systemd template is the owner's real unit, not an inert `/usr/bin/false`
+draft: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=90`,
+`Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=3` over
+`StartLimitIntervalSec=60`, `KillMode=control-group`, CPU/memory/tasks
+accounting, `User=root`/`Group=root`, `Wants=`/`After=network-online.target`,
+`ExecStart=<release>/vprouter-owner run --manager systemd --deployment %i` and
+`ExecStopPost=<release>/vprouter-owner finish --manager systemd --deployment %i`.
+Stopping is reported by `ExecStopPost`, never by an `ExecStop=` command. A
+`Type=notify` setting still proves nothing by itself: readiness acceptance on a
+live host remains OPEN, and the existing worker heartbeat limit45s is a separate
+guard obligation.
 
-Runit directories contain `down`, inert `run`, and a policy-retaining `finish`.
-No `/var/service` symlink is generated. Runit does not implement systemd hardening,
-readiness, cgroup killing/accounting, restart throttling, or an independent90s
-watchdog by copying these files. Those controls require an admitted native
-supervisor, exact cgroup membership/kill verification and actual failure tests;
-this package implements none and preflight names that blocker. Do not enable
-these directories or claim supervision equivalence. No sleep/shell command is
-executed by the generator; generated scripts are disabled draft data only.
+`TimeoutStartSec` and `TimeoutStopSec` are the named constants
+`OWNER_START_TIMEOUT_SECONDS` and `OWNER_STOP_TIMEOUT_SECONDS` (both 30 s) and
+must stay finite. P55 §3.4: the owner notifies `READY=1` only once it is
+supervised AND contained, never at exit READY, so startup is a bounded
+transaction; with `TimeoutStartSec=infinity` an owner that never becomes
+contained would hang the boot job forever instead of failing closed, the
+opposite of the fail-closed contract. The 30 s value is a placeholder bound, not
+a measured budget: WP-L measures the real time-to-SUPERVISED and the integrator
+sets the final value. `Services.test_owner_start_timeout_stays_a_bounded_named_
+constant` pins both directives to those constants, requires each to appear
+exactly once, and refuses `infinity`, `0`, a non-integer and anything outside
+1..=900 s.
+
+The unit carries no privilege-dropping, seccomp, namespace or UMask directive,
+and that is deliberate. `role_credentials` for `HostRole::Setup`
+(crates/vprouter-launch/src/process.rs) demands NoNewPrivs 0, Seccomp 0, one
+thread and the full host capability set, so `NoNewPrivileges=`,
+`CapabilityBoundingSet=`, `AmbientCapabilities=`, `SystemCallFilter=` or
+`RestrictAddressFamilies=` would make the owner refuse its own credentials, and
+`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=` or `UMask=0077` would break the
+published 0644 `status.json` and operator-chosen absolute state directories.
+`ProtectControlGroups=` would break the cgroupfs removal probe and `Slice=`
+would move the owner out of the `/system.slice/<unit>` path
+`verify_owner_service` (crates/vprouter-launch/src/supervision/systemd.rs:44)
+requires. There is no `[Install]` section, so
+`systemctl enable` has nothing to link and nothing starts without an explicit
+`systemctl start`.
+
+The runit directory ships `down`, so linking it into `/var/service` starts
+nothing, plus a `/bin/sh` `run` (`exec 2>&1` then `exec … run`), a `finish` that
+passes exactly the two arguments `parse_finish_args`
+(crates/vprouter-launch/src/supervision/runit.rs) accepts, a `check`, and
+`log/run` (`exec svlogd -tt /var/log/vprouter-v2-<digest>`). No `/var/service`
+symlink is generated and the generator executes no command: these are data
+bytes. runit implements no readiness, cgroup killing/accounting, restart
+throttling or independent 90 s watchdog of its own, and copying these files does
+not create one. The owner substitutes all three — an owner-minted invocation id,
+a private `vprouter-v2/<digest>/{owner,watchdog}` subtree, a 90 s watchdog
+process and the `supervision.json` stamp `./check` reads — and that substitute
+is unproved on a live host, so `preflight()` keeps
+`runit_native_cgroup_watchdog_readiness` in `blocked_on` for every
+`manager == 'runit'` declaration. It is lifted only on R1 live evidence, never
+on the strength of these templates. Do not claim supervision equivalence.
 
 Future systemd native integration must put independently authenticated persistent
 quarantine/client guards before protected workload launch, not rely on After=
@@ -124,9 +177,9 @@ currently cannot establish active kernel/host-libc/runtime readiness either.
 `build_bundle(binaries, lock, inventories, commit, toolchain, builder)` is a pure
 bytes-to-bytes mapping. Supply exactly both targets:
 `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, each containing
-`vprouter`, `vprouter-launch-admit`, `vprouter-gateway-init`,
-`vprouter-worker-observe`, `vprouter-worker-monitor` under flat
-`<target>--<binary>` names. ELF64 EXEC ident/ABI/header sizes, architecture,
+`vprouter`, `vprouter-owner`, `vprouter-launch-admit`, `vprouter-gateway-init`,
+`vprouter-worker-observe`, `vprouter-worker-monitor` and
+`vprouter-worker-enroll` under flat `<target>--<binary>` names. ELF64 EXEC ident/ABI/header sizes, architecture,
 program/section table bounds, segment flags/ranges/alignment, address overflow,
 LOAD/TLS filesz<=memsz, PHDR binding, executable entry, disjoint LOAD mappings,
 section names/links/size shapes and absence of PT_INTERP/PT_DYNAMIC are checked;
@@ -141,7 +194,24 @@ properties. ELF
 shape is not proof of compiler origin, functionality or architecture runtime.
 No tar/zip archive or extraction path exists.
 
-The deterministic bundle contains those ten binaries, Cargo.lock, both exact
+The four binaries in `ROLE_BINARIES` (`vprouter-gateway-init`,
+`vprouter-worker-observe`, `vprouter-worker-monitor`, `vprouter-worker-enroll`)
+are also passed through `role_image()`, which re-reads ET_EXEC, the absence of
+PT_INTERP/PT_DYNAMIC and the presence of a PT_LOAD under a role-specific
+message. A confined role is `execve`'d with an empty environment, zero
+capabilities, uid 65534 and an AF_UNIX-only seccomp filter, so no dynamic loader
+could be found or allowed to run: a dynamically linked role image is a release
+defect, not a runtime failure to discover. `process::elf`
+(crates/vprouter-launch/src/process.rs) enforces the same refusal at launch, and
+`role_image` is deliberately independent of `static_elf` so relaxing the generic
+shape profile cannot silently admit one (`RoleImages` in `test_release.py`
+stubs `static_elf` out and shows the refusals still fire). Both recipes in
+`build_recipe()` therefore state `-C target-feature=+crt-static` explicitly even
+though it is already the `*-linux-musl` default; the flags reach target units
+only, because every `argv` passes `--target`.
+
+The deterministic bundle contains those fourteen binaries (seven per target),
+Cargo.lock, both exact
 program inventories, sbom.cdx.json, provenance.json, manifest.json and SHA256SUMS.
 Manifest binds each payload/provenance byte, size and mode. Provenance binds
 source commit, lock/inventory/SBOM hashes, toolchain1.97.0, builder identifier and
@@ -173,7 +243,8 @@ packages1024, paths128-byte flat member names bound storage/decoding capacity.
 
 `build_recipe()` returns two inert, sequential --locked --offline -j4 --release
 Cargo recipes with CARGO_BUILD_JOBS4, SOURCE_DATE_EPOCH0, Rust1.97.0, rust-lld,
-static relocation and existing cached Zig CC wrapper paths. It executes nothing.
+static relocation, `-C target-feature=+crt-static` and existing cached Zig CC
+wrapper paths. It executes nothing.
 Clean source/toolchain/CC-wrapper hashes, stable/remapped source/cache paths,
 memory admission and repeated binary comparison are still required before
 claiming reproducible compilation. This task's real release builds are NOT_RUN:

@@ -110,10 +110,13 @@ does not prove container or namespace ownership.
 ## Retained legacy snapshot reader
 
 This section describes `vprouter_linux::status::status`, the health-snapshot
-reader retained from the pre-owner design. No command calls it any more:
-`status` and `probe` behave as [Operating the deployment owner](#operating-the-deployment-owner)
-describes. It is documented here because the snapshot format it validates is
-still the one the worker publishes.
+reader retained from the pre-owner design. No CLI command calls it: `status` and
+`probe` behave as [Operating the deployment owner](#operating-the-deployment-owner)
+describes. Its only remaining callers are the privileged live-kernel labs
+(`crates/vprouter-launch/src/actual_lab.rs:764,856`), which assert the cached
+single-row shape it returns, so the function cannot be removed while they do.
+It is documented here because the snapshot format it validates is still the one
+the worker publishes.
 
 It performs observational work only. It never quarantines,
 stop, rebind, select a node, run an active provider test or write allocation
@@ -344,9 +347,16 @@ Task13 adds only [offline release preparation](release-preparation.md), an
 [shape schema](configuration.schema.json), [compatibility/unsupported matrix](release-compatibility.md)
 and [security-to-test mapping](release-security-tests.md). The existing
 [one/five/mixed examples](../../examples/v2/README.md) remain synthetic.
-The Python generator/validator has no activation CLI or installation executor.
-Systemd units and runit directories are inert/disabled drafts. Runit native
-readiness/cgroup/watchdog parity is unimplemented; neither manager is qualified.
+The Python generator/validator is release *preparation* only: it has no
+activation CLI and no installation executor, and the v1 Python orchestrator it
+replaced (`host/vprouter@.service`) is retired from the product path — see
+[host/README.md](../../host/README.md). The files it generates are the owner's
+real supervision files, not `/usr/bin/false` drafts, but nothing in them can
+start by itself: the systemd template carries no `[Install]` section and the
+runit directory ships a `down` file. Startup stays bounded by the named
+`OWNER_START_TIMEOUT_SECONDS` (P55 §3.4). Runit native readiness/cgroup/watchdog
+parity is unimplemented and `preflight()` keeps
+`runit_native_cgroup_watchdog_readiness` blocked; neither manager is qualified.
 Unsigned deterministic metadata and fixture ELF packaging cannot certify runtime,
 ARM, reproducible binary builds or release readiness. Current exact procedure:
 run offline validation only; do not install/enable/start/migrate native services.

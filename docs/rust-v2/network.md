@@ -215,13 +215,14 @@ handshake horizon is `HANDSHAKE_MAX_SECONDS` (180 s, state.rs:9). Neither was
 relaxed. Instead a grant stays small and is renewed, each renewal bounded and
 authenticated over the same gate that releases the child:
 
-1. `PendingWireguardObservation::renew` (observer.rs:509) re-arms the role's own
-   kill timer FIRST, through `Socket::extend_cleanup_deadline` (socket.rs:398):
-   same timer `Arc` (`Arc::ptr_eq`), a finite strictly-forward end, no read in
-   flight, and the old bound still open. The child's seccomp policy has no
-   `timerfd_settime`, so only the parent can move that timer, and it moves it
-   before the child is told anything.
-2. `WireguardReleaseGate::renew` (native-role gate.rs:187) sends one 41-byte
+1. `PendingWireguardObservation::renew` (observer.rs:509) grants
+   `now + RENEWAL_WINDOW`, refuses past `started + SAMPLE_HORIZON`, and applies
+   the same per-interval cap the first window was built under.
+2. `WireguardChild::renew` (native-role wireguard.rs:1378) re-arms the role's
+   own kill timerfd FIRST, before the child is told anything: the child's
+   seccomp policy has no `timerfd_settime`, so only the parent can move that
+   timer, and a child therefore never holds an end its timer would cut short.
+3. `WireguardReleaseGate::renew` (native-role gate.rs:187) sends one 41-byte
    `RENEWAL || request || end.to_le_bytes()` packet on the authenticated gate.
    It refuses unless the caller is the creating process, the `Origin` is the
    same `Rc`, the request digest matches, the end is finite and strictly
@@ -229,14 +230,18 @@ authenticated over the same gate that releases the child:
    linux.rs:24) and fewer than `MAX_RENEWALS` (256, gate.rs:26) renewals have
    been counted. The counter is incremented before the send, and a short or
    failed send cancels the gate.
-3. `ConfinedWireguard::renew` (native-role wireguard.rs:819) drains the gate
+4. `ConfinedWireguard::renew` (native-role wireguard.rs:819) drains the gate
    non-blocking, and adopts an end only through `linux::deadline`, which still
    requires `now < end` and `end - now <= INTERVAL` (2 s). A `RELEASE` byte
    latches once; anything else - wrong length, foreign digest, a backwards or
    non-finite end, EOF, a second release - is `Error::Protocol` and the child
    dies.
-4. The parent then requires the child's own view of the deadline to equal the
-   end it just granted; disagreement cancels the sample.
+5. The parent then requires the gate's own view of the end to equal the one it
+   granted, and only then moves its own sockets' cleanup binding forward with
+   `Socket::extend_cleanup_deadline` (socket.rs:398): the same timer `Arc`
+   (`Arc::ptr_eq`), a finite strictly-forward end, no read in flight, and the
+   old bound still open, so an expired window is never reopened. Any
+   disagreement or refusal fails the sample, which kills the child.
 
 A gate that has renewed can never birth a child (`take` refuses while
 `renewals != 0`), so renewal cannot be replayed into a second role. At the

@@ -17,6 +17,10 @@ pub(super) enum Role {
     WorkerMonitor,
     Tailscaled,
     GatewayInit,
+    /// The one-shot enrollment role (`kernel::enrollment_role`). It is the only
+    /// confined role handed a secret, so its image identity must come from the
+    /// reviewed bundle rather than from whoever asks for the enrollment.
+    WorkerEnroll,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,13 +78,21 @@ impl ReviewedBundle {
                 } else {
                     "sha256:472c549d2ef8cebc000de2c8a94061bbdc864d2454177b2ada713262475449ef"
                 }
-            || !(3..=4).contains(&b.programs.len())
+            || !(3..=5).contains(&b.programs.len())
         {
             return Err(Error::ExecutableMismatch);
         }
+        // Three roles are mandatory; the optional ones are admitted in a fixed
+        // order as the count grows, so a bundle can never swap one optional
+        // role for another. Every expected role must appear exactly once, and
+        // the count must equal the number of expected roles, so an unexpected
+        // or duplicated role is refused rather than ignored.
         let mut roles = vec![Role::WorkerObserver, Role::Tailscaled, Role::GatewayInit];
-        if b.programs.len() == 4 {
+        if b.programs.len() >= 4 {
             roles.push(Role::WorkerMonitor);
+        }
+        if b.programs.len() == 5 {
+            roles.push(Role::WorkerEnroll);
         }
         for role in roles {
             let entries: Vec<_> = b.programs.iter().filter(|p| p.role == role).collect();
@@ -104,6 +116,10 @@ impl ReviewedBundle {
                 Role::Tailscaled => (
                     "/usr/local/bin/tailscaled",
                     "tailscale-1.102.5;fixed-go-netadmin-private-root-v1",
+                ),
+                Role::WorkerEnroll => (
+                    "/usr/local/bin/vprouter-worker-enroll",
+                    "one-shot-enrollment-key-ingress-zero-caps-nobody-v1",
                 ),
             };
             if p.path != path
@@ -173,6 +189,22 @@ impl ReviewedBundle {
     }
     pub fn worker_digest(&self) -> Result<&str> {
         Ok(&self.entry(Role::WorkerObserver)?.sha256)
+    }
+    /// The reviewed `vprouter-worker-enroll` identity: `(sha256, bytes)`.
+    ///
+    /// This is the lookup the guard must use instead of trusting a
+    /// caller-supplied digest and length
+    /// (`kernel::enrollment_role::RoleInputs::image_sha256`). The bundle is the
+    /// only authority for what the role image is, so an enrollment requested
+    /// against any other bytes cannot be authorized.
+    ///
+    /// The shipped `programs-{amd64,arm64}.json` do not carry this entry yet:
+    /// its digest is the reviewed gateway image's bytes, which only the offline
+    /// reproducible build can mint. Until they do, this returns
+    /// `Err(Error::ExecutableMismatch)` — a typed refusal, never a guess.
+    pub fn enroll_image(&self) -> Result<(&str, u64)> {
+        let e = self.entry(Role::WorkerEnroll)?;
+        Ok((&e.sha256, e.bytes))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +389,55 @@ mod tests {
             assert!(ReviewedBundle::decode(&serde_json::to_vec(&changed).unwrap()).is_err());
         }
         let duplicate = v["programs"][3].clone();
+        v["programs"].as_array_mut().unwrap().push(duplicate);
+        assert!(ReviewedBundle::decode(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+    /// The enrollment role is looked up in the bundle, never supplied by a
+    /// caller. The shipped manifests do not carry the entry yet, so today the
+    /// lookup must refuse rather than invent an identity.
+    #[test]
+    fn fixed_enroll_role_is_a_bundle_lookup_and_refuses_substitution() {
+        if !cfg!(target_arch = "x86_64") {
+            return;
+        }
+        let original = include_bytes!("../../../docs/rust-v2/programs-amd64.json");
+        let shipped = ReviewedBundle::decode(original).unwrap();
+        assert_eq!(shipped.enroll_image(), Err(Error::ExecutableMismatch));
+
+        let mut v: serde_json::Value = serde_json::from_slice(original).unwrap();
+        let entry = serde_json::json!({"role":"worker_enroll",
+            "path":"/usr/local/bin/vprouter-worker-enroll",
+            "sha256":"b".repeat(64),"bytes":4096,
+            "policy":"one-shot-enrollment-key-ingress-zero-caps-nobody-v1"});
+        v["programs"].as_array_mut().unwrap().push(entry);
+        let bundle = ReviewedBundle::decode(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(bundle.enroll_image(), Ok(("b".repeat(64).as_str(), 4096)));
+        // The other lookups keep naming their own roles.
+        assert_ne!(bundle.worker_digest().unwrap(), "b".repeat(64));
+        assert_ne!(bundle.monitor_digest().unwrap(), "b".repeat(64));
+
+        // Path, policy, digest shape and byte bounds are all fixed.
+        for (field, value) in [
+            (
+                "path",
+                serde_json::json!("/usr/local/bin/vprouter-worker-monitor"),
+            ),
+            (
+                "policy",
+                serde_json::json!("guard-bound-monitor-zero-caps-private-root-v1"),
+            ),
+            ("sha256", serde_json::json!("b".repeat(63))),
+            ("bytes", serde_json::json!(63)),
+            ("bytes", serde_json::json!(MAX_PROGRAM + 1)),
+            ("role", serde_json::json!("worker_monitor")),
+            ("argv", serde_json::json!(["/bin/sh"])),
+        ] {
+            let mut changed = v.clone();
+            changed["programs"][4][field] = value;
+            assert!(ReviewedBundle::decode(&serde_json::to_vec(&changed).unwrap()).is_err());
+        }
+        // A sixth entry, or a duplicate of the fifth, is refused outright.
+        let duplicate = v["programs"][4].clone();
         v["programs"].as_array_mut().unwrap().push(duplicate);
         assert!(ReviewedBundle::decode(&serde_json::to_vec(&v).unwrap()).is_err());
     }

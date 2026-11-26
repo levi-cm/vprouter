@@ -12,6 +12,34 @@ Static musl ELF packaging does not establish a host's libc or runtime compatibil
 | Void musl / runit | may be ELF-compatible, unqualified | unqualified | unsupported | preflight refuses |
 | Other distributions/managers, kernel<6.1, non-Linux, non-x86_64/ARM64 | unqualified | unqualified | unsupported | preflight refuses |
 
+## Confined role images must be static
+
+The four `ROLE_BINARIES` images (`vprouter-gateway-init`,
+`vprouter-worker-observe`, `vprouter-worker-monitor`,
+`vprouter-worker-enroll`) are `execve`'d with an empty environment, zero
+capabilities, uid 65534 and an AF_UNIX-only seccomp filter, so no dynamic loader
+could be found or allowed to run. `role_image()` refuses a non-ET_EXEC image or
+one carrying PT_INTERP/PT_DYNAMIC during release preparation, and
+`process::elf` (crates/vprouter-launch/src/process.rs) refuses the same shapes
+at launch. The release targets are `*-linux-musl`, where `+crt-static` is the
+default; the recipe states it explicitly anyway.
+
+A glibc static link of these roles is possible but produces the standard
+warnings that `getaddrinfo` (reached from `std::sys::net::…::lookup_host`) and
+`getpwuid_r` (reached from `std::env::home_dir`) "in statically linked
+applications require at runtime the shared libraries from the glibc version used
+for linking". Neither entry point is reachable in a role: name resolution is the
+crate's own bounded UDP DNS (`crates/vprouter-worker/src/dns.rs`, "no libc
+resolver, host resolver sockets or env proxy"), the roles' uid/gid are numeric
+values the launcher sets, and no role calls `home_dir`, `getpwnam`, `getpwuid`,
+`getgrnam` or `initgroups` anywhere in this tree. A local glibc
+`+crt-static` build of `vprouter-worker-enroll` confirms this: both warnings are
+emitted by the linker and `nm` then finds no `getaddrinfo`, `getpwuid`,
+`lookup_host` or `home_dir` symbol in the linked image, which is exactly the
+garbage collection the linker's own follow-up note allows for. This still does
+not qualify a glibc host: it only shows the warnings do not describe a runtime
+NSS dependency for these images.
+
 All eligible declarations require cgroupv2, usable nftables, kernel WireGuard and
 TUN. Actual Docker/API/security/cgroup hierarchy, LSM/seccomp/capability, NSFS/FD,
 provider/Tailscale/client and host-libc observations remain separate native gates.

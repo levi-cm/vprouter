@@ -185,6 +185,80 @@ class Services(unittest.TestCase):
                                     for f in other))
 
 
+    def test_owner_start_timeout_stays_a_bounded_named_constant(self):
+        # P55 §3.4: the owner sends `READY=1` only once it is supervised AND
+        # contained, never at exit READY, so startup is a bounded transaction.
+        # `TimeoutStartSec=infinity` would let an owner that never becomes
+        # contained hang the boot job instead of failing closed, so the value
+        # is a named constant and both directives stay finite.
+        for name in ('OWNER_START_TIMEOUT_SECONDS', 'OWNER_STOP_TIMEOUT_SECONDS'):
+            with self.subTest(constant=name):
+                self.assertTrue(hasattr(r, name), 'timeout must be a named constant')
+                value = getattr(r, name)
+                self.assertIs(type(value), int)
+                self.assertGreaterEqual(value, 1)
+                self.assertLessEqual(value, 900)
+        text = self.generated('systemd')['/etc/systemd/system/vprouter-v2-owner@.service']['content']
+        self.assertIn('TimeoutStartSec=' + str(r.OWNER_START_TIMEOUT_SECONDS) + '\n', text)
+        self.assertIn('TimeoutStopSec=' + str(r.OWNER_STOP_TIMEOUT_SECONDS) + '\n', text)
+        # Each directive appears exactly once, so no later line overrides it,
+        # and the template never spells an unbounded or disabled timeout.
+        self.assertEqual(text.count('TimeoutStartSec='), 1)
+        self.assertEqual(text.count('TimeoutStopSec='), 1)
+        for absent in ('TimeoutStartSec=infinity', 'TimeoutStopSec=infinity',
+                       'TimeoutStartSec=0\n', 'TimeoutStopSec=0\n', 'TimeoutSec='):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
+        # A value a host would read as unbounded, disabled or non-integral
+        # cannot reach the generated unit at all.
+        for bad in (0, -1, 901, 'infinity', '30', 30.0, True, None):
+            with self.subTest(bad=bad):
+                saved = r.OWNER_START_TIMEOUT_SECONDS
+                r.OWNER_START_TIMEOUT_SECONDS = bad
+                try:
+                    with self.assertRaises((ValueError, TypeError)):
+                        r.services('systemd', 'max-vprouter', 'candidate-1')
+                finally:
+                    r.OWNER_START_TIMEOUT_SECONDS = saved
+        # The control: the real constant still generates the golden bytes.
+        self.assertEqual(self.generated('systemd')[
+            '/etc/systemd/system/vprouter-v2-owner@.service']['content'], GOLDEN_UNIT)
+
+    def test_no_generated_file_revives_the_retired_python_product_path(self):
+        # The v1 product was a Python orchestrator started by
+        # host/vprouter@.service (see host/README.md). Nothing a v2 release
+        # generates may name that unit template, the orchestrator, its
+        # interpreter or its /etc/vprouter/<name>.json configuration.
+        self.assertTrue(hasattr(r, 'require_product_path'), 'missing product-path guard')
+        for marker in ('orchestrate.py', 'python3', '/etc/vprouter/',
+                       'vprouter@', 'docker-compose'):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, r.RETIRED_PRODUCT_MARKERS)
+        for manager in ('systemd', 'runit'):
+            for f in r.services(manager, 'max-vprouter', 'candidate-1'):
+                for marker in r.RETIRED_PRODUCT_MARKERS:
+                    with self.subTest(manager=manager, path=f['path'], marker=marker):
+                        self.assertNotIn(marker, f['path'])
+                        self.assertNotIn(marker, f['content'] or '')
+        # The generated release directory and descriptor pass the same guard.
+        for manager in ('systemd', 'runit'):
+            manifest = r.ownership_manifest(manager, 'max-vprouter', 'candidate-1', 'state-v1')
+            self.assertEqual(r.require_product_path(manifest['files']), manifest['files'])
+        # The guard refuses a revived path or command wherever it appears.
+        for bad in ({'path': '/etc/systemd/system/vprouter@.service', 'content': ''},
+                    {'path': '/etc/sv/x/run',
+                     'content': '#!/bin/sh\nexec /usr/bin/python3 orchestrate.py serve\n'},
+                    {'path': '/etc/vprouter/max-vprouter.json', 'content': ''},
+                    {'path': '/etc/sv/x/run',
+                     'content': 'exec x serve --config /etc/vprouter/max-vprouter.json\n'},
+                    {'path': '/etc/sv/x/run', 'content': 'exec docker-compose up\n'}):
+            with self.subTest(bad=bad['path']), self.assertRaises(ValueError):
+                r.require_product_path([bad])
+        # A directory entry carries no content and must still pass unchanged.
+        entries = [{'path': SV, 'content': None}]
+        self.assertEqual(r.require_product_path(entries), entries)
+
+
 # Removing path validation, owner/content comparison, or readiness refusal must fail these.
 class Plans(unittest.TestCase):
     def manifest(self, version='candidate-1'):
@@ -1313,6 +1387,88 @@ class ReviewELF(unittest.TestCase):
                     struct.pack_into('<' + fmt, data, offset, (5 if offset == 68 else 0) | (1 << bit))
                     with self.subTest(machine=machine, offset=offset, flag_bit=bit), self.assertRaises(ValueError):
                         r.static_elf(bytes(data), machine)
+
+
+class RoleImages(unittest.TestCase):
+    """A confined role is execve'd with no loader reachable, so its image must
+    be statically linked: empty environment, zero capabilities, uid 65534 and
+    an AF_UNIX-only seccomp filter leave no way to run ld.so. `process::elf`
+    (crates/vprouter-launch/src/process.rs) refuses PT_INTERP/PT_DYNAMIC at
+    launch; this check moves that refusal to release preparation."""
+
+    @staticmethod
+    def with_segment(machine, kind):
+        """The static fixture plus one extra program header of type `kind`."""
+        import struct
+        data = bytearray(176)
+        data[:7] = b'\x7fELF\x02\x01\x01'
+        struct.pack_into('<HHIQQQIHHHHHH', data, 16, 2, machine, 1, 0, 64, 0, 0,
+                         64, 56, 2, 0, 0, 0)
+        struct.pack_into('<IIQQQQQQ', data, 64, 1, 5, 0, 0, 0, 176, 176, 4096)
+        struct.pack_into('<IIQQQQQQ', data, 120, kind, 4, 0, 0, 0, 0, 0, 8)
+        return bytes(data)
+
+    def test_role_image_admits_a_static_et_exec(self):
+        self.assertTrue(hasattr(r, 'role_image'), 'missing role image check')
+        for machine in (62, 183):
+            for sections in (False, True):
+                data = ReviewELF.fixture(machine, sections=sections)
+                with self.subTest(machine=machine, sections=sections):
+                    self.assertEqual(r.role_image(data, machine), len(data))
+            # A second non-loadable segment (PT_NOTE) is still static.
+            with self.subTest(machine=machine, segment='PT_NOTE'):
+                self.assertEqual(r.role_image(self.with_segment(machine, 4), machine), 176)
+
+    def test_role_image_refuses_a_dynamically_linked_binary(self):
+        for machine in (62, 183):
+            for kind, why in ((3, 'PT_INTERP'), (2, 'PT_DYNAMIC')):
+                with self.subTest(machine=machine, segment=why), self.assertRaises(ValueError):
+                    r.role_image(self.with_segment(machine, kind), machine)
+            # Wrong machine, truncation and a non-ELF payload are refused too.
+            for bad in (self.with_segment(183 if machine == 62 else 62, 4),
+                        ReviewELF.fixture(machine)[:119], b'#!/bin/sh\n' + bytes(200)):
+                with self.subTest(machine=machine, bad=len(bad)), self.assertRaises(ValueError):
+                    r.role_image(bad, machine)
+
+    def test_role_image_does_not_depend_on_the_generic_shape_profile(self):
+        # role_image re-reads ET_EXEC, PT_INTERP/PT_DYNAMIC and PT_LOAD itself,
+        # so relaxing or replacing static_elf cannot silently admit a dynamic
+        # role image into a release bundle.
+        import struct
+        saved = r.static_elf
+        r.static_elf = lambda data, machine: None
+        try:
+            for kind, why in ((3, 'PT_INTERP'), (2, 'PT_DYNAMIC')):
+                with self.subTest(segment=why), self.assertRaises(ValueError):
+                    r.role_image(self.with_segment(62, kind), 62)
+            # ET_DYN is refused even though `process::elf` would admit one: a
+            # role image is never handed to an interpreter.
+            shared = bytearray(self.with_segment(62, 4))
+            struct.pack_into('<H', shared, 16, 3)
+            with self.subTest(kind='ET_DYN'), self.assertRaises(ValueError):
+                r.role_image(bytes(shared), 62)
+            # No PT_LOAD at all is not an image.
+            empty = bytearray(self.with_segment(62, 4))
+            struct.pack_into('<I', empty, 64, 4)
+            with self.subTest(kind='no-load'), self.assertRaises(ValueError):
+                r.role_image(bytes(empty), 62)
+            # The control still passes with the shape profile stubbed out.
+            self.assertEqual(r.role_image(ReviewELF.fixture(62), 62), 120)
+        finally:
+            r.static_elf = saved
+
+    def test_every_confined_role_binary_is_checked(self):
+        # ROLE_BINARIES is what build_bundle feeds through role_image, so a
+        # role added to the reviewed program bundle must be added here too.
+        self.assertEqual(set(r.ROLE_BINARIES),
+                         {'vprouter-gateway-init', 'vprouter-worker-observe',
+                          'vprouter-worker-monitor', 'vprouter-worker-enroll'})
+        self.assertEqual(set(r.ROLE_BINARIES) - set(r.BINARIES), set())
+        # The CLI, the owner and the admit helper run as the host operator or
+        # the deployment owner, not as confined role images.
+        for host_side in ('vprouter', 'vprouter-owner', 'vprouter-launch-admit'):
+            with self.subTest(host_side=host_side):
+                self.assertNotIn(host_side, r.ROLE_BINARIES)
 
 
 if __name__ == '__main__':

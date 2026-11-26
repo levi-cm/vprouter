@@ -124,6 +124,11 @@ pub enum Refusal {
     UnknownExit,
     ExitDisabled,
     EnrollmentInProgress,
+    /// The owner is not in a custody state where enrollment can be attempted,
+    /// or the enrollment seam is not wired on this build. A typed refusal, not
+    /// `Internal`: the request was well formed and the peer was authorized, so
+    /// the operator needs to know the owner declined rather than faulted.
+    EnrollmentUnavailable,
     ProbeUnavailable,
     StatusUnavailable,
     Busy,
@@ -779,11 +784,53 @@ mod tests {
                 exit: "primary".into(),
             },
             Reply::refused(Refusal::PeerNotRoot),
+            Reply::refused(Refusal::EnrollmentUnavailable),
         ] {
             let bytes = encode_reply(&reply).unwrap();
             assert!(bytes.len() <= MAX_REPLY_BYTES);
             assert_eq!(decode_reply(&bytes).unwrap(), reply);
         }
+    }
+
+    /// The refusal codes are wire-frozen: a renamed or reordered variant would
+    /// change what an already-deployed CLI reads off the socket, so every code
+    /// is pinned here by its exact JSON spelling.
+    #[test]
+    fn every_refusal_code_has_a_frozen_wire_spelling() {
+        let frozen = [
+            (Refusal::PeerNotRoot, "peer_not_root"),
+            (Refusal::UnsupportedProtocol, "unsupported_protocol"),
+            (Refusal::MalformedRequest, "malformed_request"),
+            (Refusal::OversizeRequest, "oversize_request"),
+            (Refusal::MissingAuthKey, "missing_auth_key"),
+            (Refusal::UnexpectedDescriptor, "unexpected_descriptor"),
+            (Refusal::UnsafeAuthKey, "unsafe_auth_key"),
+            (Refusal::UnknownExit, "unknown_exit"),
+            (Refusal::ExitDisabled, "exit_disabled"),
+            (Refusal::EnrollmentInProgress, "enrollment_in_progress"),
+            (Refusal::EnrollmentUnavailable, "enrollment_unavailable"),
+            (Refusal::ProbeUnavailable, "probe_unavailable"),
+            (Refusal::StatusUnavailable, "status_unavailable"),
+            (Refusal::Busy, "busy"),
+            (Refusal::Stopping, "stopping"),
+            (Refusal::Internal, "internal"),
+        ];
+        for (refusal, word) in frozen {
+            let bytes = encode_reply(&Reply::refused(refusal)).unwrap();
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            assert_eq!(
+                text,
+                format!(r#"{{"protocol":1,"reply":{{"kind":"refused","reason":"{word}"}}}}"#)
+            );
+            assert_eq!(decode_reply(&bytes).unwrap(), Reply::refused(refusal));
+        }
+        // A reason outside the frozen set is refused, not mapped to a default.
+        assert!(
+            decode_reply(
+                br#"{"protocol":1,"reply":{"kind":"refused","reason":"enrollment_unwired"}}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -66,6 +66,13 @@
 | `PendingOperation::unenrolled` (D4 signature) | `attachment/operational/running.rs:373` |
 | `PendingOperation::service_parked` (D4 signature) | `attachment/operational/running.rs:397` |
 | `ObservedData::activation_unaudited` / `claim_activation_audit` (the A5 latch) | `vprouter-network` `guarded/activation.rs:823` / `:829` |
+| `running::stop::{Stop, StopVerb, VERBS}` (the four stop verbs) | `attachment/operational/running/stop.rs:43` / `:53` / `:65` |
+| `StopVerb::bound` / `STOP_VERB_BUDGET` (16 s) / `REAP_BOUND` | `attachment/operational/running/stop.rs:98` / `:111` / `:91` |
+| `running::stop::StopTarget` (`live`, `ask_stop`, `force`) + `impl` for `kernel::Child` | `attachment/operational/running/stop.rs:151` / `:164` |
+| `running::stop::{Reaped, stop_and_reap}` (ask once, watch the pidfd, always reap) | `attachment/operational/running/stop.rs:185` / `:197` |
+| `PendingOperation::stop(StopVerb)` / `OperationalExit::stop(StopVerb)` | `attachment/operational/running/stop.rs:390` / `:401` |
+| `NativeDaemon::{withdraw_localapi, stop_target, target_exited, state_directory}` | `daemon.rs:787` / `:809` / `:652` / `:838` |
+| `daemon::StateDirectory` (`measure`, `kept`, `had_state`) | `daemon.rs:601` / `:611` / `:641` / `:646` |
 | `ladder_lab::run(tun)` (privileged) | `attachment/operational/ladder_lab.rs` |
 
 `PublicAudit` carries `public: Option<Public>` rather than the evidence
@@ -98,7 +105,16 @@ guard that parked daemon's LocalAPI stream and DATA namespace as an
 O2's `AuthorizedEnrollment` requirement therefore applies only to an exit that
 is already enrolled. Dropping a parked `PendingOperation` quarantines and
 latches like any other step failure, so a parked ladder cannot be abandoned
-half-live. After a durable enrollment `Document` the guard exits 0 without an
+half-live. A park is also a stoppable state: the guard's stop half runs the
+same four verbs against it (`guard-lifecycle.md`), and because O4/O5 were never
+entered the monitor verb answers `Absent` while the withdraw and daemon verbs
+act on the LocalAPI and the daemon O3 did create -- with `stop_daemon` keeping
+`/state/tailscaled.state` so the next lifecycle's `PreservedEnrollment` path
+still has it. A stop that arrives while an enrollment is in flight is the same
+case: `Driver::stop` drops the in-flight `Enrolling` before any stage runs
+(`guard_lifecycle/product.rs:849`), so the role child is killed and reaped by
+`RoleChild`'s `Drop` and nothing it wrote is committed; the verbs then see
+exactly a parked ladder. After a durable enrollment `Document` the guard exits 0 without an
 owner `Stop`, which D3 defines as a completed lifecycle asking for a fresh one
 (no backoff); the new lifecycle takes the `PreservedEnrollment` path.
 
@@ -141,3 +157,21 @@ owner `Stop`, which D3 defines as a completed lifecycle asking for a fresh one
 - The host `/dev/net/tun` resolver is unit-tested for never walking the
   container root, but not against a live gateway container (this host refuses
   at admission with `host_firewall_legacy_unsupported`).
+- The `Done` side of three stop verbs against the real resource. `ladder_lab`
+  runs the real `stop_and_reap` against real `/bin/sh` peers (graceful and
+  `trap '' TERM`), proves a real `shutdown(Both)` ends a real LocalAPI offer,
+  and proves `StateDirectory` keeps a real `tailscaled.state`; but
+  `stop_from_a_parked_ladder_with_a_real_daemon`,
+  `stop_from_serving_with_a_real_monitor` and
+  `scopes_offline_readback_through_a_real_audit` are reported `not_run` by the
+  lab, each naming its blocker (no reviewable pinned `tailscaled` image, no
+  gateway container at admission, no owner-side bundle). They are never
+  bypassed and never reported as PASS.
+- `withdraw_localapi` on a SERVING ladder, as an unadvertise on the wire. The
+  verb ends the parent's own LocalAPI custody (latch + readback) and answers
+  `Absent` when the parent holds no stream, because the monitor child owns the
+  LocalAPI conversation after O4 and re-advertises whenever it observes itself
+  unadvertised (`vprouter-worker/src/engine.rs:193-197`). A PATCH of
+  `AdvertiseRoutes` from the guard parent would be a second, untested LocalAPI
+  client in the parent and would race the monitor; the container stop is what
+  ends the advertisement. See `guard-lifecycle.md` (Stop).

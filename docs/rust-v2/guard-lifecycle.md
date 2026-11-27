@@ -134,15 +134,44 @@ Per step:
   (`RoleChild` kills and reaps it). Container stop acts only on the
   spec-named id; the other stages go to the ladder when one exists, else to
   the chain. `Absent` is reported for what this lifecycle never created.
-  `Running::stop` (`product.rs:434`) implements ScopesOffline as
-  `OperationalExit::enter_offline()`; there is no withdraw, monitor or daemon
-  stop verb (WP-R request), so those stages are `Unavailable(Supervision)`
-  and the stop half halts there, before the container, rather than claim a
-  stop that did not happen.
-- **Container stop budget**. `docker_stop` (`product.rs:741`) runs the
-  confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages
-  of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`, plus one 15 s interval
-  <= 45 s. Docker's default 10 s grace is refused before any fork.
+  `Running::stop` (`product.rs:443`) now maps **every** stage except
+  `ContainerStop` onto a ladder verb, for all three shapes of the ladder -
+  still climbing, parked at `enrollment_required`, or serving - and prefers
+  the serving half, because `PendingOperation::poll` leaves the pending
+  handle hollow and a hollow handle answers `Absent` to everything.
+  The verbs live in `attachment/operational/running/stop.rs`:
+
+  | Stage | Verb | What it does, and what reads back |
+  | --- | --- | --- |
+  | LocalApiWithdraw | `withdraw_localapi()` | Shuts down, closes and **latches** the one LocalAPI stream this parent offers (`UnenrolledDaemon::localapi`), so no enrollment context can be minted again. Readback: `LiveDaemon::localapi()` refuses, and `connect_localapi` refuses for the rest of the pin's life. A serving ladder never opened one: `Absent`. It does **not** PATCH `AdvertiseRoutes`: that conversation belongs to the worker (`vprouter_worker::localapi::withdraw`), a parent-side PATCH would be undone by the live monitor's re-advertise, and the stage that actually removes egress is the next one. |
+  | ScopesOffline | `enter_offline()` | With a `Handoff`, the one-shot quarantine (`Handoff::enter_offline`, Offline then executor stop) and then `operational_phase()`, which re-reads the three scopes through the retained namespace sockets and must map to `Blocked`. Before O1 there is no audit to map through, so it falls back to `Enforcement::offline`, whose `install_quarantine` re-inspects each scope's own table. **Never `Absent`**: the owner staged the scopes before the guard existed (D1), so a ladder that cannot prove Offline refuses. |
+  | MonitorStop | `stop_monitor()` | SIGTERM through the monitor child's retained pidfd, watched for 2 s, then SIGKILL and a bounded reap (`kernel::Child::terminate`). The reap is the readback. An unenrolled ladder parks before O4 and answers `Absent`. |
+  | DaemonStop | `stop_daemon()` | Measures `/state` FIRST through the pin's retained container root (that root is `/proc/<tailscaled>/root` and stops resolving once the daemon dies; the measurement retains an `O_PATH` dirfd that does not), SIGTERMs the pinned main process through its retained pidfd, stops and reaps the launch child, then reads back twice: the pinned process has exited, and `/state` still holds the same directory with the same `tailscaled.state` inode. A vanished state file is `MountState`, not a clean stop. |
+
+  Every verb is idempotent (a second call is `Absent`, or `Done` with no new
+  effect), bounded, and gated on the creator pid. **A latched failure does not
+  block a stop**: a stop is what a failed ladder still owes. `Absent` is not
+  a refusal - the engine carries on to the container stop, which is what
+  request R1 was for.
+- **Stop budget** (`running/stop.rs`, const-asserted). The engine takes a
+  forced beat immediately before every stage, so each stage must fit
+  `bound + HEARTBEAT_INTERVAL <= HEARTBEAT_CONTRACT`, and the whole half must
+  fit the contract:
+
+  | Stage | Bound | Made of |
+  | --- | --- | --- |
+  | LocalApiWithdraw | 1 s | one `shutdown` + close + one readback |
+  | ScopesOffline | 3 s | 1 s per scope re-inspection |
+  | MonitorStop | 5 s | 2 s SIGTERM grace + `kernel`'s existing 3 s reap |
+  | DaemonStop | 7 s | 3 s daemon grace + 1 s launch-child grace + 3 s reap |
+  | **ladder total** | **16 s** | |
+  | ContainerStop | 28 s | `docker_stop` (`product.rs:741`) runs the confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`. Docker's default 10 s grace would give 39 s and is refused before any fork. |
+  | **stop half** | **44 s** | `<= HEARTBEAT_CONTRACT = 45 s` |
+
+  Per stage the widest is `DaemonStop`: `7 + 15 <= 45`. No timing constant is
+  changed to make this hold, and nothing may be relaxed to keep it holding -
+  if a verb needs more, the stop half no longer fits and the owner would
+  declare the guard lost mid-stop.
 - **Enrollment custody**. `start_enrollment` (`product.rs:198`) registers the
   key descriptor for exactly the duration of `PendingEnrollment::start`.
 

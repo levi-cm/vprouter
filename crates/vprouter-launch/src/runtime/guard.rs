@@ -24,6 +24,37 @@ use std::time::{Duration, Instant};
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(15);
 const STOP_POLL: Duration = Duration::from_millis(10);
 
+/// The guard's own container stop as `guard_lifecycle::product` derives it
+/// from the frozen `STOP_GRACE`: three transport stages of `3 s + grace`,
+/// plus `STOP_SLACK`; 3 * (3 + 6) + 1 = 28 s. Mirrors the private
+/// `attachment::operational::running::stop::CONTAINER_STOP`.
+pub(crate) const GUARD_CONTAINER_STOP: Duration = Duration::from_secs(
+    3 * (3 + super::super::guard_lifecycle::product::STOP_GRACE as u64)
+        + super::super::guard_lifecycle::product::STOP_SLACK.as_secs(),
+);
+/// The guard's whole stop half after it acknowledged `Stop`: the four
+/// ladder verbs plus its container stop, 16 + 28 = 44 s.
+const GUARD_STOP_HALF: Duration = Duration::from_secs(
+    super::super::attachment::operational::running::stop::STOP_VERB_BUDGET.as_secs()
+        + GUARD_CONTAINER_STOP.as_secs(),
+);
+/// After the guard ends: executor containment (the actors watch the guard's
+/// pidfd), their reaps, and up to three serialized completion writes.
+const STOP_PATH_SLACK: Duration = Duration::from_secs(6);
+/// Stop step 6's bound once step 2 saw the guard acknowledge or end (W5-F
+/// finding 3): the guard's stop half, then terminal collection. 44 + 6 = 50 s.
+/// The already-terminal D3 path keeps [`STOP_WAIT`].
+pub(crate) const STOP_PATH_WAIT: Duration =
+    Duration::from_secs(GUARD_STOP_HALF.as_secs() + STOP_PATH_SLACK.as_secs());
+const _: () = assert!(GUARD_CONTAINER_STOP.as_secs() == 28 && GUARD_STOP_HALF.as_secs() == 44);
+// The stop half fits the guard's heartbeat contract, so a guard that is
+// still stopping inside this bound is never declared lost for it.
+const _: () = assert!(
+    GUARD_STOP_HALF.as_secs()
+        <= super::super::guard_lifecycle::engine::HEARTBEAT_CONTRACT.as_secs()
+);
+const _: () = assert!(STOP_PATH_WAIT.as_secs() == 50 && STOP_WAIT.as_secs() < STOP_PATH_WAIT.as_secs());
+
 /// One live guard, as the owner loop sees it.
 pub(crate) trait Slot {
     /// One nonblocking service turn. `Some(reason)` once the guard is
@@ -37,7 +68,10 @@ pub(crate) trait Slot {
     fn request(&mut self, request: GuardRequest) -> Result<(), GuardRequest>;
     /// Watchdog gating input.
     fn heartbeat(&self) -> Heartbeat;
-    /// Stop step 5: `Executors::finish_terminal` after the guard stopped.
+    /// Stop step 6 and D3: ONE nonblocking executor-collection turn after
+    /// the guard stopped. `NotStarted` means "still collecting"; [`finish`]
+    /// drives the turns and turns its bound into `Failed`. `Verified` only
+    /// on durable, proven executor completion.
     fn finish_terminal(&mut self) -> StepStatus;
     /// How the guard process ended, once reaped (D3); `None` while it lives
     /// or when the end cannot be attributed.
@@ -153,6 +187,33 @@ pub(crate) fn stop(slot: Option<&mut dyn Slot>, wait: Duration) -> StepStatus {
     }
 }
 
+/// Whether the guard proved it COMPLETED its stop half (W5-F finding 2):
+/// the engine returns Ok, so the guard exits 0, only after every stop stage
+/// ran; a failed stage reports `Failed{Stopping}` and exits nonzero. An
+/// acknowledgement alone, a dead or signalled guard, an unattributed end or
+/// a `Failed` report is not proof, and the owner runs its own container stop.
+pub(crate) fn stop_completed(slot: &dyn Slot) -> bool {
+    slot.ended() == Some(GuardEnd::Exited(0))
+        && slot.progress()
+            == Some(GuardProgress::Running {
+                step: GuardStep::Stopping,
+            })
+}
+
+/// Stop step 6 and the D3 path: drive `finish_terminal` turns until it
+/// settles, bounded. `NotStarted` from a turn means "still collecting"; at
+/// the bound it is `Failed`.
+pub(crate) fn finish(slot: &mut dyn Slot, bound: Duration) -> StepStatus {
+    let end = Instant::now() + bound;
+    loop {
+        match slot.finish_terminal() {
+            StepStatus::NotStarted if Instant::now() >= end => return StepStatus::Failed,
+            StepStatus::NotStarted => std::thread::sleep(STOP_POLL),
+            settled => return settled,
+        }
+    }
+}
+
 /// The product slot over a released `ExternalOwner` and its journal.
 pub(crate) struct Forked {
     owner: super::super::owner::ExternalOwner,
@@ -186,20 +247,18 @@ impl Slot for Forked {
         }
     }
     fn finish_terminal(&mut self) -> StepStatus {
-        // The owner-side executors fire on the owner's terminalization; keep
-        // servicing (which reaps and collects completions) until every one
-        // finished or failed, bounded by the stop wait.
-        let end = std::time::Instant::now() + STOP_WAIT;
-        loop {
-            let _ = self.owner.service_tick(&mut self.journal);
-            let status = executors_step(self.owner.executors_status());
-            if status != StepStatus::NotStarted || std::time::Instant::now() >= end {
-                return match status {
-                    StepStatus::NotStarted => StepStatus::Failed,
-                    other => other,
-                };
+        // One nonblocking turn; [`finish`] bounds the loop. The executors
+        // fire when the guard ends; until the owner is terminal, service it.
+        // Once terminal, collect: completions are durable and everything
+        // retained is drained before the executors are judged (finding 3).
+        match self.owner.collect_terminal(&mut self.journal) {
+            None => {
+                let _ = self.owner.service_tick(&mut self.journal);
+                StepStatus::NotStarted
             }
-            std::thread::sleep(STOP_POLL);
+            Some(Ok(false)) => StepStatus::NotStarted,
+            Some(Ok(true)) => executors_step(self.owner.executors_status()),
+            Some(Err(_)) => StepStatus::Failed,
         }
     }
     fn ended(&self) -> Option<GuardEnd> {
@@ -245,6 +304,12 @@ pub(crate) mod tests {
         pub(crate) calls: Vec<&'static str>,
         pub(crate) turns: usize,
         pub(crate) ended: Option<GuardEnd>,
+        /// One `finish_terminal` turn's result; `None`: `Verified`.
+        pub(crate) finish: Option<StepStatus>,
+        /// How the stop half ends: the guard's last report and its reaped
+        /// end, applied by the first `finish_terminal` turn (stop step 6 is
+        /// when an acknowledged guard runs its stop half).
+        pub(crate) then: Option<(GuardProgress, GuardEnd)>,
     }
     impl Slot for Fake {
         fn service(&mut self) -> Option<Error> {
@@ -283,7 +348,12 @@ pub(crate) mod tests {
         }
         fn finish_terminal(&mut self) -> StepStatus {
             self.calls.push("finish_terminal");
-            StepStatus::Verified
+            if let Some((progress, end)) = self.then.take() {
+                self.progress = Some(progress);
+                self.ended = Some(end);
+                self.terminal = Some(Error::ChildFailed);
+            }
+            self.finish.unwrap_or(StepStatus::Verified)
         }
         fn ended(&self) -> Option<GuardEnd> {
             self.ended
@@ -423,5 +493,83 @@ pub(crate) mod tests {
             StepStatus::Failed
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    const STOPPING: Option<GuardProgress> = Some(GuardProgress::Running {
+        step: GuardStep::Stopping,
+    });
+
+    #[test]
+    fn only_an_exit_zero_after_stopping_completes_the_stop_half() {
+        let slot = |ended, progress| Fake {
+            ended,
+            progress,
+            terminal: ended.map(|_| Error::ChildFailed),
+            ..Fake::default()
+        };
+        assert!(stop_completed(&slot(Some(GuardEnd::Exited(0)), STOPPING)));
+        let failed = Some(GuardProgress::Failed {
+            step: GuardStep::Stopping,
+        });
+        let serving = Some(GuardProgress::Running {
+            step: GuardStep::Serving,
+        });
+        for (ended, progress) in [
+            // A bare acknowledgement: still stopping, nothing proven.
+            (None, STOPPING),
+            // Acknowledged, then `Failed{Stopping}` and a nonzero exit.
+            (Some(GuardEnd::Exited(4)), failed),
+            (Some(GuardEnd::Exited(0)), failed),
+            // Acknowledged, then killed or exited nonzero mid-stop.
+            (Some(GuardEnd::Signalled), STOPPING),
+            (Some(GuardEnd::Exited(4)), STOPPING),
+            // A dead guard that never acknowledged.
+            (Some(GuardEnd::Exited(0)), serving),
+            (Some(GuardEnd::Signalled), None),
+            (None, None),
+        ] {
+            assert!(
+                !stop_completed(&slot(ended, progress)),
+                "{ended:?} {progress:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_drives_turns_until_settled_and_is_bounded() {
+        for settled in [
+            StepStatus::Verified,
+            StepStatus::Failed,
+            StepStatus::NotTested(Seam::Executors),
+        ] {
+            let mut fake = Fake {
+                finish: Some(settled),
+                ..Fake::default()
+            };
+            assert_eq!(finish(&mut fake, STOP_WAIT), settled);
+            assert_eq!(fake.calls, ["finish_terminal"]);
+        }
+        // Still collecting at the bound: typed failure, never a hang.
+        let mut collecting = Fake {
+            finish: Some(StepStatus::NotStarted),
+            ..Fake::default()
+        };
+        let started = Instant::now();
+        assert_eq!(
+            finish(&mut collecting, Duration::from_millis(50)),
+            StepStatus::Failed
+        );
+        assert!(collecting.calls.len() > 1, "turns repeat until the bound");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_stop_path_bound_is_derived_from_the_stop_half() {
+        use super::super::super::guard_lifecycle::product::{STOP_GRACE, STOP_SLACK};
+        assert_eq!(STOP_GRACE, 6, "frozen; never relaxed");
+        assert_eq!(STOP_SLACK, Duration::from_secs(1));
+        assert_eq!(GUARD_STOP_HALF, Duration::from_secs(44));
+        assert_eq!(STOP_PATH_WAIT, Duration::from_secs(50));
+        assert_eq!(STOP_WAIT, Duration::from_secs(15), "D3 path unchanged");
     }
 }

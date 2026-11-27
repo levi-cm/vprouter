@@ -683,6 +683,40 @@ impl NativeOwnerExecutors {
                     && a.placement.as_ref().is_none_or(|p| p.drained())
             })
     }
+    /// Owner stop step 6 (W5-F finding 4). `finished` only says no actor is
+    /// left to collect: it holds for zero actors and counts failed ones. This
+    /// is the proof: exactly the three registered actors, each finished
+    /// without failure, reaped, placement drained and scope quiescent, each
+    /// matched by exactly one retained `VerifiedBeforeDeadline` completion
+    /// carrying its original deadline. Same model as `retirement_reaps`,
+    /// without consuming the reaps that retirement needs.
+    pub(crate) fn proven(&self) -> bool {
+        let actors: Vec<_> = self
+            .actors
+            .iter()
+            .map(|a| ActorProof {
+                identity: &a.identity,
+                deadline: a.clock.deadline.min(a.clock.liveness_deadline),
+                registered: a.started
+                    && a.released
+                    && a.transferred
+                    && !a.cancelled
+                    && a.identity.pid == a.child.pid(),
+                finished: a.finished
+                    && a.failure.is_none()
+                    && a.reaped
+                    && a.placement.as_ref().is_none_or(|p| p.drained())
+                    && a.scope.as_ref().is_some_and(|s| s.quiescent() == Ok(true)),
+            })
+            .collect();
+        self.finished()
+            && self.failure().is_none()
+            && executors_proven(
+                &actors,
+                self.unregistered.len(),
+                &self.retained_completions,
+            )
+    }
     pub(crate) fn require_registered_retirement(&self) -> Result<()> {
         self.current()?;
         if self.actors.len() != 3
@@ -864,6 +898,42 @@ pub(crate) fn lab_retained_expiry(domains: &Domains) -> Result<serde_json::Value
             "failure":owner.failure().or(owner.retained_error).map(|error|error.to_string())}))
     })
 }
+/// One actor's custody facts as `NativeOwnerExecutors::proven` reads them.
+struct ActorProof<'a> {
+    identity: &'a ExecutorIdentity,
+    /// The original deadline: `min(lease, liveness)`.
+    deadline: f64,
+    /// Started, released, transferred, never cancelled, pid still pinned.
+    registered: bool,
+    /// Finished by its own completion, no failure, reaped, scope quiescent.
+    finished: bool,
+}
+/// Pure half of `proven`: an empty or partial actor set, an unregistered
+/// actor, a failed actor, or a missing, duplicate, late or re-anchored
+/// completion is never proof.
+fn executors_proven(
+    actors: &[ActorProof<'_>],
+    unregistered: usize,
+    completions: &[FixedCompletion],
+) -> bool {
+    actors.len() == 3
+        && unregistered == 0
+        && completions.len() == 3
+        && actors.iter().enumerate().all(|(index, actor)| {
+            let mut matching = completions
+                .iter()
+                .filter(|c| c.completion.identity == *actor.identity);
+            let completion = matching.next();
+            actor.identity.scope as usize == index
+                && actor.registered
+                && actor.finished
+                && matching.next().is_none()
+                && completion.is_some_and(|c| {
+                    c.completion.result == TerminalResult::VerifiedBeforeDeadline
+                        && c.completion.deadline == actor.deadline
+                })
+        })
+}
 fn retain_actor_result(
     result: Result<Option<FixedCompletion>>,
     completed: &mut Vec<FixedCompletion>,
@@ -985,6 +1055,82 @@ mod tests {
         value.validate().unwrap();
         assert_eq!(value.result, TerminalResult::LateVerified);
         assert_eq!(value.deadline, 123.);
+    }
+    fn three() -> Vec<FixedCompletion> {
+        (0..3)
+            .map(|scope| {
+                let mut c = completion();
+                c.completion.identity.scope = scope;
+                c.completion.identity.pid = 42 + u32::from(scope);
+                c
+            })
+            .collect()
+    }
+    fn proofs(completions: &[FixedCompletion]) -> Vec<ActorProof<'_>> {
+        completions
+            .iter()
+            .map(|c| ActorProof {
+                identity: &c.completion.identity,
+                deadline: 123.,
+                registered: true,
+                finished: true,
+            })
+            .collect()
+    }
+    #[test]
+    fn three_verified_registered_actors_are_proof() {
+        let completions = three();
+        assert!(executors_proven(&proofs(&completions), 0, &completions));
+    }
+    #[test]
+    fn zero_executors_are_never_proof() {
+        // `finished` holds vacuously here; `proven` must not (finding 4).
+        assert!(!executors_proven(&[], 0, &[]));
+        let completions = three();
+        assert!(!executors_proven(&[], 0, &completions));
+        let actors = proofs(&completions);
+        assert!(!executors_proven(&actors[..2], 0, &completions[..2]));
+    }
+    #[test]
+    fn a_failed_unfinished_or_unregistered_actor_is_never_proof() {
+        let completions = three();
+        for index in 0..3 {
+            let mut failed = proofs(&completions);
+            failed[index].finished = false;
+            assert!(!executors_proven(&failed, 0, &completions));
+            let mut cancelled = proofs(&completions);
+            cancelled[index].registered = false;
+            assert!(!executors_proven(&cancelled, 0, &completions));
+        }
+        assert!(!executors_proven(&proofs(&completions), 1, &completions));
+    }
+    #[test]
+    fn late_failed_missing_duplicate_or_reanchored_completions_are_never_proof() {
+        for result in [
+            TerminalResult::LateVerified,
+            TerminalResult::StopFailed,
+            TerminalResult::Failed,
+        ] {
+            let mut completions = three();
+            completions[1].completion.result = result;
+            let actors = proofs(&completions);
+            assert!(!executors_proven(&actors, 0, &completions));
+        }
+        let completions = three();
+        let mut reanchored = proofs(&completions);
+        reanchored[2].deadline = 124.;
+        assert!(!executors_proven(&reanchored, 0, &completions));
+        let mut duplicate = three();
+        duplicate[2] = duplicate[1].clone();
+        let actors = proofs(&completions);
+        assert!(!executors_proven(&actors, 0, &duplicate));
+        let mut swapped = three();
+        swapped.swap(0, 1);
+        let mut out_of_order = proofs(&swapped);
+        out_of_order.swap(0, 1);
+        assert!(executors_proven(&out_of_order, 0, &swapped));
+        let unordered = proofs(&swapped);
+        assert!(!executors_proven(&unordered, 0, &swapped));
     }
     #[test]
     fn actor_notice_cannot_reanchor_stale_future_or_invalid_time() {

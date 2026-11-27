@@ -72,6 +72,11 @@ name = "owner_runtime_lab"
 path = "src/runtime/lab_main.rs"
 harness = false
 
+[[test]]
+name = "container_lab"
+path = "src/runtime/container_lab_main.rs"
+harness = false
+
 [[bin]]
 name = "vprouter-gateway-init"
 path = "src/init_main.rs"

@@ -291,6 +291,97 @@ def install_plan(manager, release_name, artifact_hashes, deployment=DEPLOYMENT_I
     return release.ownership_manifest(manager, deployment, release_name, "v2", artifact_hashes)
 
 
+def image_script(gateway_image):
+    """Load the gateway image and ask the guest's own daemon who it is.
+
+    Two separate questions, because they have different answers on different
+    image stores. First: does this daemon resolve the *pinned* reference at
+    all. Second: what identity does it give the image it just loaded. A
+    containerd-store daemon answers the first with the manifest digest the pin
+    record was built from; a classic-store daemon knows the image only by its
+    config digest and synthesizes no repo digest for a loaded image, so the
+    pinned reference does not exist there at all.
+    """
+    reference = gateway_image.rsplit("@", 1)[-1]
+    fmt = ("{{.Id}} {{.Os}}/{{.Architecture}} "
+           "{{index .Config.Labels \"io.vprouter.programs\"}}")
+    return (
+        "#!/bin/sh\n"
+        "set -u\n"
+        f"loaded=$(docker load -i {STAGE}/gateway.tar 2>&1 | tail -3)\n"
+        "printf '%s\\n' \"$loaded\"\n"
+        "tag=$(printf '%s' \"$loaded\" | sed -n 's/^Loaded image: //p' | head -n 1)\n"
+        "echo '# pinned-inspect'\n"
+        # Inspected by digest, not by repository: a loaded tag is `:wpt`, and a
+        # bare repository name would make the daemon look for `:latest`.
+        f"pinned=$(docker image inspect --format '{fmt}' {shlex.quote(reference)} 2>&1)"
+        " && pinned_rc=0 || pinned_rc=$?\n"
+        "printf '%s\\npinned_rc=%s\\n' \"$pinned\" \"$pinned_rc\"\n"
+        "echo '# guest-store'\n"
+        "if [ -n \"$tag\" ]; then\n"
+        "  docker image inspect --format '{{.Id}} {{json .RepoDigests}}' \"$tag\" 2>&1\n"
+        "else\n"
+        "  echo 'no tag in the load output'\n"
+        "fi\n"
+        # The script's own status is never the verdict: `check_image_pin` reads
+        # the recorded `pinned_rc`, so a daemon that refuses the reference is a
+        # recorded fact rather than a transport error.
+        "exit 0\n")
+
+
+def check_image_pin(gateway_image, output):
+    """Decide whether the guest resolved the pinned image. Pure.
+
+    The pinned digest also appears inside the daemon's own `No such image:
+    sha256:...` message, so a substring test over the whole transcript reports
+    a pass for an image the guest cannot resolve at all. This requires the
+    inspect to have succeeded *and* the identity it printed to be the pinned
+    one, and records the guest store's own identity either way, because
+    `image_pin::verify` compares the record's `image_id` with the live
+    daemon's content id (crates/vprouter-launch/src/image_pin.rs:200-233).
+    """
+    digest = gateway_image.rsplit("@", 1)[-1]
+    sections, current = {"load": [], "pinned-inspect": [], "guest-store": []}, "load"
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# ") and stripped[2:] in sections:
+            current = stripped[2:]
+            continue
+        if stripped:
+            sections[current].append(stripped)
+    inspect_code = None
+    identity = []
+    for line in sections["pinned-inspect"]:
+        if line.startswith("pinned_rc="):
+            tail = line.split("=", 1)[1]
+            inspect_code = int(tail) if tail.isdigit() else None
+        else:
+            identity.append(line)
+    resolved = (inspect_code == 0
+                and any(line.split(" ", 1)[0] == digest for line in identity))
+    guest_id, guest_repo_digests = None, None
+    for line in sections["guest-store"]:
+        if line.startswith("sha256:"):
+            head, _, rest = line.partition(" ")
+            guest_id = head
+            try:
+                guest_repo_digests = json.loads(rest) if rest else None
+            except ValueError:
+                guest_repo_digests = None
+    problems = []
+    if not resolved:
+        problems.append(
+            "the guest's docker does not resolve the pinned gateway image "
+            f"{gateway_image}: it knows the loaded image as {guest_id} with "
+            f"repo digests {guest_repo_digests}. The pin record describes the "
+            "store it was built on; image_pin::verify compares image_id with "
+            "the live content id, so this deployment's image would be refused.")
+    return {"expected_reference": gateway_image, "inspect_code": inspect_code,
+            "resolved": resolved, "identity": identity,
+            "guest_image_id": guest_id, "guest_repo_digests": guest_repo_digests,
+            "output": output.strip()[-2000:], "problems": problems}
+
+
 def install_script(manager, release_name, artifact_hashes, config_bytes,
                    deployment=DEPLOYMENT_ID, stage=STAGE):
     """A `sh` script that installs exactly the ownership manifest, plus the
@@ -1167,21 +1258,14 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
         return _finish(record, run_dir, guest)
 
     # ---- 3. load the gateway image and check it is the pinned one.
-    code, out, err = shell.sh(
-        f"docker load -i {STAGE}/gateway.tar 2>&1 | tail -3; "
-        "docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} "
-        "{{index .Config.Labels \"io.vprouter.programs\"}}' "
-        # Inspected by digest, not by repository: a loaded tag is `:wpt`, and a
-        # bare repository name would make the daemon look for `:latest`.
-        + shlex.quote(gateway_image.rsplit("@", 1)[-1])
-        + " 2>&1", timeout=300)
-    record["image"] = {"code": code, "output": (out + err).strip()[-2000:],
-                       "expected_reference": gateway_image}
-    if gateway_image.rsplit(":", 1)[-1] not in out:
-        record["problems"].append("the loaded gateway image id is not the pinned one")
-    append_event(run_dir, "deploy", guest=guest, phase="image", code=code,
-                 matched="the loaded gateway image id is not the pinned one"
-                         not in record["problems"])
+    code, out, err = shell.sh(image_script(gateway_image), timeout=300)
+    record["image"] = check_image_pin(gateway_image, out + err)
+    record["problems"] += record["image"]["problems"]
+    append_event(run_dir, "deploy", guest=guest, phase="image",
+                 code=record["image"]["inspect_code"],
+                 matched=record["image"]["resolved"],
+                 guest_image_id=record["image"]["guest_image_id"],
+                 guest_repo_digests=record["image"]["guest_repo_digests"])
 
     # ---- 4. optional synthetic guest load, so the measurement is not taken on
     # an idle machine. Self-limiting, and stopped by pid afterwards.

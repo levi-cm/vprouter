@@ -900,8 +900,15 @@ class FakeGuest:
             return 0, ("Linux 6.12.0 x86_64\nVoid Linux\n0.1 0.1 0.1 1/200 900\n2\n"
                        "cgroup2fs\n29.8.1\niptables v1.8.11 (nf_tables)\nnftables v1.1.1\n0\n"), ""
         if "docker load" in command:
-            return 0, ("Loaded image: vprouter-gateway-lab:wpt\nsha256:" + "ab" * 32
-                       + " linux/amd64 " + "c" * 64 + "\n"), ""
+            # A containerd-store guest: the pinned reference resolves, and the
+            # loaded image reports the same id with its repo digest.
+            pinned = "sha256:" + "ab" * 32
+            return 0, ("Loaded image: vprouter-gateway-lab:wpt\n"
+                       "# pinned-inspect\n"
+                       + pinned + " linux/amd64 " + "c" * 64 + "\n"
+                       "pinned_rc=0\n"
+                       "# guest-store\n"
+                       + pinned + ' ["vprouter-gateway-lab@' + pinned + '"]\n'), ""
         return 0, "", ""
 
     def script(self, body, name, timeout=300.0):
@@ -1777,6 +1784,70 @@ class DeployCollectionTests(unittest.TestCase):
             for word in ("kill", "rm ", "systemctl start", "systemctl stop", "sv up",
                          "sv down", "chmod", "chown", "mkdir"):
                 self.assertNotIn(word, script, f"{manager}: {word}")
+
+
+class ImagePinCheckTests(unittest.TestCase):
+    """The pinned gateway image must be resolved, not merely mentioned."""
+
+    REFERENCE = "vprouter-gateway-lab@sha256:" + "ab" * 32
+
+    def _transcript(self, pinned_section, guest_section):
+        return ("Loaded image: vprouter-gateway-lab:wpt\n"
+                "# pinned-inspect\n" + pinned_section +
+                "# guest-store\n" + guest_section)
+
+    def test_a_resolved_pin_is_a_pass_with_the_guest_identity_recorded(self):
+        pinned = "sha256:" + "ab" * 32
+        result = ll_deploy.check_image_pin(self.REFERENCE, self._transcript(
+            pinned + " linux/amd64 " + "c" * 64 + "\npinned_rc=0\n",
+            pinned + ' ["vprouter-gateway-lab@' + pinned + '"]\n'))
+        self.assertTrue(result["resolved"])
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["guest_image_id"], pinned)
+        self.assertEqual(result["guest_repo_digests"],
+                         ["vprouter-gateway-lab@" + pinned])
+
+    def test_the_daemons_own_error_text_is_not_a_match(self):
+        # Measured on R2 (Debian 13, docker 26.1.5, classic image store): the
+        # loaded image is known only by its config digest and has no repo
+        # digest, so the pinned manifest digest does not exist there. The
+        # daemon prints that digest back inside "No such image: sha256:...",
+        # and a substring test over the transcript called that a pass.
+        config = "sha256:" + "7e" * 32
+        result = ll_deploy.check_image_pin(self.REFERENCE, self._transcript(
+            "Error response from daemon: No such image: sha256:" + "ab" * 32
+            + "\npinned_rc=1\n",
+            config + " []\n"))
+        self.assertFalse(result["resolved"])
+        self.assertEqual(result["inspect_code"], 1)
+        self.assertEqual(result["guest_image_id"], config)
+        self.assertEqual(result["guest_repo_digests"], [])
+        self.assertEqual(len(result["problems"]), 1)
+        self.assertIn("does not resolve the pinned gateway image",
+                      result["problems"][0])
+        self.assertIn("image_pin::verify", result["problems"][0])
+
+    def test_a_different_image_at_rc_zero_is_not_a_match(self):
+        result = ll_deploy.check_image_pin(self.REFERENCE, self._transcript(
+            "sha256:" + "cd" * 32 + " linux/amd64 x\npinned_rc=0\n",
+            "sha256:" + "cd" * 32 + " []\n"))
+        self.assertFalse(result["resolved"])
+
+    def test_the_image_script_asks_both_questions_and_never_fails_the_run(self):
+        script = ll_deploy.image_script(self.REFERENCE)
+        self.assertIn("docker load -i", script)
+        self.assertIn("# pinned-inspect", script)
+        self.assertIn("# guest-store", script)
+        self.assertIn("pinned_rc=", script)
+        # The reference is inspected by digest, never by bare repository.
+        self.assertIn("sha256:" + "ab" * 32, script)
+        self.assertNotIn("inspect --format '{{.Id}}' vprouter-gateway-lab\n", script)
+        # Read-only against the daemon: load, then inspect. Nothing is removed,
+        # tagged, pulled or pushed.
+        for word in ("docker rmi", "docker pull", "docker push", "docker tag",
+                     "docker run", "prune"):
+            self.assertNotIn(word, script)
+        self.assertTrue(script.rstrip().endswith("exit 0"))
 
 
 class DeployCrashSafetyTests(unittest.TestCase):

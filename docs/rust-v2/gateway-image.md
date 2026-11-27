@@ -276,8 +276,9 @@ The owner, not the guard, stages each exit's launch inputs
   is a symlink, has the wrong owner or mode, or is not a directory. Each
   exit has `<exit>.staging.json` (the `StagingEvidence` record) and
   `<exit>.launch.json` (the `LaunchSpec`).
-- **When.** Only under the allocation lock, after `image_pin::verify_local_pin`
-  and the confined create-or-start (`Origin::ExistingAdmitted`,
+- **When.** Only under the allocation lock, after the confined inspect child
+  has verified the image pin (`image_pin::verify_record` for a local pin,
+  `evidence::image` for a repo digest) and after the confined create-or-start (`Origin::ExistingAdmitted`,
   `RestartPolicy=no`, the §4.2 labels). Each file goes to a temporary name
   with `O_EXCL|O_NOFOLLOW`, is fsynced and renamed into place, and the
   directory is fsynced afterwards. Evidence is written first and the spec
@@ -286,16 +287,31 @@ The owner, not the guard, stages each exit's launch inputs
   checks `Admission::inspect_evidence` applies (`bind_staging`: spec
   validation plus image and worker identity), have the `vprouter_gateway_v1`
   kind, and carry the allocation this owner committed.
-- **Who reads it.** The guard reads only the spec, through
-  `GuardOwner::launch_spec()`, which checks it against the journal.
-  `StagingEvidence::parse` refuses every kind, so the evidence file is a
-  record and nobody parses it back. The owner reads only the public
+- **Who reads it.** The guard reads the spec through
+  `GuardOwner::launch_spec()`, which checks it against the journal, and the
+  evidence through `GuardOwner::staging()` (`staging::guard_evidence`): a
+  missing file is `LaunchUnavailable`, and
+  `StagingEvidence::parse_staged` accepts only the `vprouter_gateway_v1`
+  kind for the reviewed bundle's own gateway init (path, sha256 and size),
+  with no execution policy, before `bind_staging`. The operator entry point
+  `StagingEvidence::parse` still refuses every kind. The guard runs as root
+  with no filesystem confinement beyond the 0700 directory, and it reads the
+  spec from the same directory with the same reader just before. The owner
+  reads only the public
   configuration `/etc/vprouter/v2/config.json`, never a private profile, and
   `secret_boundary::pristine()` stays true.
-- **Status.** The pid, the start time from `/proc/<pid>/stat` and the image
-  identity need a confined container/image inspect child, because reading
-  Docker inspect would taint the owner. That child does not exist yet, so
-  start step 6b refuses with seam `Lifecycle` before any Docker write.
-  Writing, loading and accepting the pair are unit-tested. On a real host
-  this path is NOT_TESTED.
+- **Created record.** Between the create and the staged spec, the container
+  ID is kept in `<exit>.created.json` (same directory, same atomic write).
+  `staging::stop_target` returns the staged spec's container, or failing
+  that the created record, so the container is always the owner's to stop.
+- **Status.** The confined inspect child (`kernel/docker_inspect.rs`) reads
+  Docker inspect in a fork-and-die child under the query seccomp policy and
+  returns a fixed 139-byte packet echo-bound to its request. The parent pins
+  the pid and reads `/proc` itself, so `secret_boundary::pristine()` stays
+  true. The dispatch, the "no Docker write before a refusal" rule and the
+  evidence read-back are unit-tested. `container_lab` (privileged) drives the
+  children against the live daemon with the lab image. On a host without
+  AppArmor `docker-default`, the reviewed init exits at once, so only the
+  typed post-start refusal and its cleanup are exercised there. A staged
+  run on a real daemon (a KVM guest with AppArmor) is NOT_TESTED.
 

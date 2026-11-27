@@ -30,7 +30,7 @@ const STAGE: i32 = 110;
 const LIMIT: usize = vprouter_worker::localapi::MAX_ENROLLMENT_REPORT_BYTES;
 /// Enrollment waits on a control plane, so the window is minutes, not the two
 /// seconds a local validator gets. It is still bounded, and still the guard's.
-const MAX_WINDOW: f64 = 300.;
+pub(crate) const MAX_WINDOW: f64 = 300.;
 const ARGV0: &CStr = c"vprouter-worker-enroll";
 
 /// Where the role's network namespace comes from. Production hands over the

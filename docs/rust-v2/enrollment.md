@@ -146,6 +146,30 @@ rules:
 A guard whose stdin, stdout or stderr is a socket is refused by `verify()` by
 design, so the lab runs with `< /dev/null`.
 
+## The guard caller (WP-Q)
+
+`PendingEnrollment::start` takes one `EnrollmentContext<'a, 'f>`
+(`enrollment/initial.rs:150`): `'a` is what the running role borrows (the
+spec, the reviewed bundle, the parked daemon's `UnenrolledDaemon` descriptors),
+`'f` is what only the fork borrows (the image descriptor and the key
+registration). What the durable commit needs is copied into `Commit<'a>`
+(`initial.rs:163`).
+
+The product guard (`guard_lifecycle/product.rs:675`, see guard-lifecycle.md)
+builds the context only while the O-ladder is parked at O2:
+`Placement::DataNamespace(daemon.data)`, `localapi: daemon.localapi`,
+`KeyCustody::Retained` for an `Enroll` descriptor, and the image from
+`ReviewedBundle::enroll_image()` opened and revalidated under the reviewed
+root, never a caller digest. `seconds` is 120 (const-asserted within
+`enrollment_role::MAX_WINDOW`, now `pub(crate)`). The parked ladder's
+`service_parked()` runs every tick while the role is polled. A durable
+`Document` makes the guard run the stop half and exit 0 (D3).
+
+When the configuration names an `enrollment_key_file`, the guard opens it only
+through `initial::open_configured_key` (`initial.rs:390`), the protected
+root-owned `0600` secret reader, and enrolls with `KeyCustody::Configured`,
+so the key file is unlinked after commit.
+
 ## Failure behaviour
 
 * One enrollment at a time per guard (`Error::LockBusy`). A second `Enroll`
@@ -174,12 +198,13 @@ design, so the lab runs with `< /dev/null`.
   serves HTTP on a socketpair the guard created, which exercises descriptor
   custody, confinement and the full HTTP exchange of a real forked, seccomp'd,
   uid-65534 role — but not tailscaled's own authorization.
-* **`Role::WorkerEnroll` in the reviewed bundle.** `programs.rs` and
-  `programs-{amd64,arm64}.json` have no variant, path or policy string for
-  `vprouter-worker-enroll`, so the guard currently verifies the image against a
-  caller-supplied digest and length instead of a bundle lookup. The verification
-  itself (ownership, permissions, type, size, ELF shape, digest, inode identity
-  before and after) mirrors `programs::verify`.
+* **`Role::WorkerEnroll` in the reviewed bundle.** `programs.rs` has the
+  variant and `ReviewedBundle::enroll_image()` (`programs.rs:205`), but the
+  shipped `programs-{amd64,arm64}.json` have no `worker_enroll` entry, so the
+  lookup is `ExecutableMismatch` and the product guard answers
+  `enrollment_required` before any root, key or fork is used. The guard never
+  takes a caller-supplied digest; the lab tests still pass their own image to
+  `PendingEnrollment::start` directly.
 * **The owner's `SCM_RIGHTS` receive path** (WP-H) and the state-machine
   transition from `enrollment_required` to a `PreservedEnrollment` lifecycle
   (WP-F). This work package provides and tests the seam, not its callers.

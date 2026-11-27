@@ -14,7 +14,12 @@
 //!   engine PARKS: it never skips forward, never retries a missing dependency
 //!   by itself, and keeps servicing the heartbeat and the owner's requests;
 //! * the only way out of a park is the request that resolves it
-//!   (`Enroll` for `EnrollmentRequired`) or `Stop`;
+//!   (`Enroll` for `EnrollmentRequired`) or `Stop`. While parked the driver
+//!   still gets one bounded [`Driver::park`] turn per tick, so a parked
+//!   continuation (an `Unenrolled` daemon) keeps being serviced;
+//! * [`Advance::Restart`] (a durable change, e.g. a fresh enrollment, that
+//!   only a fresh lifecycle may act on) runs the stop half and returns
+//!   `Ok(())`: guard exit 0 without an owner `Stop` (integrator decision D3);
 //! * `Failed` is reported and returned; the driver's own `Drop` retains
 //!   custody (Offline, quarantine kept). Nothing here releases anything;
 //! * `Stop` runs the stop half in one fixed order and stops at the first
@@ -125,6 +130,11 @@ pub(crate) enum Advance {
     /// Still in flight (a continuation handle returned `None`); poll again on
     /// the next tick.
     Pending,
+    /// This lifecycle made a durable change it must not act on itself (D2/D3:
+    /// an enrollment document written while the ladder was parked). The
+    /// engine runs the complete stop half and returns `Ok(())`, so the owner
+    /// sees exit 0 without a `Stop` and starts a fresh lifecycle.
+    Restart,
 }
 
 /// The guard stop half, in its only order (brief WP-M item 5; P55 §2.4).
@@ -156,6 +166,10 @@ pub(crate) trait Driver {
     /// Start an enrollment with the owner-received key descriptor. The key is
     /// moved in and never read by the guard.
     fn enroll(&mut self, exit: &str, key: OwnedFd) -> Step<()>;
+    /// One bounded, nonblocking turn while the engine is parked. `Ok` keeps
+    /// the park; `Unavailable` re-parks on that seam; `Failed` fails the
+    /// parked step.
+    fn park(&mut self) -> Step<()>;
     /// One `OperationalExit::step` plus its publication.
     fn serve(&mut self) -> Step<()>;
     fn stop(&mut self, stage: StopStage) -> Step<Stopped>;
@@ -187,6 +201,8 @@ pub(crate) struct Engine<'a> {
     clock: &'a dyn Clock,
     last_beat: f64,
     last_serve: Option<f64>,
+    /// The current park was entered from `Serving`, not from a chain step.
+    serving_park: bool,
 }
 enum Exit {
     Continue,
@@ -201,6 +217,7 @@ impl<'a> Engine<'a> {
             clock,
             last_beat: f64::NEG_INFINITY,
             last_serve: None,
+            serving_park: false,
         }
     }
     fn beat_if_due(&mut self) -> Result<()> {
@@ -264,6 +281,7 @@ impl<'a> Engine<'a> {
             // reported here as well.
             Ok(()) => {
                 *state = State::Chain(step);
+                self.serving_park = false;
                 Ok(())
             }
             Err(StepError::Unavailable(seam)) => self.link.report(GuardProgress::Blocked {
@@ -317,6 +335,10 @@ impl<'a> Engine<'a> {
                         announced = Some(index);
                     }
                     match driver.step(step) {
+                        Ok(Advance::Restart) => {
+                            self.stop(driver)?;
+                            return Ok(());
+                        }
                         Ok(Advance::Done) if index + 1 == CHAIN.len() => {
                             self.link.report(GuardProgress::Running {
                                 step: GuardStep::Serving,
@@ -344,7 +366,28 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                State::Parked { .. } => {}
+                State::Parked { step, seam } => {
+                    let at = if self.serving_park {
+                        GuardStep::Serving
+                    } else {
+                        CHAIN[step]
+                    };
+                    match driver.park() {
+                        Ok(()) => {}
+                        Err(StepError::Unavailable(next)) if next == seam => {}
+                        Err(StepError::Unavailable(next)) => {
+                            self.link.report(GuardProgress::Blocked {
+                                step: at,
+                                reason: next.reason(),
+                            })?;
+                            state = State::Parked { step, seam: next };
+                        }
+                        Err(StepError::Failed(error)) => {
+                            self.link.report(GuardProgress::Failed { step: at })?;
+                            return Err(error);
+                        }
+                    }
+                }
                 State::Serving => {
                     let now = self.clock.now();
                     let due = self
@@ -363,6 +406,7 @@ impl<'a> Engine<'a> {
                                     step: CHAIN.len() - 1,
                                     seam,
                                 };
+                                self.serving_park = true;
                                 announced = None;
                             }
                             Err(StepError::Failed(error)) => {

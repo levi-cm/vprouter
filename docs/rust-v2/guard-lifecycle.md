@@ -1,17 +1,20 @@
-# Guard lifecycle (WP-M)
+# Guard lifecycle (WP-M, guard chain WP-Q)
 
 `guard_lifecycle::run(owner, link, GuardStart::new(deployment))` is the guard
 body. WP-L's fork closure calls it unchanged
-(`crates/vprouter-launch/src/guard_lifecycle.rs:59`).
+(`crates/vprouter-launch/src/guard_lifecycle.rs:59`). It creates a
+`product::Loaded` frame (the spec and reviewed bundle, loaded once and lent
+to every continuation) and runs the engine over `Product::new(owner, &loaded,
+deployment, exit_id)` (`guard_lifecycle.rs:62-64`).
 
 ## Layout
 
 | File | What |
 | --- | --- |
 | `guard_lifecycle.rs` | `GuardStart`, `run`, `BootClock`, `Heart for GuardOwner` |
-| `guard_lifecycle/engine.rs` | product-independent engine: chain, parking, request servicing, heartbeat, stop half |
-| `guard_lifecycle/product.rs` | the product `Driver`: what the guard can reach today |
-| `guard_lifecycle/tests.rs` | fake `OwnerLink`, fake clock, scripted driver (16 unit tests) |
+| `guard_lifecycle/engine.rs` | product-independent engine: chain, parking (with `Driver::park`), request servicing, heartbeat, stop half, `Advance::Restart` |
+| `guard_lifecycle/product.rs` | the product `Driver` and the seams it is written against (`Owner`, `Chain`, `Ladder`, `Enrolling`) |
+| `guard_lifecycle/tests.rs` | fake `OwnerLink`, fake clock, scripted driver, fake owner/chain/ladder/enrollment (28 unit tests) |
 | `guard_lifecycle/lab.rs`, `lab_main.rs` | privileged `operational_lab` (`harness = false`) |
 
 ## Engine
@@ -27,8 +30,17 @@ body. WP-L's fork closure calls it unchanged
   (`engine.rs:30,33`). A forced beat precedes every stop stage. Timing is
   never relaxed; the serve cadence is 5 s.
 - `StepError::Unavailable(seam)` reports `Blocked{step, seam.reason()}` once,
-  then parks. It never retries. `StepError::Failed` reports `Failed{step}` and
-  returns the error. It never stops or serves.
+  then parks. It never re-runs the step. While parked, **`Driver::park()` runs
+  on every tick** (`engine.rs:369`): `Ok` or the same seam keeps the park; a
+  different seam re-reports `Blocked` with the new reason; `Failed` reports
+  `Failed{step}` and returns. This is how a parked O-ladder is serviced.
+- `StepError::Failed` reports `Failed{step}` and returns the error. It never
+  stops or serves.
+- `Advance::Restart` (`engine.rs:137`, handled at `:338`): a durable change
+  this lifecycle cannot run under (a fresh enrollment). The engine runs the
+  complete stop half and returns `Ok(())`, so the guard exits 0 without an
+  owner `Stop` and the owner starts a fresh lifecycle (D3). No new
+  `guard_link` variant.
 - `Stop` reports `Running{Stopping}` first. Then it runs, in this only order:
   LocalAPI withdraw -> three-scope Offline + readback -> monitor stop ->
   tailscaled stop (state kept) -> container stop. It returns `Ok(())`, or
@@ -36,69 +48,136 @@ body. WP-L's fork closure calls it unchanged
   over a failure. Host quarantine is retained: nothing here touches the host
   scope.
 
-The WP-L integrator requests (`Running{Stopping}` before teardown, and polling
-`next_request()` while `Blocked{Operation, EnrollmentRequired}`) are both met
-by the engine as written. The tests are
-`stop_runs_the_guard_half_in_order_from_any_point` and
-`enroll_resolves_only_an_enrollment_park_and_reannounces_operation`.
-
 ## Seams and public reasons
 
 There is one fixed reason per seam and no catch-all (`engine.rs:96`).
 
 | Seam | Reason | Where the product meets it |
 | --- | --- | --- |
-| Configuration | `guard_unavailable` | `CONFIG` unreadable or not a protected public file |
-| OwnerCustody | `guard_unavailable` | Staging, Bootstrap: no `LaunchSpec`, allocation or chain reaches the guard |
-| ImageVerification | `image_pin_mismatch` | Container, after the configuration is bound and before any Docker write |
-| ContainerAdoption | `ambiguous_resources` | (driver contract; not reached by the product) |
+| Configuration | `guard_unavailable` | Container: `CONFIG` unreadable or not a protected public file |
+| OwnerCustody | `guard_unavailable` | Container: `launch_spec()` is `LaunchUnavailable`; Staging: no staging accessor; Bootstrap: no spine entry |
+| ImageVerification | `image_pin_mismatch` | (driver contract; the owner verifies the image under D1) |
+| ContainerAdoption | `ambiguous_resources` | (driver contract) |
 | HostAdmission | `host_firewall_legacy_unsupported` | (driver contract; the intended refusal on this host) |
-| Custody | `activation_pending` | Activation: no owned custody chain reaches the guard |
-| PublicStructure | `provider_unverified` | O1 `Handoff::prepare` refuses `LaunchUnavailable` until WP-N |
-| Enrollment | `enrollment_required` | Operation; O2 `DescriptorPolicy` without enrollment |
-| Supervision | `supervision_unverified` | (driver contract) |
+| Custody | `activation_pending` | Activation (and Operation before any ladder): no `RetainedCustody`/`ActivatedOwner` |
+| PublicStructure | `provider_unverified` | O1 refuses `LaunchUnavailable` until WP-R lands |
+| Enrollment | `enrollment_required` | O2 `DescriptorPolicy` (parked ladder); an `Enroll` that cannot run; a failed role |
+| Supervision | `supervision_unverified` | a stop stage the O-ladder has no verb for |
 
 **O1 is `provider_unverified`, not `activation_pending`.** By O1, A1–A6 are
-durable and the `ActivationResult` is journalled. Reporting "activation
-pending" would therefore be false. What is missing is the public structural
-verification of the provider path (`PublicStructure::{pin,verify,health}`).
-`operation_error` maps only these two known ladder refusals to seams. Any
-other error is `Failed` (`product.rs:103`).
+durable and the `ActivationResult` is journalled. What is missing is the
+public structural verification of the provider path. `operation_error`
+(`product.rs:155`) maps only the two known ladder refusals (O1
+`LaunchUnavailable`, O2 `DescriptorPolicy`) to seams; anything else is
+`Failed`. The owner's `enrollment_unavailable` is a `control_message`
+refusal, not a `StatusReason`, so an unrunnable enrollment is reported as
+`enrollment_required`.
 
-## Product reachability today
+## The product chain (WP-Q)
 
-- **Container.** The product reads `CONFIG` with
-  `vprouter_linux::storage::read(PublicFile)`. The path must be root-owned,
-  with no group/other write and nlink 1. The product then binds it to the
-  deployment digest (a mismatch is `OwnershipMismatch`) and to this guard's
-  exit (an unknown exit is `UnsupportedConfiguration`). It then blocks at
-  `ImageVerification` before any Docker verb runs.
-- **Staging / Bootstrap -> `guard_unavailable`.** **Activation ->
-  `activation_pending`.** **Operation -> `enrollment_required`.**
-- **Stop.** Only `ContainerStop` can hold a resource. It runs the confined
-  `docker_lifecycle` Stop verb with grace `STOP_GRACE = 6 s`. The verb's
-  budget is three stages of `3 s + grace` = 27 s, and `STOP_SLACK = 1 s` is
-  added because `docker_lifecycle::run` refuses any deadline shorter than the
-  budget. 27 + 1 + one 15 s interval <= 45 s. Docker's default 10 s grace
-  (39 s) is refused before any fork (`product.rs:50,53`).
-- **Authority.** `authority()` is `AuditAuthority::Remote(owner.host_audit(spec))`
-  (`product.rs:125`).
-- **Enrollment custody.** `start_enrollment` registers the key descriptor on
-  the guard's own `Registration` for exactly the duration of
-  `PendingEnrollment::start`, then drops it (`product.rs:134`).
+`Product<'g>` (`product.rs:465`) is written against four seams so every step
+is either real or a typed BLOCKED:
 
-### Enrollment circularity
+| Seam | Product implementation | Line |
+| --- | --- | --- |
+| `Owner` | `GuardOwner`: `launch_spec`, `journal().binds`, `host_audit`; `staging` refuses `LaunchUnavailable` | `product.rs:214,225` |
+| `Chain<'g>` | `OwnerChain`: Bootstrap -> `OwnerCustody`, Activation/Operation -> `Custody`, reviewed enroll image, stop `Absent` | `product.rs:280,347` |
+| `Ladder` | `Running<'g>` over `PendingOperation`/`OperationalExit` | `product.rs:300,373` |
+| `Enrolling` | `PendingEnrollment` | `product.rs:318,323` |
 
-`PendingEnrollment::start` needs an `EnrollmentContext`: a connected,
-peer-checked tailscaled LocalAPI stream and the DATA namespace. The LocalAPI
-exists only after O3 (`launch_daemon`). O2 refuses to install executors
-without an `AuthorizedEnrollment`. So the initial enrollment cannot run inside
-the O-ladder as ordered. The product's `enroll` checks the exit, drops the key
-unread, and stays `Blocked{Operation, enrollment_required}`. The resolution
-belongs to the plan owner. Either O3 runs before O2 for an unenrolled exit, or
-enrollment gets a pre-O2 daemon of its own. Keyless
-`PreservedEnrollment::load` on restart also needs the staged spec, which does
-not reach the guard yet.
+Per step:
+
+- **Container (D1)** (`product.rs:567`). `owner.launch_spec()`
+  (`LaunchUnavailable` -> `OwnerCustody`) -> `journal().binds(spec)` -> the
+  protected `CONFIG` (`storage::read(PublicFile)`; unreadable ->
+  `Configuration`) bound to the deployment digest and this exit
+  (`exit_facts`, `product.rs:107`) -> `bind_spec` (`product.rs:135`):
+  `spec.validate()`, same exit (`OwnershipMismatch`), same state dir
+  (`AllocationMismatch`), `spec.image_ref == gateway_image`
+  (`ImageMismatch`). The spec's `container_id` is the only container the stop
+  half ever stops. **The guard creates nothing.**
+- **Staging** (`product.rs:584`). `owner.staging(spec)` then
+  `spec.bind_staging`. The product owner has no accessor, so this is
+  `Blocked{Staging, guard_unavailable}` today.
+- **Bootstrap / Activation**. `chain.bootstrap(spec, staging)` and
+  `chain.activation()`. `OwnerChain` refuses both (see requests below).
+- **Operation** (`product.rs:602`). Builds the ladder once through
+  `chain.operation(spec, bundle, owner.authority(spec)?)`, where
+  `authority = AuditAuthority::Remote(owner.host_audit(spec)?)`
+  (`product.rs:189`). Then polls it each tick. The ladder is **retained on
+  every outcome**. When it parks at O2 (`unenrolled().is_some()`), the step is
+  `Blocked{Operation, enrollment_required}` and `Driver::park` calls
+  `service_parked()` every tick (`product.rs:799`). If the configuration
+  names an `enrollment_key_file`, the guard opens it with
+  `initial::open_configured_key` and starts the enrollment itself with
+  `KeyCustody::Configured`.
+- **Enrollment (D2)** (`enroll`, `product.rs:768`; `begin`, `:675`). Only
+  while parked: another exit -> `Failed(OwnershipMismatch)`; one in flight ->
+  `Failed(LockBusy)`; serving -> `Failed(OwnershipMismatch)`; no parked
+  daemon -> `Unavailable(Enrollment)`. Otherwise the `EnrollmentContext` is
+  the spec, the reviewed bundle, `BindingTemplate::new(ladder.binding())`,
+  `KeyCustody::Retained`, `Placement::DataNamespace(daemon.data)`,
+  `localapi: daemon.localapi`, and the image from
+  `reviewed_enroll_image` (`product.rs:263`): `ReviewedBundle::enroll_image()`
+  first, then `open(root, Role::WorkerEnroll)` + `revalidate`, never a caller
+  digest. `seconds = ENROLL_WINDOW = 120` (const-asserted within
+  `enrollment_role::MAX_WINDOW`). Each later Operation tick first services
+  the parked ladder, then polls the role (`product.rs:651`). Durable
+  `Document` -> `Advance::Restart` -> stop half -> `Ok(())`. A failed role ->
+  `Blocked{Operation, enrollment_required}` with the ladder kept.
+  **The shipped `programs-*.json` have no `worker_enroll`**, so
+  `enroll_image()` is `ExecutableMismatch` and the product answers
+  `enrollment_required` before any root or key is used.
+- **Serving**. `ladder.serve()` = `OperationalExit::step()` +
+  `publisher_poll()` on the 5 s cadence.
+- **Stop** (`product.rs:805+`). An enrollment in flight is dropped first
+  (`RoleChild` kills and reaps it). Container stop acts only on the
+  spec-named id; the other stages go to the ladder when one exists, else to
+  the chain. `Absent` is reported for what this lifecycle never created.
+  `Running::stop` (`product.rs:434`) implements ScopesOffline as
+  `OperationalExit::enter_offline()`; there is no withdraw, monitor or daemon
+  stop verb (WP-R request), so those stages are `Unavailable(Supervision)`
+  and the stop half halts there, before the container, rather than claim a
+  stop that did not happen.
+- **Container stop budget**. `docker_stop` (`product.rs:741`) runs the
+  confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages
+  of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`, plus one 15 s interval
+  <= 45 s. Docker's default 10 s grace is refused before any fork.
+- **Enrollment custody**. `start_enrollment` (`product.rs:198`) registers the
+  key descriptor for exactly the duration of `PendingEnrollment::start`.
+
+### Why the guard does not inspect Docker itself
+
+The brief asks for container identity verification "via the unchanged
+`Admission::inspect_evidence` order". The in-process `DockerClient` marks the
+process as having taken ingress for good
+(`vprouter-linux/src/docker.rs:258-260`). After that `PendingOperation::new`
+and every confined-role fork refuse the guard. `journal().inspect(Container)`
+cannot stand in either: before the spine, the owner's `ExternalOwner` answers
+`OwnershipMismatch`, and the guard's client then marks the link failed. So
+the identity checks belong to the owner's confined inspection and reach the
+guard as staging evidence (request P1).
+
+### WP-Q requests
+
+- **P1 (WP-P, owner.rs near `launch_spec`, `:421`)**:
+  `GuardOwner::staging(&self, spec: &LaunchSpec) -> Result<StagingEvidence>`,
+  the evidence the owner's confined inspection verified for the staged
+  container. Product use: `Owner::staging` (`product.rs:232`).
+- **P2 (WP-P)**: a guard-side spine entry: a `PendingValidation`-equivalent
+  over the remote `JournalClient`, the `Rc<OwnerDomain>`, the validated
+  protected profiles and the allocation store lock, or a `GuardOwner`
+  accessor that returns the bootstrapped owner for the staged spec.
+  Product use: `Chain::bootstrap`.
+- **P3 (network crate / kernel)**: the `RetainedCustody::new` inputs: the
+  `VerifiedVethHostMove` and `VerifiedWireguardMove` (`kernel/host_link.rs:46`,
+  `kernel/wireguard_role.rs:43`), an `Enforcement`, and a `HostAuthority`
+  outside `host_admission`'s poll (refused on this host). Product use:
+  `Chain::activation`.
+- **R1 (WP-R, running.rs)**: `PendingOperation::enter_offline()`, and on
+  `OperationalExit`/`PendingOperation` `withdraw_localapi()`,
+  `stop_monitor()`, `stop_daemon()` (state kept), each with readback.
+  Product use: `Running::stop`.
 
 ## A6 and the journal (activation.md)
 
@@ -128,45 +207,64 @@ Offline job is introduced.
 ## Tests
 
 ```sh
-nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle
-nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib activation
-nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test operational_lab
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle   # 28 passed
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib enrollment        # 16 passed
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test operational_lab --no-run
+sudo -n modprobe dummy numdummies=0
 sudo -n target/debug/deps/operational_lab-<hash> --ignored < /dev/null
 ```
+
+Unit tests over the fakes cover: each BLOCKED mapping (owner spec, binds,
+configuration, every spec/config mismatch, staging, the product chain, O1,
+O2, chain refusals); a parked ladder serviced every tick and never dropped
+until the driver is; `Enroll` while parked -> enrollment (Retained custody,
+DATA placement, the parked daemon's descriptors, the chain's reviewed image)
+-> stop half -> `Ok(())` with no owner `Stop`; `Enroll` refused unless parked
+(no ladder, pending ladder, serving, no reviewed image, in flight); a failed
+role re-parks with the ladder kept; a configured key file goes only through
+the protected reader; the stop half covers only what exists; the heartbeat
+bound holds over each product run; the shipped bundle has no
+`worker_enroll`.
 
 `operational_lab` checks that it is root and single-threaded. It then enters a
 private network namespace and verifies that it holds only `lo`. It builds a
 local busybox image labelled `vprouter.test=<nonce>` by `docker import`, with
 no pull, and runs each container with `--network none`. It drives the real
-`Product` through the real `Engine` with a scheduled `OwnerLink`:
+`Product` (product `OwnerChain`, product enrollment starter) through the real
+`Engine`, with a `LabOwner` whose spec is lab-staged as a root `0600` file
+read by `LaunchSpec::load`:
 
-- `configuration_unavailable`: missing config ->
-  `Blocked{Container, guard_unavailable}`, then the stop half.
+- `configuration_unavailable`: no staged spec, then a staged spec with no
+  config -> `Blocked{Container, guard_unavailable}` both times, then the stop
+  half.
 - `configuration_refusals`: foreign deployment digest -> `OwnershipMismatch`;
-  unknown exit -> `UnsupportedConfiguration`.
-- `blocked_then_stopped`: a running labelled container, `Enroll` at 1 s and
-  `Stop` at 2 s. The expected sequence is `Running{Container}`,
-  `Blocked{Container, image_pin_mismatch}`, `Running{Stopping}`, `Ok(())`. The
-  container is stopped through the confined verb, about 3.5 s.
-- `stop_fault`: the container is removed under the guard ->
+  disabled exit -> `UnsupportedConfiguration`.
+- `blocked_then_stopped`: the spec names a running labelled container.
+  `Running{Container}`, `Running{Staging}`, `Blocked{Staging,
+  guard_unavailable}`, `Enroll` at 1 s routed without unparking, `Stop` at
+  2 s -> `Running{Stopping}`, `Ok(())`. The spec-named container is stopped
+  through the confined verb (3.25 s).
+- `stop_fault`: the spec names a container removed under the guard ->
   `Failed{Stopping}`, `Err(ChildFailed)`. Six or more beats, none late.
 
 Cleanup removes containers by ID and then sweeps by label. It removes the
-image by ID and the `/run/vprouter-v2-test-<nonce>` dir. Recorded 2026-11-26:
+image by ID and the `/run/vprouter-v2-test-<nonce>` dir. Recorded 2026-11-27:
 4 scenarios passed; 0 labelled containers and 0 labelled images left; host
 `ip -br link` unchanged (`lo enp3s0 tailscale0 docker0`).
 
 ## NOT_TESTED
 
-- `ActivatedOwner` with a live `RetainedCustody`. The moves, `HostAuthority`
-  and `Enforcement` are produced only by confined roles, and the network
-  crate's lab exports only `activation_chain`. Its policy binding is
-  unit-tested, and A6 journalling is tested with a fake custody.
-- Product Staging through Serving, and the O-ladder under the guard. No
-  `LaunchSpec`, allocation or chain reaches the guard.
-- Product `enroll` -> `start` -> `poll` -> `into_authorized`, and
-  `PreservedEnrollment::load`. See the circularity above.
-- Product container creation. The gateway image pin has no confined query,
-  and the `vprouter.test` label on `GatewayCreate` is `cfg(test)` only in
-  vprouter-linux. The lab therefore creates its container with the docker CLI
-  and lets the product stop it.
+- Lab spine -> `ActivatedOwner` with a real `RetainedCustody` -> A6 -> stop
+  half. Unreachable from launch: requests P2 and P3. A6 journalling is
+  tested with a fake custody, and `RetainedCustody`'s policy binding is
+  unit-tested.
+- `Running` (the real `Ladder`) under the guard, and real `service_parked`.
+  The frozen stubs return `None`/`Ok`, and no `ActivatedOwner` reaches the
+  guard.
+- Real enrollment through the product: the reviewed bundle has no
+  `worker_enroll` image. The enrollment role itself is lab-tested in
+  `enrollment_lab`.
+- `KeyCustody::Configured` with a real protected key file (unit tests cover
+  only the refusal; a direct-mode exit may not name a key file).
+- `PreservedEnrollment::load` on the fresh lifecycle after `Restart` (owner
+  side, WP-P).

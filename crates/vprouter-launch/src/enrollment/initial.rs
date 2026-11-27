@@ -139,17 +139,32 @@ impl KeyCustody {
 /// Everything the guard contributes to one enrollment. The spec and bundle are
 /// borrowed, not cloned, so the document can only ever be bound to the exact
 /// launch that asked for it.
-pub(in super::super) struct EnrollmentContext<'a> {
+///
+/// Two lifetimes: `'a` (spec, bundle) lives as long as the
+/// [`PendingEnrollment`], because the commit binds the document to them; `'f`
+/// (LocalAPI, DATA namespace, role image) only has to outlive `start`, which
+/// hands the descriptors to the role and keeps none of them. That split is
+/// what lets the guard keep servicing the parked `Unenrolled` ladder these
+/// descriptors are borrowed from (`PendingOperation::service_parked` needs
+/// `&mut`) for as long as the role runs.
+pub(in super::super) struct EnrollmentContext<'a, 'f> {
     pub(in super::super) spec: &'a LaunchSpec,
     pub(in super::super) bundle: &'a ReviewedBundle,
     pub(in super::super) binding: BindingTemplate,
     pub(in super::super) custody: KeyCustody,
-    pub(in super::super) placement: Placement<'a>,
-    pub(in super::super) localapi: BorrowedFd<'a>,
-    pub(in super::super) image: BorrowedFd<'a>,
-    pub(in super::super) image_sha256: &'a str,
+    pub(in super::super) placement: Placement<'f>,
+    pub(in super::super) localapi: BorrowedFd<'f>,
+    pub(in super::super) image: BorrowedFd<'f>,
+    pub(in super::super) image_sha256: &'f str,
     pub(in super::super) image_bytes: u64,
     pub(in super::super) seconds: f64,
+}
+/// What `commit` needs once the role is running: no descriptor borrows.
+struct Commit<'a> {
+    spec: &'a LaunchSpec,
+    bundle: &'a ReviewedBundle,
+    binding: BindingTemplate,
+    custody: KeyCustody,
 }
 
 /// A one-pointer continuation handle. Dropping it kills and retires the role,
@@ -158,7 +173,7 @@ pub(in super::super) struct EnrollmentContext<'a> {
 pub(in super::super) struct PendingEnrollment<'a> {
     child: enrollment_role::RoleChild,
     directory: OwnedFd,
-    context: EnrollmentContext<'a>,
+    context: Commit<'a>,
     _flight: SingleFlight,
     // The state directory is a guard-held descriptor for the whole enrollment,
     // so it is registered: the role spawner runs `inventory::verify()`, which
@@ -214,7 +229,7 @@ impl<'a> PendingEnrollment<'a> {
     pub(in super::super) fn start(
         key: OwnedFd,
         exit: &str,
-        context: EnrollmentContext<'a>,
+        context: EnrollmentContext<'a, '_>,
     ) -> Result<Self> {
         // The whole flow is only sound while no process above the role has read
         // a secret. Checked here as well as in the role spawner.
@@ -258,7 +273,12 @@ impl<'a> PendingEnrollment<'a> {
         Ok(Self {
             child,
             directory,
-            context,
+            context: Commit {
+                spec: context.spec,
+                bundle: context.bundle,
+                binding: context.binding,
+                custody: context.custody,
+            },
             _flight: flight,
             _registration: registration,
         })
@@ -362,6 +382,23 @@ fn open_parent(path: &Path) -> Result<(OwnedFd, &OsStr)> {
     )
     .map_err(|_| Error::UnsafeInput)?;
     Ok((directory, name))
+}
+/// `KeyCustody::Configured`: open `config::Exit::enrollment_key_file` for the
+/// role without reading a byte of it. The parent is opened by path once, the
+/// file beneath it with `NOFOLLOW`, and `verify_auth_key` checks metadata only
+/// (owner, mode, type, size), exactly as `start` and `KeyCustody::remove` do.
+pub(in super::super) fn open_configured_key(path: &Path) -> Result<OwnedFd> {
+    let (directory, name) = open_parent(path)?;
+    let key = fs::openat(
+        &directory,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::UnsafeInput)?;
+    vprouter_core::control_message::verify_auth_key(key.as_fd(), trusted())
+        .map_err(|_| Error::UnsafeInput)?;
+    Ok(key)
 }
 fn present(directory: impl AsFd, name: impl rustix::path::Arg) -> Result<bool> {
     match fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -484,7 +521,7 @@ mod tests {
         template: Binding,
         fd: BorrowedFd<'a>,
         sha: &'a str,
-    ) -> EnrollmentContext<'a> {
+    ) -> EnrollmentContext<'a, 'a> {
         EnrollmentContext {
             spec,
             bundle,

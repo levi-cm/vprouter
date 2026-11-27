@@ -57,6 +57,10 @@ impl engine::Clock for BootClock {
 /// A BLOCKED step parks the guard (heartbeat and requests still serviced)
 /// until `Stop`, or until `Enroll` resolves an `enrollment_required` park.
 pub(crate) fn run(owner: &GuardOwner, link: &dyn OwnerLink, start: GuardStart) -> Result<()> {
-    let mut driver = product::Product::new(start.deployment, owner.domains().exit_id());
+    // Loaded once per lifecycle and lent to every continuation the driver
+    // starts; it outlives the driver, so no handle borrows the driver itself.
+    let loaded = product::Loaded::default();
+    let mut driver =
+        product::Product::new(owner, &loaded, start.deployment, owner.domains().exit_id());
     engine::Engine::new(link, owner, &BootClock).run(&mut driver)
 }

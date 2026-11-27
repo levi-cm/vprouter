@@ -1,30 +1,38 @@
 //! Privileged `operational_lab` (harness = false, `--ignored` only).
 //!
-//! Runs the REAL [`Engine`] over the REAL product [`Product`] with the real
+//! Runs the REAL [`Engine`] over the REAL product [`Product`] (with the
+//! product [`OwnerChain`] and the product enrollment starter) and the real
 //! [`BootClock`], inside a disposable network namespace, against Docker
-//! resources this lab creates and labels `vprouter.test=<nonce>`:
+//! resources this lab creates and labels `vprouter.test=<nonce>`. The owner
+//! is a [`LabOwner`]: the lab stages the launch spec exactly where the owner
+//! would hand one over (a root-owned `0600` file read by `LaunchSpec::load`),
+//! naming the container the lab started (D1: the guard creates nothing).
 //!
-//! 1. `configuration_unavailable`: no config at the lab path →
-//!    `Blocked{Container, guard_unavailable}`, then a complete stop half.
+//! 1. `configuration_unavailable`: no staged spec →
+//!    `Blocked{Container, guard_unavailable}` (`LaunchUnavailable`); a staged
+//!    spec but no configuration → the same public reason; each time a complete
+//!    stop half that touches nothing.
 //! 2. `configuration_refusals`: a foreign deployment digest and a disabled
 //!    exit → `Failed{Container}` with the typed error, no stop half.
-//! 3. `blocked_then_stopped`: a valid root-owned configuration → the real
-//!    configuration binding runs and the step stops at image verification
-//!    (`Blocked{Container, image_pin_mismatch}`) BEFORE any Docker write; an
+//! 3. `blocked_then_stopped`: a staged spec naming a running, labelled,
+//!    `NetworkMode none` container plus a valid root-owned configuration →
+//!    Container binds (spec ↔ configuration ↔ exit) and Staging blocks on the
+//!    owner's staging accessor (`Blocked{Staging, guard_unavailable}`); an
 //!    `Enroll` is routed but cannot unpark it; `Stop` runs the stop half and
-//!    the held, labelled, `NetworkMode none` container is stopped through the
-//!    confined `kernel::docker_lifecycle` child. The heartbeat never misses.
-//! 4. `stop_fault`: the held container no longer exists → `Failed{Stopping}`
-//!    after the four earlier stop stages, and the error is returned.
+//!    the SPEC-NAMED container is stopped through the confined
+//!    `kernel::docker_lifecycle` child. The heartbeat never misses.
+//! 4. `stop_fault`: the spec names a container that no longer exists →
+//!    `Failed{Stopping}` after the four earlier stop stages.
 //!
 //! Cleanup is by recorded ID first and then by label, and is checked.
-//! Activation/Operation with a real `RetainedCustody` are NOT reached: the
-//! verified moves, the `HostAuthority` and an `Enforcement` can only be
-//! produced by roles launch cannot drive from here (guard-lifecycle.md).
+//! Bootstrap, Activation (a real `RetainedCustody` through A6) and Operation
+//! are NOT reached: the spine entry and the custody inputs are owner/role
+//! products launch cannot obtain here (guard-lifecycle.md, "WP-Q requests").
 use super::super::guard_link::{GuardProgress, GuardRequest, GuardStep, OwnerLink};
+use super::super::{Error, LaunchSpec, StagingEvidence, audit::AuditAuthority};
 use super::BootClock;
 use super::engine::{Clock, Engine, HEARTBEAT_CONTRACT, HEARTBEAT_INTERVAL, Heart, TICK};
-use super::product::Product;
+use super::product::{self, OwnerChain, Product};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -85,7 +93,7 @@ struct Driven {
     reports: Vec<GuardProgress>,
     beats: Vec<f64>,
 }
-fn drive(mut product: Product, requests: Vec<(f64, Request)>) -> Driven {
+fn drive(product: &mut Product<'_>, requests: Vec<(f64, Request)>) -> Driven {
     let start = BootClock.now();
     let link = LabLink {
         reports: RefCell::default(),
@@ -97,7 +105,7 @@ fn drive(mut product: Product, requests: Vec<(f64, Request)>) -> Driven {
         ),
     };
     let heart = LabHeart::default();
-    let result = Engine::new(&link, &heart, &BootClock).run(&mut product);
+    let result = Engine::new(&link, &heart, &BootClock).run(product);
     Driven {
         result,
         reports: link.reports.take(),
@@ -113,6 +121,52 @@ fn expect<T: PartialEq + std::fmt::Debug>(what: &str, got: T, want: T) -> LabRes
 }
 fn running(step: GuardStep) -> GuardProgress {
     GuardProgress::Running { step }
+}
+
+// ---------------------------------------------------------------------------
+// Owner.
+
+/// The lab's owner side: the staged spec is read from disk with the same
+/// `LaunchSpec::load` (root-owned `0600`, single link) any owner-staged spec
+/// must pass. There is no journal in the lab, so `binds` accepts; staging
+/// evidence and host audit are refused exactly as the product owner refuses
+/// them today.
+struct LabOwner {
+    spec: PathBuf,
+}
+impl product::Owner for LabOwner {
+    fn launch_spec(&self) -> super::super::Result<LaunchSpec> {
+        if !self.spec.exists() {
+            return Err(Error::LaunchUnavailable);
+        }
+        LaunchSpec::load(&self.spec)
+    }
+    fn binds(&self, _spec: &LaunchSpec) -> super::super::Result<()> {
+        Ok(())
+    }
+    fn staging(&self, _spec: &LaunchSpec) -> super::super::Result<StagingEvidence> {
+        Err(Error::LaunchUnavailable)
+    }
+    fn authority(&self, _spec: &LaunchSpec) -> super::super::Result<AuditAuthority> {
+        Err(Error::LaunchUnavailable)
+    }
+}
+fn lab_product<'g>(
+    owner: &'g LabOwner,
+    loaded: &'g product::Loaded,
+    deployment: [u8; 32],
+    exit: &str,
+    config: &Path,
+) -> Product<'g> {
+    Product::with(
+        owner,
+        loaded,
+        deployment,
+        exit,
+        config.to_owned(),
+        Box::new(OwnerChain),
+        product::start_reviewed,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -198,18 +252,36 @@ impl Resources {
     /// Root-owned 0755 directory, 0644 file, single link: the shape the
     /// protected `storage::read(PublicFile)` requires.
     fn write_config(&self, bytes: &[u8]) -> LabResult<PathBuf> {
+        self.write("config.json", 0o644, bytes)
+    }
+    /// The owner-staged spec: root-owned `0600`, the shape `LaunchSpec::load`
+    /// requires. Replaced per scenario (a fresh file, never edited in place).
+    fn stage_spec(&self, spec: &LaunchSpec) -> LabResult<PathBuf> {
+        let path = self.spec_path();
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("rm spec: {e}"))?;
+        }
+        let bytes = serde_json::to_vec(spec).map_err(|e| e.to_string())?;
+        self.write("spec.json", 0o600, &bytes)
+    }
+    fn spec_path(&self) -> PathBuf {
+        self.dir.join("spec.json")
+    }
+    fn write(&self, name: &str, mode: u32, bytes: &[u8]) -> LabResult<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        std::fs::DirBuilder::new()
-            .mode(0o755)
-            .create(&self.dir)
-            .map_err(|e| format!("mkdir: {e}"))?;
-        let path = self.dir.join("config.json");
+        if !self.dir.exists() {
+            std::fs::DirBuilder::new()
+                .mode(0o755)
+                .create(&self.dir)
+                .map_err(|e| format!("mkdir: {e}"))?;
+        }
+        let path = self.dir.join(name);
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(mode)
             .open(&path)
-            .map_err(|e| format!("config: {e}"))?;
+            .map_err(|e| format!("{name}: {e}"))?;
         std::io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())?;
         Ok(path)
     }
@@ -323,14 +395,30 @@ impl Resources {
 // ---------------------------------------------------------------------------
 // Scenarios.
 
+/// Configuration bound to the fixture spec (deployment `launchlab`, exit
+/// `one`), plus a disabled exit `b`.
 fn fixture() -> (Vec<u8>, [u8; 32]) {
-    use sha2::Digest;
-    let config = super::super::runtime::status::tests::config();
-    let deployment: [u8; 32] = sha2::Sha256::digest(
-        format!("vprouter-v2-deployment-owner-v1:{}", config.deployment_id).as_bytes(),
-    )
-    .into();
+    let (bytes, deployment) = super::tests::spec_config(None);
+    let mut config: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if let Some(exits) = config["exits"].as_array_mut() {
+        exits.push(serde_json::json!({
+            "id": "b", "enabled": false, "state_dir": "/var/lib/launchlab/b",
+            "mode": {"kind": "direct"}
+        }));
+    }
     (serde_json::to_vec(&config).unwrap_or_default(), deployment)
+}
+/// The fixture spec naming a container this lab started, with the start time
+/// Docker reports for it. Not an identity proof: the owner's confined
+/// inspection (Staging) is what binds the rest, and it is blocked here.
+fn spec_for(id: &ContainerId) -> LabResult<LaunchSpec> {
+    let (mut spec, _) = super::tests::spec_and_staging();
+    spec.container_id = id.as_str().to_owned();
+    let started = docker(&["inspect", "--format", "{{.State.StartedAt}}", id.as_str()])?;
+    if super::super::spec::valid_start(&started) {
+        spec.started_at = started;
+    }
+    Ok(spec)
 }
 
 fn check_heartbeat(beats: &[f64]) -> LabResult<()> {
@@ -348,40 +436,63 @@ fn check_heartbeat(beats: &[f64]) -> LabResult<()> {
     Ok(())
 }
 
+fn blocked_at(step: GuardStep) -> GuardProgress {
+    GuardProgress::Blocked {
+        step,
+        reason: StatusReason::GuardUnavailable,
+    }
+}
+
 fn configuration_unavailable(r: &Resources) -> LabResult<()> {
     let (_, deployment) = fixture();
-    let product = Product::lab(deployment, "a", r.dir.join("absent.json"), None);
-    let d = drive(product, vec![(1.0, Request::Stop)]);
-    expect("result", d.result, Ok(()))?;
-    expect(
-        "reports",
-        d.reports,
-        vec![
-            running(GuardStep::Container),
-            GuardProgress::Blocked {
-                step: GuardStep::Container,
-                reason: StatusReason::GuardUnavailable,
-            },
-            running(GuardStep::Stopping),
-        ],
-    )?;
-    check_heartbeat(&d.beats)
+    let owner = LabOwner {
+        spec: r.spec_path(),
+    };
+    // No staged spec, then a staged spec without a configuration file.
+    for staged in [false, true] {
+        if staged {
+            let (spec, _) = super::tests::spec_and_staging();
+            r.stage_spec(&spec)?;
+        }
+        let loaded = product::Loaded::default();
+        let mut product = lab_product(
+            &owner,
+            &loaded,
+            deployment,
+            "one",
+            &r.dir.join("absent.json"),
+        );
+        let d = drive(&mut product, vec![(1.0, Request::Stop)]);
+        expect("result", d.result, Ok(()))?;
+        expect(
+            "reports",
+            d.reports,
+            vec![
+                running(GuardStep::Container),
+                blocked_at(GuardStep::Container),
+                running(GuardStep::Stopping),
+            ],
+        )?;
+        expect("container held", product.holds_container(), false)?;
+        check_heartbeat(&d.beats)?;
+    }
+    Ok(())
 }
 
 fn configuration_refusals(r: &Resources, config: &Path) -> LabResult<()> {
     let (_, deployment) = fixture();
     let mut foreign = deployment;
     foreign[31] ^= 1;
+    let owner = LabOwner {
+        spec: r.spec_path(),
+    };
     for (deployment, exit, error) in [
-        (foreign, "a", super::super::Error::OwnershipMismatch),
-        (
-            deployment,
-            "b",
-            super::super::Error::UnsupportedConfiguration,
-        ),
+        (foreign, "one", Error::OwnershipMismatch),
+        (deployment, "b", Error::UnsupportedConfiguration),
     ] {
-        let product = Product::lab(deployment, exit, config.to_owned(), None);
-        let d = drive(product, vec![(30.0, Request::Stop)]);
+        let loaded = product::Loaded::default();
+        let mut product = lab_product(&owner, &loaded, deployment, exit, config);
+        let d = drive(&mut product, vec![(30.0, Request::Stop)]);
         expect("result", d.result, Err(error))?;
         expect(
             "reports",
@@ -405,11 +516,16 @@ fn blocked_then_stopped(r: &mut Resources, config: &Path, image: &str) -> LabRes
         docker(&["inspect", "--format", "{{.State.Running}}", id.as_str()])?,
         "true".into(),
     )?;
-    let product = Product::lab(deployment, "a", config.to_owned(), Some(id.clone()));
+    r.stage_spec(&spec_for(&id)?)?;
+    let owner = LabOwner {
+        spec: r.spec_path(),
+    };
+    let loaded = product::Loaded::default();
+    let mut product = lab_product(&owner, &loaded, deployment, "one", config);
     let started = BootClock.now();
     let d = drive(
-        product,
-        vec![(1.0, Request::Enroll("a")), (2.0, Request::Stop)],
+        &mut product,
+        vec![(1.0, Request::Enroll("one")), (2.0, Request::Stop)],
     );
     let elapsed = BootClock.now() - started;
     expect("result", d.result, Ok(()))?;
@@ -418,14 +534,13 @@ fn blocked_then_stopped(r: &mut Resources, config: &Path, image: &str) -> LabRes
         d.reports,
         vec![
             running(GuardStep::Container),
-            GuardProgress::Blocked {
-                step: GuardStep::Container,
-                reason: StatusReason::ImagePinMismatch,
-            },
+            running(GuardStep::Staging),
+            blocked_at(GuardStep::Staging),
             running(GuardStep::Stopping),
         ],
     )?;
     check_heartbeat(&d.beats)?;
+    expect("container released", product.holds_container(), false)?;
     expect(
         "running after",
         docker(&["inspect", "--format", "{{.State.Running}}", id.as_str()])?,
@@ -441,12 +556,17 @@ fn blocked_then_stopped(r: &mut Resources, config: &Path, image: &str) -> LabRes
     Ok(())
 }
 
-fn stop_fault(r: &mut Resources, image: &str) -> LabResult<()> {
+fn stop_fault(r: &mut Resources, config: &Path, image: &str) -> LabResult<()> {
     let (_, deployment) = fixture();
     let id = r.container(image, false)?;
+    r.stage_spec(&spec_for(&id)?)?;
     docker(&["rm", id.as_str()])?;
-    let product = Product::lab(deployment, "a", r.dir.join("absent.json"), Some(id));
-    let d = drive(product, vec![(0.5, Request::Stop)]);
+    let owner = LabOwner {
+        spec: r.spec_path(),
+    };
+    let loaded = product::Loaded::default();
+    let mut product = lab_product(&owner, &loaded, deployment, "one", config);
+    let d = drive(&mut product, vec![(0.5, Request::Stop)]);
     if d.result.is_ok() {
         return Err("stop of a removed container succeeded".into());
     }
@@ -456,10 +576,8 @@ fn stop_fault(r: &mut Resources, image: &str) -> LabResult<()> {
         d.reports,
         vec![
             running(GuardStep::Container),
-            GuardProgress::Blocked {
-                step: GuardStep::Container,
-                reason: StatusReason::GuardUnavailable,
-            },
+            running(GuardStep::Staging),
+            blocked_at(GuardStep::Staging),
             running(GuardStep::Stopping),
             GuardProgress::Failed {
                 step: GuardStep::Stopping,
@@ -484,7 +602,7 @@ fn scenarios(r: &mut Resources) -> LabResult<()> {
     println!("operational_lab: blocked_then_stopped");
     blocked_then_stopped(r, &config, &image)?;
     println!("operational_lab: stop_fault");
-    stop_fault(r, &image)?;
+    stop_fault(r, &config, &image)?;
     Ok(())
 }
 

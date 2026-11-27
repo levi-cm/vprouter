@@ -209,8 +209,76 @@ impl SdNotify {
 pub(crate) struct RunitNotify {
     runit: Arc<Runit>,
     feeder: Option<WatchdogFeeder>,
+    latch: Latch,
+}
+
+/// The runit readiness latch (W5-F finding 5): the status text and whether
+/// the owner may stamp `Supervised`, the only phase `sv check` accepts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Latch {
     status: String,
     supervised: bool,
+}
+impl Default for Latch {
+    fn default() -> Self {
+        Self {
+            status: "starting".into(),
+            supervised: false,
+        }
+    }
+}
+/// One runit readiness event.
+#[derive(Clone, Copy, Debug)]
+enum Event<'a> {
+    Ready,
+    Feed,
+    Status(&'a str),
+    Stopping,
+    /// The owner can no longer uphold readiness ([`Notify::revoke`]).
+    Revoke(&'a str),
+}
+impl Latch {
+    fn phase(&self) -> Phase {
+        if self.supervised {
+            Phase::Supervised
+        } else {
+            Phase::Starting
+        }
+    }
+    /// Write the stamp for `event` through `stamp`. The latch is SET only
+    /// once a READY stamp was written; `Stopping` and `Revoke` CLEAR it
+    /// before their stamp is written, so a failed write never leaves
+    /// readiness latched; feeds and status lines keep it as it is. A
+    /// cleared latch never stamps `Supervised`, whatever the status says.
+    fn apply(
+        &mut self,
+        event: Event<'_>,
+        stamp: impl FnOnce(Phase, &str) -> Result<()>,
+    ) -> Result<()> {
+        match event {
+            Event::Ready => {
+                stamp(Phase::Supervised, "supervised")?;
+                self.supervised = true;
+                self.status = "supervised".into();
+                Ok(())
+            }
+            Event::Stopping => {
+                self.supervised = false;
+                self.status = "stopping".into();
+                stamp(Phase::Stopping, &self.status)
+            }
+            Event::Revoke(status) => {
+                self.supervised = false;
+                self.status = status.into();
+                stamp(Phase::Starting, &self.status)
+            }
+            Event::Status(status) => {
+                self.status = status.into();
+                stamp(self.phase(), &self.status)
+            }
+            Event::Feed => stamp(self.phase(), &self.status),
+        }
+    }
 }
 
 /// Manager-neutral readiness handle with monotonic watchdog sequencing.
@@ -227,9 +295,35 @@ impl Notify {
         Self::Runit(RunitNotify {
             runit,
             feeder,
-            status: "starting".into(),
-            supervised: false,
+            latch: Latch::default(),
         })
+    }
+    /// Withdraw readiness the owner can no longer uphold (W5-F finding 5):
+    /// its guard was lost, or a new lifecycle begins (D3).
+    ///
+    /// - runit: the latch is cleared, then a non-supervised (`Starting`)
+    ///   stamp carrying `status` replaces the `Supervised` one, so `sv check`
+    ///   fails at once (`NotSupervised`); later status lines and feeds keep
+    ///   stamping `Starting` until a new READY is written.
+    /// - systemd: `READY=1` is a one-shot start notification that the
+    ///   protocol cannot withdraw, so the owner sends `STATUS=<status>` and
+    ///   the status document (`supervised: false`) is the authoritative
+    ///   readiness. When the owner cannot re-establish readiness (unproven
+    ///   executors, a failed revoke, TERM) it runs the stop sequence, which
+    ///   sends `STOPPING=1`, and exits non-zero, so systemd records the
+    ///   failure and restarts the unit.
+    pub(crate) fn revoke(&mut self, status: &str) -> Result<()> {
+        let message = Notification::Status(status);
+        message.encode()?;
+        match self {
+            Self::Systemd { sd, .. } => sd.send(&message),
+            Self::Runit(state) => {
+                let runit = &state.runit;
+                state
+                    .latch
+                    .apply(Event::Revoke(status), |phase, status| runit.stamp(phase, status))
+            }
+        }
     }
     pub(crate) fn send(&mut self, message: Notification<'_>) -> Result<()> {
         message.encode()?;
@@ -244,39 +338,23 @@ impl Notify {
                 sd.send(&message)
             }
             Self::Runit(state) => {
-                let phase = match message {
-                    Notification::Ready(_) => {
-                        state.supervised = true;
-                        state.status = "supervised".into();
-                        Phase::Supervised
-                    }
+                let event = match message {
+                    Notification::Ready(_) => Event::Ready,
                     Notification::Watchdog { seq } => {
                         if let Some(feeder) = state.feeder.as_mut()
                             && feeder.feed()? != seq
                         {
                             return Err(Error::UnsafeInput);
                         }
-                        if state.supervised {
-                            Phase::Supervised
-                        } else {
-                            Phase::Starting
-                        }
+                        Event::Feed
                     }
-                    Notification::Stopping => {
-                        state.supervised = false;
-                        state.status = "stopping".into();
-                        Phase::Stopping
-                    }
-                    Notification::Status(status) => {
-                        state.status = status.into();
-                        if state.supervised {
-                            Phase::Supervised
-                        } else {
-                            Phase::Starting
-                        }
-                    }
+                    Notification::Stopping => Event::Stopping,
+                    Notification::Status(status) => Event::Status(status),
                 };
-                state.runit.stamp(phase, &state.status)
+                let runit = &state.runit;
+                state
+                    .latch
+                    .apply(event, |phase, status| runit.stamp(phase, status))
             }
         }
     }
@@ -370,6 +448,146 @@ mod tests {
         assert_eq!(
             got,
             ["STATUS=starting", "READY=1", "WATCHDOG=1", "STOPPING=1"]
+        );
+    }
+
+    /// Drive the runit latch through `events`, failing the stamp write of
+    /// every event whose index is in `fail`; returns the stamps attempted
+    /// and each event's outcome.
+    fn latch_run(
+        latch: &mut Latch,
+        events: &[Event<'_>],
+        fail: &[usize],
+    ) -> (Vec<(Phase, String)>, Vec<bool>) {
+        let mut stamps = Vec::new();
+        let mut outcomes = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            let outcome = latch.apply(*event, |phase, status| {
+                stamps.push((phase, status.to_owned()));
+                if fail.contains(&i) {
+                    Err(Error::ChildFailed)
+                } else {
+                    Ok(())
+                }
+            });
+            outcomes.push(outcome.is_ok());
+        }
+        (stamps, outcomes)
+    }
+
+    #[test]
+    fn runit_latches_readiness_only_after_the_ready_stamp_is_written() {
+        // A failed READY write is never latched: the next feed and status
+        // lines stamp `Starting`, so `sv check` cannot pass on it.
+        let mut latch = Latch::default();
+        let (stamps, outcomes) = latch_run(
+            &mut latch,
+            &[Event::Ready, Event::Feed, Event::Status("guard ok")],
+            &[0],
+        );
+        assert_eq!(outcomes, [false, true, true]);
+        assert_eq!(
+            stamps,
+            [
+                (Phase::Supervised, "supervised".into()),
+                (Phase::Starting, "starting".into()),
+                (Phase::Starting, "guard ok".into()),
+            ]
+        );
+        assert!(!latch.supervised);
+        // A written READY latches; feeds and status keep `Supervised`.
+        let mut latch = Latch::default();
+        let (stamps, _) = latch_run(
+            &mut latch,
+            &[Event::Ready, Event::Feed, Event::Status("guard ok")],
+            &[],
+        );
+        assert_eq!(
+            stamps.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            [Phase::Supervised; 3]
+        );
+        assert!(latch.supervised);
+    }
+
+    #[test]
+    fn runit_after_guard_loss_the_stamp_is_not_supervised() {
+        // Ready, then the guard is lost: the revoke stamps `Starting`, and
+        // every later status line or feed stays `Starting` until a new READY.
+        let mut latch = Latch::default();
+        let (stamps, outcomes) = latch_run(
+            &mut latch,
+            &[
+                Event::Ready,
+                Event::Revoke("failed guard_unavailable"),
+                Event::Status("failed guard_unavailable"),
+                Event::Feed,
+                Event::Stopping,
+            ],
+            &[],
+        );
+        assert!(outcomes.iter().all(|ok| *ok));
+        assert_eq!(
+            stamps,
+            [
+                (Phase::Supervised, "supervised".into()),
+                (Phase::Starting, "failed guard_unavailable".into()),
+                (Phase::Starting, "failed guard_unavailable".into()),
+                (Phase::Starting, "failed guard_unavailable".into()),
+                (Phase::Stopping, "stopping".into()),
+            ]
+        );
+        // A revoke whose write fails still clears the latch: the error is
+        // the caller's, the next write is never `Supervised`.
+        let mut latch = Latch::default();
+        let (stamps, outcomes) = latch_run(
+            &mut latch,
+            &[Event::Ready, Event::Revoke("starting"), Event::Feed],
+            &[1],
+        );
+        assert_eq!(outcomes, [true, false, true]);
+        assert_eq!(stamps[2], (Phase::Starting, "starting".into()));
+        assert!(!latch.supervised);
+        // A new lifecycle re-latches only on its own written READY.
+        let (stamps, _) = latch_run(&mut latch, &[Event::Ready, Event::Feed], &[]);
+        assert_eq!(
+            stamps.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            [Phase::Supervised; 2]
+        );
+    }
+
+    #[test]
+    fn systemd_revoke_sends_only_the_status_line() {
+        let name = format!("vprouter-v2-test-revoke-{}", std::process::id());
+        let server = socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(
+            &server,
+            &SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let sd = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes())).unwrap();
+        let mut notify = Notify::systemd(sd);
+        let proof = SupervisedContained::for_test();
+        notify.send(Notification::Ready(&proof)).unwrap();
+        notify.revoke("failed guard_unavailable").unwrap();
+        // An unsafe status is refused before anything is sent.
+        assert!(notify.revoke("x\nREADY=1").is_err());
+        notify.send(Notification::Stopping).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok((n, _)) =
+            rustix::net::recv(&server, &mut buf, rustix::net::RecvFlags::DONTWAIT)
+        {
+            got.push(String::from_utf8(buf[..n].to_vec()).unwrap());
+        }
+        assert_eq!(
+            got,
+            ["READY=1", "STATUS=failed guard_unavailable", "STOPPING=1"]
         );
     }
 }

@@ -2472,13 +2472,17 @@ impl ExternalOwner {
     }
     /// Owner-side executor custody (WP-L request 3, stop step 5). `None`:
     /// no expiry executors were installed on this owner. `Some(Err(e))`: the
-    /// first executor failure. `Some(Ok(true))`: every executor finished and
-    /// was reaped by this owner; `Some(Ok(false))`: still running.
+    /// first executor failure, or `OwnershipMismatch` when collection ended
+    /// without proof. `Some(Ok(false))`: still running. `Some(Ok(true))`
+    /// only on `proven` (W5-F finding 4): exactly the three registered
+    /// executors, each finished, reaped and verified before its deadline.
     pub(super) fn executors_status(&self) -> Option<std::result::Result<bool, Error>> {
         let expiry = self.expiry.as_ref()?;
         Some(match expiry.failure() {
             Some(e) => Err(e),
-            None => Ok(expiry.finished()),
+            None if !expiry.finished() => Ok(false),
+            None if expiry.proven() => Ok(true),
+            None => Err(Error::OwnershipMismatch),
         })
     }
     /// Start step 8, one leaf of `SupervisedContained`: the guard lives alone
@@ -2544,6 +2548,9 @@ impl ExternalOwner {
         journal: &mut super::owned::JournalServer,
     ) -> Option<Error> {
         if self.terminal.is_some() {
+            // Completions carry a 2 s original frame: keep collecting them
+            // (and draining retained IO) on every tick after terminal.
+            let _ = self.collect_terminal(journal);
             return self.terminal;
         }
         if let Err(reason) = super::kernel::poll_early_forks() {
@@ -2559,6 +2566,66 @@ impl ExternalOwner {
             self.terminate(Some(journal), reason);
         }
         self.terminal
+    }
+    /// One nonblocking terminal-collection turn for this one member (W5-F
+    /// finding 3): `DeploymentOwner::poll_once`'s terminal drain, so a
+    /// terminal owner outside a deployment loop still reaps its executors,
+    /// collects and persists their completions inside the original frame,
+    /// and drains retained host and journal IO. `None`: not terminal.
+    /// `Some(Ok(true))`: everything this owner retains is drained and every
+    /// collected completion is durable (the same per-member predicate as
+    /// `poll_once`, plus early forks and retirements). `Some(Ok(false))`:
+    /// still draining. `Some(Err(e))`: a completion or journal drain error,
+    /// so durability can no longer be proven.
+    pub(super) fn collect_terminal(
+        &mut self,
+        journal: &mut super::owned::JournalServer,
+    ) -> Option<std::result::Result<bool, Error>> {
+        self.terminal?;
+        // Already terminal: a failed early-fork reap retains, and
+        // `early_forks_drained` below stays false.
+        let _ = super::kernel::poll_early_forks();
+        poll_retained_retirements();
+        if let Err(reason) = self.service_completions(journal) {
+            self.completion_error = Some(reason);
+        }
+        if let Some(host) = &mut self.host {
+            host.drain();
+        }
+        match journal.poll_terminal_io() {
+            Ok(super::owned::TerminalIo::ReadReaped { deadline }) => {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.sent_at + 2. == deadline)
+                    && self.abandoned_read.is_none()
+                {
+                    self.abandoned_read = self.pending.take();
+                } else {
+                    self.journal_drain_error
+                        .get_or_insert(Error::OwnershipMismatch);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.journal_drain_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = self.completion_error.or(self.journal_drain_error) {
+            return Some(Err(error));
+        }
+        Some(Ok(super::kernel::early_forks_drained()
+            && retirements_drained()
+            && self.completions.is_empty()
+            && !journal.completing()
+            && journal.native_drained()
+            && self.host.as_ref().is_none_or(HostService::native_drained)
+            && self.expiry.as_ref().is_none_or(|e| e.finished())
+            && self
+                .rejected_expiry
+                .iter()
+                .all(|e| e.owner.finished() && e.receipts.is_empty())
+            && self.inspection.as_ref().is_none_or(|i| i.drained())))
     }
     /// Answer `Operation::Take` with the oldest queued request.
     fn hand_over(&mut self, progress: Progress) -> Result<()> {

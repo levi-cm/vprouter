@@ -68,19 +68,15 @@ The product guard parks at Bootstrap while the D11 rebind is incomplete.
 
 ## Guard seam (D11)
 
-The owner runs the preparation spine and keeps the journal writer. The
-guard takes the completed custody, matches the staged pair and verifies
-the inherited namespace identities against the fork-time journal snapshot.
-The remaining transfer requires guard-local DOWN receipts, verified
-actuators and member admission before A2. The native receipts still bind
-the owner PID and the original role deadlines. See G2–G3 in
-`guard-lifecycle.md`.
-
-The guard's eventual A1 and A6 journal calls use the four frozen
-`JournalClient` methods. The owner-local activation driver continues using
-the preparation server. A1 refuses a reply with different namespace or
-link identities before A2. A failed or unavailable re-audit restores
-Offline and latches the activation handle.
+A successful guard rebind builds `RetainedCustody` from the freshly
+read-back DOWN links, exact three-scope enforcement and admitted HOST
+member. `PendingActivation::from_guard` uses `GuardOwner::journal()` for
+all four frozen A1/A6 calls. The owner-local constructor continues
+using the preparation service. A1 compares its journal reply with the
+original link identities before A2. An unavailable or failed re-audit
+restores Offline and latches the activation handle. At O1 the ladder
+moves enforcement out of activated custody and owns subsequent Offline
+recovery.
 
 ## NOT_TESTED
 

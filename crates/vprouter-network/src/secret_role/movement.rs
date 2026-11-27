@@ -507,6 +507,17 @@ impl VerifiedWireguardMove {
     }
 }
 
+impl VerifiedSocketPreparation {
+    /// Take the fresh namespace-bound socket pair for an exact guard
+    /// selection, before it is loaned to a historical role operation.
+    pub fn take_guard_network(&mut self) -> Result<NativeNetwork> {
+        self.require_current()?;
+        self.retained_network_slot()?
+            .take()
+            .ok_or(Error::Interrupted)
+    }
+}
+
 pub(super) fn check_guard_history(
     creator: u32,
     failure: Option<Error>,

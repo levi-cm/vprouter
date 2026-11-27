@@ -790,11 +790,13 @@ impl<'g> ActiveAudit<'g> {
         producer: &ProducerGroup,
         transaction: &Transaction,
         namespaces: &OwnedNamespaces,
+        plan: &Plan,
     ) -> Result<()> {
         if !std::ptr::eq(self.spec, spec)
             || !std::ptr::eq(self.producer, producer)
             || !std::ptr::eq(self.transaction, transaction)
             || !std::ptr::eq(self.namespaces, namespaces)
+            || !std::ptr::eq(self.plan, plan)
             || self.authority.is_local()
             || transaction.inspection_client(spec)?.is_none()
             || self.stage != Stage::Bootstrap

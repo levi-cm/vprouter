@@ -14,6 +14,8 @@ use super::guard_link::OwnerLink;
 use super::owner::GuardOwner;
 
 pub(crate) mod chain;
+mod custody;
+pub(super) use custody::{GuardCustodyInputs, GuardOperationPins, ScopeSockets};
 pub(crate) mod engine;
 #[cfg(test)]
 pub(crate) mod lab;
@@ -64,11 +66,19 @@ impl GuardStart {
 /// every resource (`BootstrappedOwner`'s own `Drop`), it never deletes one.
 pub(crate) struct InheritedCustody {
     owner: super::attachment::operational::bootstrap::BootstrappedOwner,
+    inputs: Option<GuardCustodyInputs>,
 }
 impl InheritedCustody {
     /// FROZEN (D12).
     pub(crate) fn new(owner: super::attachment::operational::bootstrap::BootstrappedOwner) -> Self {
-        Self { owner }
+        Self {
+            owner,
+            inputs: None,
+        }
+    }
+    pub(super) fn with_inputs(mut self, inputs: GuardCustodyInputs) -> Self {
+        self.inputs = Some(inputs);
+        self
     }
 }
 impl std::fmt::Debug for InheritedCustody {

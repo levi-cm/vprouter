@@ -73,37 +73,55 @@ pub(crate) trait Custody: 'static {
     fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
         Err(ActivationError::Refused)
     }
+    fn stop_offline_until(&mut self, _deadline: std::time::Instant) -> super::super::Result<()> {
+        Err(super::super::Error::NetworkPolicy)
+    }
 }
 
 /// Product driver: owns the consumed `BootstrappedOwner` (its journal service
 /// and retained chain) and calls the kernel/activation.rs producers over the
 /// borrowed custody.
+enum Journal {
+    Owner(BootstrappedOwner),
+    Guard(super::super::super::owner::JournalClient),
+}
+
 pub(crate) struct Product {
-    owner: BootstrappedOwner,
+    journal: Journal,
     custody: Box<dyn Custody>,
 }
 impl Product {
-    fn service(&mut self) -> Result<&mut super::super::super::owned::preparation::Server> {
-        self.owner.service_mut().map_err(ActivationError::Launch)
+    fn stop_offline_until(&mut self, end: std::time::Instant) -> super::super::Result<()> {
+        self.custody.stop_offline_until(end)
     }
 }
 impl Driver for Product {
     type Links = vprouter_network::BoundLinks;
     fn receipts(&mut self) -> Result<Receipts> {
-        self.owner
-            .require_complete()
-            .map_err(ActivationError::Launch)?;
+        if let Journal::Owner(owner) = &self.journal {
+            owner.require_complete().map_err(ActivationError::Launch)?;
+        }
         seam::chain_receipts(&self.custody.parts()?.receipts)
     }
     fn start_intent(&mut self, r: &Receipts) -> Result<Intent> {
-        self.service()?
-            .start_activation_intent(r.namespaces, r.links)
-            .map_err(ActivationError::Launch)
+        match &mut self.journal {
+            Journal::Owner(owner) => owner
+                .service_mut()
+                .map_err(ActivationError::Launch)?
+                .start_activation_intent(r.namespaces, r.links),
+            Journal::Guard(client) => client.start_activation_intent(r.namespaces, r.links),
+        }
+        .map_err(ActivationError::Launch)
     }
     fn poll_intent(&mut self, intent: &Intent) -> Result<bool> {
-        self.service()?
-            .poll_activation_intent(intent)
-            .map_err(ActivationError::Launch)
+        match &mut self.journal {
+            Journal::Owner(owner) => owner
+                .service_mut()
+                .map_err(ActivationError::Launch)?
+                .poll_activation_intent(intent),
+            Journal::Guard(client) => client.poll_activation_intent(intent),
+        }
+        .map_err(ActivationError::Launch)
     }
     fn offline(&mut self) -> Result<bool> {
         seam::enter_offline(self.custody.parts()?.offline)
@@ -142,23 +160,40 @@ impl Driver for Product {
         self.custody.fresh_bootstrap()
     }
     fn start_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<()> {
-        self.service()?
-            .start_activation_result(intent, outcome.clone())
-            .map_err(ActivationError::Launch)
+        match &mut self.journal {
+            Journal::Owner(owner) => owner
+                .service_mut()
+                .map_err(ActivationError::Launch)?
+                .start_activation_result(intent, outcome.clone()),
+            Journal::Guard(client) => client.start_activation_result(intent, outcome.clone()),
+        }
+        .map_err(ActivationError::Launch)
     }
     fn poll_result(&mut self, intent: &Intent, outcome: &Outcome) -> Result<bool> {
-        self.service()?
-            .poll_activation_result(intent, outcome)
-            .map_err(ActivationError::Launch)
+        match &mut self.journal {
+            Journal::Owner(owner) => owner
+                .service_mut()
+                .map_err(ActivationError::Launch)?
+                .poll_activation_result(intent, outcome),
+            Journal::Guard(client) => client.poll_activation_result(intent, outcome),
+        }
+        .map_err(ActivationError::Launch)
     }
     fn fail(&mut self, e: ActivationError) {
-        self.owner.fail(e.launch());
+        if let Journal::Owner(owner) = &mut self.journal {
+            owner.fail(e.launch());
+        }
     }
     fn collect(&mut self) {
-        self.owner.collect();
+        if let Journal::Owner(owner) = &mut self.journal {
+            owner.collect();
+        }
     }
     fn reaped(&self) -> bool {
-        self.owner.reaped()
+        match &self.journal {
+            Journal::Owner(owner) => owner.reaped(),
+            Journal::Guard(_) => true,
+        }
     }
     fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
         self.custody.take_enforcement()
@@ -367,6 +402,23 @@ pub(super) fn children_reaped() -> bool {
 }
 
 impl PendingActivation<Product> {
+    pub(in super::super::super) fn from_guard(
+        custody: super::custody::RetainedCustody,
+        client: super::super::super::owner::JournalClient,
+    ) -> Self {
+        Self::with_driver(Product {
+            journal: Journal::Guard(client),
+            custody: Box::new(custody),
+        })
+    }
+
+    pub(crate) fn stop_offline_until(
+        &mut self,
+        end: std::time::Instant,
+    ) -> super::super::Result<()> {
+        stop_owned_custody(self.native.as_deref_mut(), end)
+    }
+
     /// Consumes the completed Bootstrap owner only once it verifies complete;
     /// on refusal the slot is left untouched.
     pub(crate) fn new(
@@ -380,7 +432,10 @@ impl PendingActivation<Product> {
         let owner = slot
             .take()
             .ok_or(ActivationError::Launch(super::super::Error::Interrupted))?;
-        Ok(Self::with_driver(Product { owner, custody }))
+        Ok(Self::with_driver(Product {
+            journal: Journal::Owner(owner),
+            custody,
+        }))
     }
 }
 impl<D: Driver> PendingActivation<D> {
@@ -489,6 +544,26 @@ impl<D: Driver> ActivatedOwner<D> {
         }
     }
 }
+impl ActivatedOwner<Product> {
+    pub(crate) fn stop_offline_until(
+        &mut self,
+        end: std::time::Instant,
+    ) -> super::super::Result<()> {
+        stop_owned_custody(self.native.as_deref_mut(), end)
+    }
+}
+
+fn stop_owned_custody(
+    native: Option<&mut Native<Product>>,
+    end: std::time::Instant,
+) -> super::super::Result<()> {
+    let native = native.ok_or(super::super::Error::Interrupted)?;
+    native.require_creator().map_err(|error| error.launch())?;
+    native.driver.stop_offline_until(end)?;
+    native.offline_entered = false;
+    Ok(())
+}
+
 impl<D: Driver> Drop for PendingActivation<D> {
     fn drop(&mut self) {
         if let Some(n) = self.native.take() {

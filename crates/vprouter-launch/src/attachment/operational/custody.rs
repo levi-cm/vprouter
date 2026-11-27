@@ -23,9 +23,8 @@
 //! and endpoint. On any failure Offline is restored and read back before the
 //! error is returned; a lost Offline is `OfflineLost`.
 //!
-//! Product reachability: the guard holds no chain, `Enforcement` or
-//! `HostAuthority` (guard-lifecycle.md), so nothing constructs this outside
-//! tests yet; the guard reports `Blocked{Activation, activation_pending}`.
+//! The D11 rebind constructs this only after verifying the original links,
+//! the HOST baseline and all three Bootstrap scopes.
 #![cfg_attr(not(test), allow(dead_code))]
 use super::super::super::{
     kernel::activation::ActivationError,
@@ -34,11 +33,12 @@ use super::super::super::{
 use super::activation::{Custody, Parts, Result};
 use sha2::Digest;
 use std::net::SocketAddrV4;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
+use std::rc::Rc;
 use vprouter_netfilter::{Enforcement, Stage};
 use vprouter_network::{
-    ActivationStep, BoundReceipts, EnforcementOffline, HostAuthority, NativeNetwork, ObservedData,
-    OfflineWitness, Plan, VerifiedVethHostMove, VerifiedWireguardMove,
+    ActivationStep, BoundReceipts, DownLink, EnforcementOffline, HostAuthority, NativeNetwork,
+    ObservedData, OfflineWitness, Plan,
 };
 
 /// `EnforcementOffline` over an owned `Enforcement`, bound to one plan's
@@ -105,13 +105,13 @@ pub(crate) fn scope_binding(
 
 /// The retained custody chain, owned.
 pub(crate) struct RetainedCustody {
-    veth: VerifiedVethHostMove,
-    wireguard: VerifiedWireguardMove,
+    moves: [DownLink; 3],
+    _sockets: super::super::super::inventory::Registration,
     host: NativeNetwork,
     transport: NativeNetwork,
     data: Option<NativeNetwork>,
     observed: Option<ObservedData>,
-    data_namespace: OwnedFd,
+    namespaces: Rc<super::super::super::owned::OwnedNamespaces>,
     offline: OwnedOffline,
     authority: HostAuthority,
 }
@@ -121,39 +121,43 @@ impl RetainedCustody {
     /// `verify(.., Bootstrap)` binds `plan`'s alias and endpoint and the
     /// receipts' namespace identities to the policies actually installed.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        veth: VerifiedVethHostMove,
-        wireguard: VerifiedWireguardMove,
+    pub(in super::super::super) fn new(
+        moves: [DownLink; 3],
+        sockets: super::super::super::inventory::Registration,
         host: NativeNetwork,
         transport: NativeNetwork,
         data: NativeNetwork,
-        data_namespace: OwnedFd,
+        namespaces: Rc<super::super::super::owned::OwnedNamespaces>,
         mut enforcement: Enforcement,
         plan: &Plan,
         authority: HostAuthority,
     ) -> Result<Self> {
         EnforcementOffline::new(&mut enforcement, &host, &transport, &data)
             .map_err(ActivationError::Network)?;
-        let (namespaces, _) = BoundReceipts::from_moves(&veth, &wireguard)
-            .map_err(ActivationError::Network)?
-            .identities();
+        let [host_link, transport_link, wireguard] = &moves;
+        let (identities, _) = BoundReceipts {
+            host: host_link,
+            transport: transport_link,
+            wireguard,
+        }
+        .identities();
         let mut offline = OwnedOffline {
             enforcement: Some(enforcement),
             alias: plan.ownership_alias().to_owned(),
             endpoint: plan.endpoint(),
-            namespaces,
+            namespaces: identities,
         };
         offline
             .verify(Stage::Bootstrap)
             .map_err(|_| ActivationError::Refused)?;
         Ok(Self {
-            veth,
-            wireguard,
+            moves,
+            _sockets: sockets,
             host,
             transport,
             data: Some(data),
             observed: None,
-            data_namespace,
+            namespaces,
             offline,
             authority,
         })
@@ -161,14 +165,18 @@ impl RetainedCustody {
 }
 impl Custody for RetainedCustody {
     fn parts(&mut self) -> Result<Parts<'_>> {
+        let [host, transport, wireguard] = &self.moves;
         Ok(Parts {
-            receipts: BoundReceipts::from_moves(&self.veth, &self.wireguard)
-                .map_err(ActivationError::Network)?,
+            receipts: BoundReceipts {
+                host,
+                transport,
+                wireguard,
+            },
             host: &mut self.host,
             transport: &mut self.transport,
             data: &mut self.data,
             observed: &mut self.observed,
-            data_namespace: self.data_namespace.as_fd(),
+            data_namespace: self.namespaces.data.as_fd(),
             offline: &mut self.offline,
             authority: &self.authority,
         })
@@ -199,6 +207,16 @@ impl Custody for RetainedCustody {
             )
         })))
     }
+    fn stop_offline_until(&mut self, end: std::time::Instant) -> super::super::Result<()> {
+        use super::super::super::{Error, handoff::stop_policy_error};
+        let offline = &mut self.offline;
+        let enforcement = offline.enforcement.as_mut().ok_or(Error::NetworkPolicy)?;
+        enforcement.offline_until(end).map_err(stop_policy_error)?;
+        enforcement
+            .verify_offline_until(&offline.alias, offline.endpoint, offline.namespaces, end)
+            .map_err(stop_policy_error)
+    }
+
     fn take_enforcement(&mut self) -> Result<Enforcement> {
         self.offline
             .enforcement

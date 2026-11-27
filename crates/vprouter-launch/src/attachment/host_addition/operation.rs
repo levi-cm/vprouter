@@ -234,7 +234,11 @@ impl HostLinkedAssembly {
             return Err(Error::OwnershipMismatch);
         }
         let wireguard = observed.input.inherited_wireguard_move(creator)?;
-        Ok(super::super::operational::InheritedMoves { veth, wireguard })
+        Ok(super::super::operational::InheritedMoves {
+            plan: observed.plan.clone(),
+            veth,
+            wireguard,
+        })
     }
 
     pub(super) fn bootstrap_previous(

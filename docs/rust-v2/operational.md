@@ -85,19 +85,18 @@ issue a `GetDevice` and taint the operational parent for life.
 
 ## Under the guard (D11)
 
-The product guard still parks before activation while inherited custody
-cannot be re-homed. Once A1–A6 are durable, the guard uses
-`AuditAuthority::Remote(owner.host_audit(spec))`. O1's
-`LaunchUnavailable` maps to `Blocked{Operation, provider_unverified}`.
-The completed Unenrolled path parks after O3 and reports
-`Blocked{Operation, enrollment_required}`.
+`PendingOperation::new` consumes the activated slot after it takes the
+same enforcement object A6 used. It keeps both until O1 constructs an
+owned `ActiveAudit`. Dropping the pending ladder before O1 or refusing
+a rebound handoff restores Offline through that enforcement. The
+rebound handoff requires the matching remote journal transaction and
+verified admission, producer and namespaces.
 
-G4 remains open. `OperationalBundle` supplies a mutable enforcement borrow
-beside the borrowed activated owner. `ActiveAudit::over_receipts` retains
-both borrows through `Handoff`. To take enforcement from activated custody,
-the product audit needs to own it for the handoff's lifetime. The
-preparation chain also needs to provide the exact admission, producer
-cgroup and DATA/TRANSPORT pins consumed at O1.
+Orderly Offline installs and reads back all three scopes within one
+3 s window and leaves the executor channels armed. The 7 s daemon
+window covers the pinned process TERM, the remaining launcher grace,
+reap and state readback. A failed proof remains a refusal on retries.
+See the guard lifecycle stop budget for the Docker and executor limits.
 
 ## The Unenrolled branch (D2)
 

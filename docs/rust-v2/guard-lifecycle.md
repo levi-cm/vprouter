@@ -145,9 +145,9 @@ Per step:
   | Stage | Verb | What it does, and what reads back |
   | --- | --- | --- |
   | LocalApiWithdraw | `withdraw_localapi()` | Shuts down, closes and **latches** the one LocalAPI stream this parent offers (`UnenrolledDaemon::localapi`), so no enrollment context can be minted again. Readback: `LiveDaemon::localapi()` refuses, and `connect_localapi` refuses for the rest of the pin's life. A serving ladder never opened one: `Absent`. It does **not** PATCH `AdvertiseRoutes`: that conversation belongs to the worker (`vprouter_worker::localapi::withdraw`), a parent-side PATCH would be undone by the live monitor's re-advertise, and the stage that actually removes egress is the next one. |
-  | ScopesOffline | `enter_offline()` | With a `Handoff`, the one-shot quarantine (`Handoff::enter_offline`, Offline then executor stop) and then `operational_phase()`, which re-reads the three scopes through the retained namespace sockets and must map to `Blocked`. Before O1 there is no audit to map through, so it falls back to `Enforcement::offline`, whose `install_quarantine` re-inspects each scope's own table. **Never `Absent`**: the owner staged the scopes before the guard existed (D1), so a ladder that cannot prove Offline refuses. |
+  | ScopesOffline | `enter_offline()` | Install and read back Offline under one absolute deadline. The Handoff stop path leaves executor channels armed and publishes `Blocked` with reason `Stopping`. Before O1 the same deadline covers all scoped installation and readback using the activation enforcement. A ladder that cannot prove Offline refuses. |
   | MonitorStop | `stop_monitor()` | SIGTERM through the monitor child's retained pidfd, watched for 2 s, then SIGKILL and a bounded reap (`kernel::Child::terminate`). The reap is the readback. An unenrolled ladder parks before O4 and answers `Absent`. |
-  | DaemonStop | `stop_daemon()` | Measures `/state` FIRST through the pin's retained container root (that root is `/proc/<tailscaled>/root` and stops resolving once the daemon dies; the measurement retains an `O_PATH` dirfd that does not), SIGTERMs the pinned main process through its retained pidfd, stops and reaps the launch child, then reads back twice: the pinned process has exited, and `/state` still holds the same directory with the same `tailscaled.state` inode. A vanished state file is `MountState`, not a clean stop. |
+  | DaemonStop | `stop_daemon()` | Measures `/state` FIRST through the pin's retained container root (that root is `/proc/<tailscaled>/root` and stops resolving once the daemon dies; the measurement retains an `O_PATH` dirfd that does not), SIGTERMs the pinned main process through its retained pidfd, stops and reaps the launch child, then reads back twice: the pinned process has exited, and `/state` still holds the same directory with the same `tailscaled.state` inode. A vanished state file returns `MountState`. Either failed proof latches the stop error for subsequent calls. The pin is released only after both readbacks succeed. |
 
   Every verb is idempotent (a second call is `Absent`, or `Done` with no new
   effect), bounded, and gated on the creator pid. **A latched failure does not
@@ -162,19 +162,24 @@ Per step:
   | Stage | Bound | Made of |
   | --- | --- | --- |
   | LocalApiWithdraw | 1 s | one `shutdown` + close + one readback |
-  | ScopesOffline | 3 s | 1 s per scope re-inspection |
+  | ScopesOffline | 3 s | Shared across all three installations and their readbacks |
   | MonitorStop | 5 s | 2 s SIGTERM grace + `kernel`'s existing 3 s reap |
-  | DaemonStop | 7 s | 3 s daemon grace + 1 s launch-child grace + 3 s reap |
+  | DaemonStop | 7 s | Up to 3 s for daemon TERM. Launcher TERM gets at most 1 s from the remainder before the 3 s reap and readback reserve. |
   | **ladder total** | **16 s** | |
   | ContainerStop | 28 s | `docker_stop` (`product.rs:775`) runs the confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`. Docker's default 10 s grace would give 39 s and is refused before any fork. |
-  | **stop half** | **44 s** | `<= HEARTBEAT_CONTRACT = 45 s` |
+  | **verb windows** | **44 s** | 16 s ladder + 28 s Docker operation window |
 
-  Per stage the widest is `DaemonStop`: `7 + 15 <= 45`. No timing constant is
-  changed to make this hold, and nothing may be relaxed to keep it holding -
-  if a verb needs more, the stop half no longer fits and the owner would
-  declare the guard lost mid-stop.
-- **Enrollment custody**. `start_enrollment` (`product.rs:198`) registers the
-  key descriptor for exactly the duration of `PendingEnrollment::start`.
+  The 44 s sum covers the verb windows. The engine sends progress and
+  heartbeat exchanges outside those windows. A timed-out confined Docker
+  operation may also wait for up to 1,024 × 10 ms in
+  `kernel/docker_lifecycle.rs::Pending::finish`. The existing timeout path
+  therefore allows 54.24 s plus reporting and heartbeat exchanges. An
+  end-to-end 45 s stop bound needs Docker timeout finalization charged to
+  the same deadline and bounded reporting. Independently, executor health
+  expiry still runs during stop and may freeze a guard whose last lease
+  expires before the end of cleanup.
+- **Enrollment custody.** `start_enrollment` registers the key descriptor
+  for the duration of `PendingEnrollment::start`.
 
 ### Why the guard does not inspect Docker itself
 
@@ -198,7 +203,7 @@ guard as staging evidence (request P1).
   `OperationalExit`/`PendingOperation` `withdraw_localapi()`,
   `stop_monitor()`, `stop_daemon()` (state kept), each with readback.
   Product use: `Running::stop`. **Closed by W4-D**: `running/stop.rs`, the
-  stop half reaches the container within 44 s ≤ 45 s (see "Stop budget").
+  stop-half verb windows add to 44 s (see "Stop budget" for the protocol and timeout paths).
 
 ## The D11 custody handoff
 
@@ -209,62 +214,97 @@ retains the inert fork copy on refusal. It opens neither the allocation
 store nor protected profiles. Both processes remain single-threaded and
 pristine, with secret reads confined to role children.
 
-The read-only handoff checks are in `BootstrappedOwner::verify_inherited_namespaces`
-and `owned::preparation::quarantine::Binding::verify_inherited_namespaces`.
+Bootstrap takes custody once. It matches the completed origin, staged
+spec and evidence, allocation, member, owner epoch and lifecycle. It
+re-measures the original HOST, TRANSPORT and DATA pins and binds their
+identities and link indices through the live owner's journal. An absent
+handoff or absent selected sockets parks at `OwnerCustody`. An invalid
+identity fails the step.
 
-1. The completed owner chain came from a different PID, has three
-   completed Bootstrap scopes and matches the staged spec and evidence
-   byte-for-byte after serialization.
-2. The carried deployment, allocation, exit and lifecycle match the guard
-   domains. The inherited journal snapshot matches the original writer,
-   owner epoch, primary member and allocation. The member has three
-   Bootstrap histories and no terminal or activation history.
-3. The HOST, TRANSPORT and DATA namespace descriptors are measured again.
-   Their namespace identities must each agree with both the original pin
-   and the journal snapshot. A swapped or missing namespace identity
-   refuses the handoff.
+The guard reads both veth ends and the WireGuard device back DOWN using
+fresh namespace-bound route sockets. The move transfer checks the
+acknowledged history and fork parent before consuming each copied DOWN
+receipt once. The original receipt APIs still check their original
+creator and deadline. The guard reconstructs `HostAuthority` over the
+original baseline plus the one verified member and adopts Bootstrap
+through `Enforcement::adopt_bound`. That constructor binds the three
+actuators to the exact namespace identities, alias and endpoint before
+adoption can write emergency policy on failure. Before that call, the
+guard verifies the retained container process, matches the three initial
+policy digests and checks the live DATA policy producer against the
+journalled group and the owner's producer verification.
 
-With absent custody, Bootstrap parks at `Unavailable(OwnerCustody)`. An
-invalid handoff fails with the corresponding ownership or namespace error.
-A handoff that passes these checks still parks at `OwnerCustody` until
-the move and actuator transfer exists. An unrebound handoff leaves
-ScopesOffline unproved, so the guard stop half reports a failure there.
+After rebind, the four frozen `JournalClient` calls journal guard
+activation. A6 hands an `ActivatedOwner` to the ladder. O1 moves the same
+enforcement and public-structure continuation into `ActiveAudit`, and
+`Handoff::prepare_rebound` checks the pinned admission, producer and
+namespace custody over the remote transaction. Once the ladder has taken
+enforcement, it owns Offline recovery and stop.
 
 ### W4-C requests under D11
 
-- **G1** is superseded by the owner-side entry in D11. The preparation
-  Bootstrap writes append scope histories and leave the entry in
-  `Creating`. The preparation producer binding currently validates only
-  in `Creating` with no links or attempt, while `start_attempt` requires
-  `Bootstrap` and that phase requires the link identities. The owner must
-  supply a durable promotion bound to the completed producer and link
-  histories before the product fork.
-- **G2** is open. The launch-level `Verified::take_move` methods require
-  the original creator. The network-level DOWN receipt accessors also
-  require the original creator and live role deadline. A separate
-  guard-bound transfer must revalidate the exact historical move, fresh
-  DOWN metadata and the journalled member, namespace and link identities.
-- **G3** is open. The selected handoff needs the journal-bound HOST,
-  TRANSPORT and DATA pins, the three scope policy bindings with their
-  retained socket provenance, the protected HOST baseline and the
-  verified HOST DOWN member. `HostAuthority::admit_member` and
-  `Enforcement::adopt(Stage::Bootstrap)` consume the revalidated inputs.
-  Scope and actuator identity must be proven before calling
-  `Enforcement::adopt`, whose failure path may write Offline.
-- **G4** is open. `ActiveAudit::over_receipts` borrows the
-  `ActivatedOwner` and `Enforcement` separately for the lifetime of
-  `Handoff`. The guard needs an owned constructor that accepts the same
-  enforcement once from activation custody and retains it through
-  operational stop. O1 also requires continue-only admission, producer
-  and namespace handles over the same remote transaction.
+- **G1** is superseded by D11. Owner-side promotion and service remain
+  W5-A work. The base preparation producer binding still requires
+  `Creating` without links or an attempt. `start_attempt` requires
+  `Bootstrap` with exact link identities.
+- **G2** has a guard-side transfer in the network and launch move receipts.
+  A full preparation-origin transfer remains to be exercised.
+- **G3** has the guard socket selection, namespace and link checks, member
+  admission, actuator adoption and frozen journal dispatch. Product input
+  construction and selection remain W5-A work.
+- **G4** has owned enforcement and a remote-bound O1 constructor. The
+  prepared producer projection remains open. A rebound daemon pin combines
+  the owner inspection token with a local pinned process for LocalAPI, DATA
+  and the stop readback. The combined daemon pin needs guest evidence.
 
-The guard boundary should keep exactly the registered namespace and socket
-descriptors that back the promoted entry and the pins that O1–O5 require
-for the selected container root and producer cgroups. The existing gate
-stays the only journal and owner-control channel. The owner retains the
-allocation lock, writer resources, preparation service and child-control
-authority. The guard needs neither secret inputs nor historical role
-control descriptors.
+### Requests to W5-A
+
+1. Add one field to `inventory::ProductGuardInputs` beside `attempt`:
+   `pub(super) custody: guard_lifecycle::GuardCustodyInputs`. Prepare a
+   fresh route/generic pair and a fresh main/emergency nft pair in each
+   original namespace, ordered HOST, TRANSPORT, DATA. From the completed
+   socket-only roles use `VerifiedSocketPreparation::take_guard_network`
+   and `VerifiedNetfilterSockets::take_guard_actuator`. Hand the 3
+   `NativeNetwork`s and 3 `Actuator`s to `GuardCustodyInputs::new`, which
+   registers the 12 open socket slots and the DATA policy's independent
+   producer group descriptor in a single retained registration.
+   The policy must be the exact installed scope policy, including the
+   prepared DATA producer binding.
+2. In `GuardInputs::product`, accept `bootstrapped: &BootstrappedOwner`
+   alongside the current arguments and return
+   `Result<(GuardInputs, GuardCustodyInputs)>`. Destructure
+   `ProductGuardInputs { attempt, custody }`. Bind `attempt`, then call
+   `custody.select_guard(bootstrapped, &mut selected)`.
+   This selects the scope and policy producer slots, the original namespace
+   registrations
+   and the original `Admission.process` registration as
+   `GuardAuthority::SelectedMember`. Validate the product set against
+   those exact registrations. Kernel fork adds the gate. The owner keeps
+   the allocation OFD, journal writer, protected profile pins and
+   historical role timers, gates and pidfds in owner-private custody.
+3. For O1, pass `Some(GuardOperationPins)` to `GuardCustodyInputs::new`.
+   Its fields are the inherited owner `Transaction`, the
+   `Rc<ProducerGroup>` over the original parent/group pins, the public
+   resolver, lifecycle health `Binding`, and
+   `Option<AuthorizedEnrollment>`. Select the read-only producer parent,
+   group and DATA socket-owner pins with their exact registrations. A
+   producer projection constructor and selector are needed in
+   `producer.rs` because `ProducerGroup::create` creates a group via an
+   owner mutation and `ProducerGroup::select_guard` also selects the
+   retirement lease. The DATA policy needs a separately pinned group via
+   `SocketProducer::from_owned_group`, which currently verifies the systemd
+   Docker path. For cgroupfs, the producer path and nft cgroup level must
+   agree across preparation and rebind before that layout can be exercised.
+   The projected producer must check the original
+   preparation history and journal group identities and carry no
+   retirement lease. With no enrollment the operation pins still carry
+   the resolver and health binding, and `enrollment` is `None`.
+4. Move the selected inputs into the fork closure using
+   `InheritedCustody::new(bootstrapped).with_inputs(custody)` inside
+   `GuardStart::with_custody`. The stage-7 attempt names the same
+   lifecycle, allocation, staged spec and journalled namespace and link
+   identities. The guard uses `fork_remote` on the inherited transaction
+   and `GuardOwner::journal()` for A1 and A6.
 
 ## A6 and the journal (activation.md)
 
@@ -347,10 +387,11 @@ and images, its run directory was gone, and the host link list remained
 
 ## NOT_TESTED
 
-- Product fork and guard rebind against a complete owner spine, live guard
-  A1–A6, `Running` under the guard and `service_parked`. G1–G4 describe
-  the missing dependencies. The network activation lab and the launch
-  ladder lab exercise the local primitives separately.
+- Full guard handoff from a real completed owner spine, guard A1–A6
+  against the live remote journal, and parked or serving O1–O5. The
+  ladder lab's owner double tests scope socket selection, Bootstrap
+  adoption and Offline readback in disposable namespaces. It supplies
+  no Docker admission or durable move histories.
 - Real enrollment through the product: the reviewed bundle has no
   `worker_enroll` image. The enrollment role itself is lab-tested in
   `enrollment_lab`.

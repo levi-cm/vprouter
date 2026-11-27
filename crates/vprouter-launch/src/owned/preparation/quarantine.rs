@@ -17,7 +17,87 @@ pub(crate) struct Binding {
     owner: Rc<OwnerDomain>,
     domains: Domains,
 }
+pub(crate) struct GuardBinding {
+    pub(crate) receipts: super::super::super::kernel::activation::Receipts,
+    pub(crate) policy: [[u8; 32]; 3],
+    pub(crate) producer_parent: Identity,
+    pub(crate) producer_group: Identity,
+}
 impl Binding {
+    pub(crate) fn guard_binding(&self) -> Result<GuardBinding> {
+        let journal = self
+            .public
+            .shared
+            .journal
+            .try_borrow()
+            .map_err(|_| Error::LockBusy)?;
+        let entry = journal
+            .record
+            .entries
+            .iter()
+            .find(|entry| entry.exit_id == self.public.member)
+            .ok_or(Error::OwnershipMismatch)?;
+        let links = entry.links.as_ref().ok_or(Error::LaunchUnavailable)?;
+        if entry.phase != Phase::Bootstrap || links.host_namespace != self.host {
+            return Err(Error::OwnershipMismatch);
+        }
+        let preparation = entry.preparation.as_ref().ok_or(Error::OwnershipMismatch)?;
+        let producer = entry.producer.as_ref().ok_or(Error::OwnershipMismatch)?;
+        let [_, host, _, transport, _, data] = preparation.netfilter.as_slice() else {
+            return Err(Error::OwnershipMismatch);
+        };
+        Ok(GuardBinding {
+            receipts: super::super::super::kernel::activation::Receipts {
+                namespaces: [
+                    self.host,
+                    entry.transport.ok_or(Error::NamespaceMismatch)?,
+                    entry.data.ok_or(Error::NamespaceMismatch)?,
+                ],
+                links: [
+                    links.host_index,
+                    links.transport_index,
+                    links.wireguard_index,
+                ],
+            },
+            policy: [
+                host.bootstrap_policy(Scope::Host)?,
+                transport.bootstrap_policy(Scope::Transport)?,
+                data.bootstrap_policy(Scope::Data)?,
+            ],
+            producer_parent: producer.parent,
+            producer_group: producer.group,
+        })
+    }
+
+    pub(in super::super::super) fn guard_namespaces(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<Rc<OwnedNamespaces>> {
+        let data = self
+            .data()
+            .request()
+            .source()
+            .try_clone_to_owned()
+            .map_err(|_| Error::DescriptorDuplicate)?;
+        let transport = self
+            .transport
+            .request()
+            .source()
+            .try_clone_to_owned()
+            .map_err(|_| Error::DescriptorDuplicate)?;
+        Ok(Rc::new(OwnedNamespaces::new(spec, data, transport)?))
+    }
+
+    pub(in super::super::super) fn select_guard_namespaces(
+        &self,
+        inputs: &mut super::super::super::inventory::GuardInputs,
+    ) -> Result<()> {
+        use super::super::super::inventory::GuardAuthority;
+        inputs.include(&self.host_registration, GuardAuthority::SelectedMember)?;
+        self.data().request().select_guard_namespace(inputs)?;
+        self.transport.request().select_guard_namespace(inputs)
+    }
+
     /// Compare the carried original namespace pins to the fork-time journal
     /// snapshot. Only read-only custody checks may use this snapshot.
     pub(crate) fn verify_inherited_namespaces(

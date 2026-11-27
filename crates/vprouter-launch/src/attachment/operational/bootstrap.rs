@@ -280,6 +280,12 @@ pub(crate) struct PendingBootstrap {
 pub(crate) struct BootstrappedOwner {
     native: Option<Box<Native>>,
 }
+pub(in super::super::super) struct ReboundCustody {
+    pub(in super::super::super) activation: super::custody::RetainedCustody,
+    pub(in super::super::super) admission: Rc<super::super::super::Admission>,
+    pub(in super::super::super) namespaces: Rc<super::super::super::owned::OwnedNamespaces>,
+    pub(in super::super::super) plan: vprouter_network::Plan,
+}
 // Keep the same heap-owned bundle on retention; never move its pointee onto the stack.
 thread_local! {#[allow(clippy::vec_box)] static RETAINED:RefCell<Vec<Box<Native>>>=const{RefCell::new(Vec::new())};}
 impl Native {
@@ -589,6 +595,125 @@ impl PendingBootstrap {
 /// (P55 §1.3). They grant no new authority: the completed chain stays inside
 /// this one-pointer owner and is retained with it.
 impl BootstrappedOwner {
+    pub(in super::super::super) fn select_guard_custody(
+        &self,
+        inputs: &mut super::super::super::inventory::GuardInputs,
+    ) -> Result<()> {
+        self.require_complete()?;
+        let binding = &self.native()?.binding;
+        binding.select_guard_namespaces(inputs)?;
+        binding
+            .data()
+            .request()
+            .guard_admission()
+            .process
+            .select_guard(inputs)
+    }
+
+    pub(in super::super::super) fn rebind_guard(
+        &mut self,
+        spec: &super::super::super::LaunchSpec,
+        staging: &super::super::super::StagingEvidence,
+        owner: &super::super::super::owner::GuardOwner,
+        sockets: super::super::super::guard_lifecycle::ScopeSockets,
+    ) -> Result<ReboundCustody> {
+        use super::super::super::{guard_lifecycle::ScopeSockets, owned::JournalRequest};
+        self.verify_inherited_namespaces(spec, staging, owner.domains())?;
+        let n = self.native.as_deref_mut().ok_or(Error::Interrupted)?;
+        let binding = n.binding.guard_binding()?;
+        let receipts = binding.receipts;
+        let [host_ns, transport_ns, data_ns] = receipts.namespaces;
+        let [host_index, transport_index, wg_index] = receipts.links;
+        let journal = owner.journal();
+        journal.binds(spec)?;
+        journal.request(JournalRequest::Revalidate)?;
+        journal.request(JournalRequest::VerifyLinks {
+            host: host_ns,
+            indices: (host_index, transport_index, wg_index),
+            transport: transport_ns,
+            data: data_ns,
+        })?;
+        journal.request(JournalRequest::VerifyProducer {
+            parent: binding.producer_parent,
+            group: binding.producer_group,
+        })?;
+        let namespaces = n.binding.guard_namespaces(spec)?;
+        let admission = n.binding.data().request().guard_admission();
+        admission.process.revalidate(spec, staging)?;
+        let moves = n.input.inherited_moves(n.creator)?;
+        let ScopeSockets {
+            registration,
+            networks: [mut host, mut transport, mut data],
+            actuators: [host_policy, transport_policy, data_policy],
+        } = sockets;
+        let [host_digest, transport_digest, data_digest] = binding.policy;
+        let group = binding.producer_group;
+        host_policy
+            .verify_guard_policy(host_digest, None)
+            .and_then(|()| transport_policy.verify_guard_policy(transport_digest, None))
+            .and_then(|()| {
+                data_policy.verify_guard_policy(data_digest, Some((group.dev, group.ino)))
+            })
+            .map_err(|_| Error::NetworkPolicy)?;
+        let identities = receipts.namespaces.map(|id| (id.dev, id.ino));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let baseline = moves
+            .veth
+            .guard_host_baseline(end)
+            .map_err(guard_network_error)?;
+        let (host_link, transport_link) = moves
+            .veth
+            .take_guard_links(
+                &mut host,
+                &mut transport,
+                [
+                    (identities[0], host_index),
+                    (identities[1], transport_index),
+                ],
+                end,
+            )
+            .map_err(guard_network_error)?;
+        let wireguard = moves
+            .wireguard
+            .take_guard_link(&mut data, (identities[2], wg_index), end)
+            .map_err(guard_network_error)?;
+        let authority = vprouter_network::HostAuthority::admit_member(
+            &mut host,
+            &spec.allocation,
+            baseline,
+            &host_link,
+        )
+        .map_err(guard_network_error)?;
+        let plan = moves.plan;
+        let enforcement = vprouter_netfilter::Enforcement::adopt_bound(
+            host_policy,
+            transport_policy,
+            data_policy,
+            plan.ownership_alias(),
+            plan.endpoint(),
+            identities,
+        )
+        .map_err(|_| Error::NetworkPolicy)?;
+        let activation = super::custody::RetainedCustody::new(
+            [host_link, transport_link, wireguard],
+            registration,
+            host,
+            transport,
+            data,
+            namespaces.clone(),
+            enforcement,
+            &plan,
+            authority,
+        )
+        .map_err(|error| error.launch())?;
+        Ok(ReboundCustody {
+            activation,
+            admission,
+            namespaces,
+            plan,
+        })
+    }
+
     /// Read-only prefix of the D11 handoff. This reads the frozen staged
     /// pair and checks namespace pins without re-homing any owner native.
     pub(in super::super::super) fn verify_inherited_namespaces(
@@ -662,6 +787,16 @@ impl BootstrappedOwner {
     }
     pub(super) fn reaped(&self) -> bool {
         self.native.as_deref().is_none_or(Native::reaped)
+    }
+}
+
+fn guard_network_error(error: vprouter_network::Error) -> Error {
+    match error {
+        vprouter_network::Error::Deadline => Error::Deadline,
+        vprouter_network::Error::Foreign | vprouter_network::Error::NamespaceUnverified => {
+            Error::OwnershipMismatch
+        }
+        _ => Error::NetworkOperation,
     }
 }
 fn retain(mut n: Box<Native>) {

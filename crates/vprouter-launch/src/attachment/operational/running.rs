@@ -556,10 +556,10 @@ impl<'g, D: Driver> Native<'g, D> {
     fn daemon(&mut self) -> Result<()> {
         let programs = self.programs.ok_or(Error::Interrupted)?;
         let handoff = self.handoff.as_mut().ok_or(Error::Interrupted)?;
-        let child = handoff.launch_daemon(programs)?;
-        let pid = handoff.discover_daemon(&child)?;
-        let daemon = handoff.pin_daemon(programs, &child, pid)?;
-        self.daemon_child = Some(child);
+        self.daemon_child = Some(handoff.launch_daemon(programs)?);
+        let child = self.daemon_child.as_ref().ok_or(Error::Interrupted)?;
+        let pid = handoff.discover_daemon(child)?;
+        let daemon = handoff.pin_daemon(programs, child, pid)?;
         self.daemon = Some(daemon);
         if !self.enrolled {
             return self.park();

@@ -484,6 +484,7 @@ impl Ladder for Running<'_> {
 pub(crate) struct Loaded {
     spec: OnceCell<LaunchSpec>,
     bundle: OnceCell<ReviewedBundle>,
+    pub(super) operation: OnceCell<super::chain::OperationFrame>,
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +520,7 @@ impl<'g> Product<'g> {
             *start.deployment(),
             owner.domains().exit_id(),
             PathBuf::from(CONFIG),
-            Box::new(super::chain::ProductChain::new(start, owner.domains())),
+            Box::new(super::chain::ProductChain::for_guard(start, owner, loaded)),
             start_reviewed,
         )
     }

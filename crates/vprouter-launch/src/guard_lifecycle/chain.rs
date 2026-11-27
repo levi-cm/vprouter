@@ -6,10 +6,46 @@ use super::engine::{Advance, Seam, Step, StepError, StopStage, Stopped};
 use super::product::{Chain, EnrollImage, Ladder, reviewed_enroll_image};
 use super::{GuardStart, InheritedCustody};
 
+use super::super::{
+    Admission,
+    attachment::operational::{
+        activation::{ActivatedOwner, PendingActivation},
+        bootstrap::ReboundCustody,
+        running::{OperationalBundle, stop::StopVerb},
+    },
+    enrollment::AuthorizedEnrollment,
+    owned::{OwnedNamespaces, Transaction},
+    owner::GuardOwner,
+    producer::ProducerGroup,
+};
+use super::product::{Loaded, Running};
+use std::{
+    cell::{OnceCell, RefCell},
+    net::Ipv4Addr,
+    rc::Rc,
+    time::Instant,
+};
+use vprouter_core::health::Binding;
+
+pub(super) struct OperationFrame {
+    admission: Rc<Admission>,
+    producer: Rc<ProducerGroup>,
+    transaction: Transaction,
+    namespaces: Rc<OwnedNamespaces>,
+    plan: vprouter_network::Plan,
+    resolver: Ipv4Addr,
+    health: Binding,
+    enrollment: RefCell<Option<AuthorizedEnrollment>>,
+    authority: OnceCell<AuditAuthority>,
+}
+
 pub(crate) struct ProductChain<'g> {
     start: GuardStart,
     domains: &'g Domains,
     inherited: Option<InheritedCustody>,
+    guard: Option<(&'g GuardOwner, &'g Loaded)>,
+    pending: Option<PendingActivation>,
+    activated: Option<ActivatedOwner>,
 }
 impl<'g> ProductChain<'g> {
     pub(crate) fn new(start: GuardStart, domains: &'g Domains) -> Self {
@@ -17,43 +53,138 @@ impl<'g> ProductChain<'g> {
             start,
             domains,
             inherited: None,
+            guard: None,
+            pending: None,
+            activated: None,
         }
     }
+
+    pub(super) fn for_guard(start: GuardStart, owner: &'g GuardOwner, loaded: &'g Loaded) -> Self {
+        let mut chain = Self::new(start, owner.domains());
+        chain.guard = Some((owner, loaded));
+        chain
+    }
 }
+
+fn missing_as(error: Error, seam: Seam) -> StepError {
+    match error {
+        Error::LaunchUnavailable => StepError::Unavailable(seam),
+        error => StepError::Failed(error),
+    }
+}
+
 impl<'g> Chain<'g> for ProductChain<'g> {
     fn bootstrap(&mut self, spec: &'g LaunchSpec, staging: &StagingEvidence) -> Step<Advance> {
         let Some(custody) = self.start.take_custody() else {
             return Err(StepError::Unavailable(Seam::OwnerCustody));
         };
         let inherited = self.inherited.insert(custody);
-        inherited
+        let (Some((owner, loaded)), Some(inputs)) = (self.guard, inherited.inputs.take()) else {
+            inherited
+                .owner
+                .verify_inherited_namespaces(spec, staging, self.domains)?;
+            return Err(StepError::Unavailable(Seam::OwnerCustody));
+        };
+        let (sockets, operation) = inputs.into_guard()?;
+        let ReboundCustody {
+            activation,
+            admission,
+            namespaces,
+            plan,
+        } = inherited
             .owner
-            .verify_inherited_namespaces(spec, staging, self.domains)?;
-        // The original move receipts bind the owner PID and the original
-        // deadlines. A namespace identity check cannot re-mint them.
-        Err(StepError::Unavailable(Seam::OwnerCustody))
+            .rebind_guard(spec, staging, owner, sockets)
+            .map_err(|error| missing_as(error, Seam::OwnerCustody))?;
+        self.pending = Some(PendingActivation::from_guard(activation, owner.journal()));
+        if let Some(super::GuardOperationPins {
+            transaction,
+            producer,
+            resolver,
+            health,
+            enrollment,
+        }) = operation
+        {
+            let transaction = transaction.fork_remote(spec, owner)?;
+            let frame = OperationFrame {
+                admission,
+                producer,
+                transaction,
+                namespaces,
+                plan,
+                resolver,
+                health,
+                enrollment: RefCell::new(enrollment),
+                authority: OnceCell::new(),
+            };
+            loaded
+                .operation
+                .set(frame)
+                .map_err(|_| Error::Interrupted)?;
+        }
+        Ok(Advance::Done)
     }
     fn activation(&mut self) -> Step<Advance> {
-        Err(StepError::Unavailable(Seam::Custody))
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(StepError::Unavailable(Seam::Custody))?;
+        match pending
+            .poll()
+            .map_err(|error| missing_as(error.launch(), Seam::Custody))?
+        {
+            None => Ok(Advance::Pending),
+            Some(activated) => {
+                self.pending = None;
+                self.activated = Some(activated);
+                Ok(Advance::Done)
+            }
+        }
     }
     fn operation(
         &mut self,
         _spec: &'g LaunchSpec,
-        _bundle: &'g ReviewedBundle,
-        _authority: AuditAuthority,
+        programs: &'g ReviewedBundle,
+        authority: AuditAuthority,
     ) -> Step<Box<dyn Ladder + 'g>> {
-        Err(StepError::Unavailable(Seam::Custody))
+        let frame = self
+            .guard
+            .and_then(|(_, loaded)| loaded.operation.get())
+            .ok_or(StepError::Unavailable(Seam::Custody))?;
+        let authority = frame.authority.get_or_init(|| authority);
+        let bundle = OperationalBundle {
+            admission: &frame.admission,
+            programs,
+            producer: &frame.producer,
+            transaction: &frame.transaction,
+            namespaces: &frame.namespaces,
+            authority,
+            plan: &frame.plan,
+            resolver: frame.resolver,
+            enrollment: frame.enrollment.borrow_mut().take(),
+        };
+        Ok(Box::new(Running::new(
+            &mut self.activated,
+            bundle,
+            frame.health.clone(),
+        )?))
     }
     fn enroll_image(&self, bundle: &ReviewedBundle) -> Result<EnrollImage> {
         reviewed_enroll_image(bundle, None)
     }
     fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
-        // The owner reached Bootstrap before offering this custody. Without
-        // live enforcement the guard cannot prove those scopes went Offline.
-        if stage == StopStage::ScopesOffline
-            && (self.start.custody.is_some() || self.inherited.is_some())
-        {
-            return Err(StepError::Failed(Error::NetworkPolicy));
+        if stage == StopStage::ScopesOffline {
+            let end = Instant::now() + StopVerb::Offline.bound();
+            if let Some(pending) = &mut self.pending {
+                pending.stop_offline_until(end)?;
+                return Ok(Stopped::Done);
+            }
+            if let Some(activated) = &mut self.activated {
+                activated.stop_offline_until(end)?;
+                return Ok(Stopped::Done);
+            }
+            if self.start.custody.is_some() || self.inherited.is_some() {
+                return Err(StepError::Failed(Error::NetworkPolicy));
+            }
         }
         Ok(Stopped::Absent)
     }

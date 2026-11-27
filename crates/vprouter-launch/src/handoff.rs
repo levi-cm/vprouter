@@ -132,6 +132,7 @@ pub(super) struct Handoff<'g> {
     namespaces: &'g OwnedNamespaces,
     attempt: OneUse,
     worker_launched: bool,
+    rebound: bool,
     enrollment: Option<super::enrollment::AuthorizedEnrollment>,
     policy: Policy<super::audit::ActiveAudit<'g>, super::expiry::Executors>,
 }
@@ -272,8 +273,8 @@ impl<'g> Handoff<'g> {
         health_binding: vprouter_core::health::Binding,
         enrollment: Option<super::enrollment::AuthorizedEnrollment>,
     ) -> Result<Self> {
-        audit.verify_rebound_inputs(&admission.spec, producer, transaction, namespaces)?;
-        Self::prepare(
+        audit.verify_rebound_inputs(&admission.spec, producer, transaction, namespaces, plan)?;
+        let mut handoff = Self::prepare(
             admission,
             producer,
             transaction,
@@ -284,7 +285,9 @@ impl<'g> Handoff<'g> {
             audit,
             Some(health_binding),
             enrollment,
-        )
+        )?;
+        handoff.rebound = true;
+        Ok(handoff)
     }
 
     /// Private constructor called only by a freshly audited GuardTransport.
@@ -426,6 +429,7 @@ impl<'g> Handoff<'g> {
             namespaces,
             attempt: OneUse::default(),
             worker_launched: false,
+            rebound: false,
             enrollment,
             policy: Policy {
                 audit,
@@ -545,6 +549,7 @@ impl<'g> Handoff<'g> {
             } else {
                 super::kernel::DaemonConfiguration::Unenrolled
             },
+            self.rebound,
         )?;
         let result = (|| {
             daemon.verify(bundle, &self.config_digest)?;

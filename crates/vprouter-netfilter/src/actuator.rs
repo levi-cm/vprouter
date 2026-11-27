@@ -64,6 +64,34 @@ impl Actuator {
     pub(crate) fn descriptors(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
         [self.socket.descriptor(), self.emergency.descriptor()]
     }
+    /// Borrow the exact scope pair for selection by the guard fork boundary.
+    pub fn guard_descriptors(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
+        self.descriptors()
+    }
+    /// Select the independent group pin used by the DATA policy, if present.
+    pub fn guard_producer_descriptor(&self) -> Result<Option<std::os::fd::BorrowedFd<'_>>> {
+        self.policy
+            .producer
+            .as_deref()
+            .map(crate::SocketProducer::guard_descriptor)
+            .transpose()
+    }
+
+    /// Match the preparation journal before adoption may write emergency policy.
+    pub fn verify_guard_policy(
+        &self,
+        digest: [u8; 32],
+        producer: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let mut policy = self.policy.clone();
+        let group = policy.producer.take();
+        if policy.initial_digest()? != digest
+            || group.as_ref().map(|group| group.guard_identity()) != producer
+        {
+            return Err(Error::Foreign);
+        }
+        self.verify_producer()
+    }
 
     // Only our exact pending socket operation can invoke this after storing its
     // original completion. No arbitrary descriptor/parsed report entry point.

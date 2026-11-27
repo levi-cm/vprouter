@@ -2,7 +2,7 @@
 use crate::{Error, Result};
 use rustix::fs::{self, FileType, Mode, OFlags};
 use std::{
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     sync::Arc,
 };
 use vprouter_core::allocation::{AllocationRecord, ExitAllocation};
@@ -16,6 +16,13 @@ pub struct SocketProducer {
     path: String,
 }
 impl SocketProducer {
+    pub(crate) fn guard_descriptor(&self) -> Result<BorrowedFd<'_>> {
+        self.fd.as_ref().map(AsFd::as_fd).ok_or(Error::Foreign)
+    }
+    pub(crate) fn guard_identity(&self) -> (u64, u64) {
+        (self.dev, self.id)
+    }
+
     pub fn group_name(record: &AllocationRecord, exit: &ExitAllocation) -> String {
         format!("{}-g{}-health", exit.nft_table, record.generation)
     }

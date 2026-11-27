@@ -267,6 +267,12 @@ impl PendingNetfilterSockets {
     }
 }
 impl VerifiedNetfilterSockets {
+    /// Take a fresh namespace-bound actuator for an exact guard selection.
+    pub fn take_guard_actuator(&mut self) -> Result<Actuator> {
+        self.require_current()?;
+        self.original_actuator()?;
+        Ok(self.take_actuator())
+    }
     pub(super) fn original_actuator(&self) -> Result<&Actuator> {
         let n = self.inner.as_ref().ok_or(Error::Interrupted)?;
         n.verify()?;

@@ -25,6 +25,7 @@ pub(super) struct Custody<'a> {
     pub(super) service: &'a super::super::owned::preparation::Server,
 }
 pub(crate) struct InheritedMoves<'a> {
+    pub(crate) plan: vprouter_network::Plan,
     pub(crate) veth: &'a mut vprouter_network::VerifiedVethHostMove,
     pub(crate) wireguard: &'a mut vprouter_network::VerifiedWireguardMove,
 }

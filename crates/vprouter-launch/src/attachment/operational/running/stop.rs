@@ -27,9 +27,8 @@
 //!
 //! Nothing here relaxes a timing constant. Every bound below is either an
 //! existing constant (`kernel`'s 3 s reap, the 5 s provider cadence) or a new
-//! grace small enough that the whole stop half, container included, still fits
-//! the owner's 45 s heartbeat contract; the arithmetic is asserted at the
-//! bottom of this header and written out in `docs/rust-v2/guard-lifecycle.md`.
+//! grace charged to the verb's window. The arithmetic covers verb windows.
+//! See `docs/rust-v2/guard-lifecycle.md` for the Docker timeout and reporting paths.
 use super::super::super::super::guard_lifecycle::{
     engine::{HEARTBEAT_CONTRACT, HEARTBEAT_INTERVAL},
     product::{STOP_GRACE, STOP_SLACK},
@@ -72,8 +71,7 @@ pub(crate) const VERBS: [StopVerb; 4] = [
 /// Withdrawing the offer closes one descriptor and re-reads one option. The
 /// bound exists so the stage has an arithmetic, not because it can block.
 const WITHDRAW_BOUND: Duration = Duration::from_secs(1);
-/// One second per scope for `Enforcement::offline`, whose `install_quarantine`
-/// re-inspects each scope's table before it returns.
+/// One deadline shared by all three scope installations and readbacks.
 const OFFLINE_BOUND: Duration = Duration::from_secs(3);
 /// SIGTERM grace for the status monitor. It holds no lease and has nothing to
 /// flush: its exchange is a fixed three-phase publication that is already over
@@ -123,9 +121,7 @@ pub(crate) const STOP_VERB_BUDGET: Duration = Duration::from_secs(
 /// 3 * (3 + 6) + 1 = 28 s.
 const CONTAINER_STOP: u64 = 3 * (3 + STOP_GRACE as u64) + STOP_SLACK.as_secs();
 
-// The whole stop half against the owner's contract: 16 + 28 = 44 <= 45.
-// Nothing here may be relaxed to make this hold - if a verb needs more, the
-// stop half no longer fits and the guard would be declared lost mid-stop.
+// Scheduled verb windows against the owner's contract: 16 + 28 = 44 <= 45.
 const _: () = assert!(REAP_RESERVE.as_millis() < StopVerb::Monitor.bound().as_millis());
 const _: () = assert!(
     REAP_RESERVE.as_millis() + DAEMON_GRACE.as_millis() < StopVerb::Daemon.bound().as_millis()

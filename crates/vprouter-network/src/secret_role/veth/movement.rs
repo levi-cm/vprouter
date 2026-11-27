@@ -521,6 +521,16 @@ impl PendingVethHostMove {
     }
 }
 impl VerifiedVethHostMove {
+    /// Public HOST baseline from the original admitted addition plan.
+    pub fn guard_host_baseline(&self, end: Instant) -> Result<crate::Snapshot> {
+        let n = self.inner.as_ref().ok_or(Error::Interrupted)?;
+        check_guard_history(n.creator, n.failed, n.accepted_at, n.end, end)?;
+        if n.completed.is_none() || n.final_observed.is_none() {
+            return Err(Error::Foreign);
+        }
+        Ok(n.before.snapshot())
+    }
+
     /// Consume the fork child's copy of the acknowledged veth move, after
     /// reading back both DOWN ends in the journal-bound namespaces.
     pub fn take_guard_links(

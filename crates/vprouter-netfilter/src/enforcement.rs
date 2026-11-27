@@ -65,15 +65,33 @@ impl Enforcement {
             return Err(Error::QuarantineRequired);
         }
         let mut e = Self::admit(host, transport, data)?;
+        e.adopt_stage(stage)?;
+        Ok(e)
+    }
+    fn adopt_stage(&mut self, stage: Stage) -> Result<()> {
         let result = (|| {
-            e.host.adopt_stage(stage)?;
-            e.transport.adopt_stage(stage)?;
-            e.data.adopt_stage(stage)
+            self.host.adopt_stage(stage)?;
+            self.transport.adopt_stage(stage)?;
+            self.data.adopt_stage(stage)
         })();
-        if let Err(error) = result {
-            let _ = e.offline();
-            return Err(error);
+        if result.is_err() {
+            let _ = self.offline();
         }
+        result
+    }
+    /// Validate the intended journal binding before adopting that scope set.
+    /// Adoption can install emergency policy after a readback refusal.
+    pub fn adopt_bound(
+        host: Actuator,
+        transport: Actuator,
+        data: Actuator,
+        alias: &str,
+        endpoint: std::net::SocketAddrV4,
+        namespaces: [(u64, u64); 3],
+    ) -> Result<Self> {
+        let mut e = Self::admit(host, transport, data)?;
+        e.verify_binding(alias, endpoint, namespaces)?;
+        e.adopt_stage(Stage::Bootstrap)?;
         Ok(e)
     }
     fn admit(host: Actuator, transport: Actuator, data: Actuator) -> Result<Self> {

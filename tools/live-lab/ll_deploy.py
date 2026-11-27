@@ -24,37 +24,9 @@ Two rules shape the whole module:
   on the rendered configuration, on every generated script, and again on
   everything collected back out of the guest.
 
-What today's product does, and therefore what a clean run looks like. These
-are measured on the live lab, not predicted; both stop points are typed
-refusals from unlanded seams, which is the expected result of this deployment
-rather than a failure of it.
-
-* **R1 (runit).** The confined admission probe returns ``Admitted`` on a guest
-  with nf_tables. With a ``mullvad`` exit start step 5 is real:
-  ``Policy::host_quarantine`` is installable (``quarantine_only`` refuses
-  ``ExitMode::Direct`` outright, crates/vprouter-netfilter/src/policy.rs:136),
-  so the owner commits its allocation, installs ``<nft_table>_hq`` and its
-  ``_hq_e`` twin in the guest's host netns and reads them back, replays an
-  empty journal, and then stops typed at step 6b
-  (``ProductStart::container`` -> ``Unavailable(Seam::Lifecycle)``,
-  crates/vprouter-launch/src/runtime/manager.rs:245). That publishes
-  ``blocked guard_unavailable``, the same reason step 5 would have published,
-  so the installed tables - not the document - are what tells the two apart;
-  :func:`quarantine_evidence` reads them back out of the guest. The owner
-  stays up and keeps feeding its watchdog at the 15 s cadence; at
-  ``READINESS_BOUND`` (60 s) it exits 1 and runsv restarts it one
-  ``RESTART_DELAY`` (5 s) later. ``finish`` reports
-  ``host_quarantine=Retained`` and still writes
-  ``failed stop_quarantine_unverified`` (manager.rs:900 is unconditional), and
-  ``check`` returns 1 with ``NotSupervised``.
-* **R2 (systemd).** The owner publishes nothing at all: it exits in about 24 ms
-  at ``Manager::probe_removal``, which opens ``/sys/fs/cgroup/vprouter-v2/
-  <digest>`` without ever creating it (see the WP-T report's request against
-  ``crates/vprouter-launch/src/supervision.rs:139-148``), and prints
-  ``probe_removal: UnsupportedPlatform``. With that subtree created by hand the
-  next refusal is ``owner_domain: DescriptorPolicy``, the unregistered sd_notify
-  socket. ``TimeoutStartSec`` is therefore never reached and no admission
-  result is ever observed on this guest.
+The run records the owner's published phase, native manager state, AppArmor
+readbacks, quarantine tables and any staged pair. Measured results by runtime
+revision are in docs/rust-v2/deploy.md.
 """
 
 from __future__ import annotations
@@ -237,7 +209,7 @@ def cgroup_leaves(manager, digest):
     runit: the owner builds `vprouter-v2/<digest>/{owner,watchdog}` itself
     (supervision/runit.rs:2,24-26). systemd: `verify_owner_service` requires
     the unit's cgroup to be exactly `/system.slice/<unit>`, which is why the
-    generated unit carries no `Slice=`.
+    generated unit carries `Slice=system.slice`.
     """
     if manager == "runit":
         base = f"vprouter-v2/{digest}"
@@ -927,7 +899,7 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
                 f"{shlex.quote(unit)} | tr '\\n' ' '")
         ready = (f"[ \"$(systemctl show -p LoadState --value {shlex.quote(unit)} "
                  f"2>/dev/null)\" = loaded ]")
-        # StartLimitBurst=3 over StartLimitIntervalSec=60: an owner that
+        # StartLimitBurst=3: an owner that
         # already failed three times fast leaves the unit refusing to start at
         # all ("Start request repeated too quickly"), and that refusal would be
         # recorded as this run's startup behaviour. Clearing the counter is not
@@ -1231,12 +1203,17 @@ def collect_script(manager, digest, release_name, log_offset=None,
     cli = f"{RELEASES}/{release_name}/vprouter"
     alloc = allocation_names(deployment, exit_id, state_dir)
     sections = [
+        ("lsm", "cat /sys/kernel/security/lsm"),
+        ("docker-default", "grep -Fx 'docker-default (enforce)' /sys/kernel/security/apparmor/profiles"),
+        ("docker-security", "docker info --format '{{json .SecurityOptions}}'"),
         ("runtime-dir", f"stat -c '%n %a %U:%G %F' {shlex.quote(paths['dir'])} "
                         f"{shlex.quote(paths['status'])} {shlex.quote(paths['supervision'])} "
                         f"{shlex.quote(paths['invocation'])} {shlex.quote(paths['control'])} "
                         "2>&1"),
         ("status-json", f"cat {shlex.quote(paths['status'])} 2>&1"),
         ("supervision-json", f"cat {shlex.quote(paths['supervision'])} 2>&1"),
+        ("owner-check", f"{shlex.quote(cli + '-owner')} check --manager {manager} "
+                        f"--deployment {shlex.quote(digest)} 2>&1; echo rc=$?"),
         # `status` reads the published document; `probe` asks the running owner
         # for one fresh sample over control.sock. Both are public-only paths.
         ("cli-status", f"{shlex.quote(cli)} status --config {shlex.quote(CONFIG_PATH)} --json 2>&1"),
@@ -1289,7 +1266,7 @@ def collect_script(manager, digest, release_name, log_offset=None,
                              "head -40"),
             ("manager-properties", "systemctl show -p ActiveState -p SubState -p Result "
                                    "-p NRestarts -p ExecMainStatus -p WatchdogTimestampMonotonic "
-                                   "-p WatchdogUSec -p ControlGroup -p TimeoutStartUSec "
+                                   "-p WatchdogUSec -p ControlGroup -p TimeoutStartUSec -p TimeoutStopUSec "
                                    f"{shlex.quote(unit)} 2>&1"),
             ("manager-log", f"journalctl --no-pager -n 60 -u {shlex.quote(unit)} 2>&1"),
             # The unit sends stdio to a file, not to the journal, because
@@ -1308,6 +1285,7 @@ def collect_script(manager, digest, release_name, log_offset=None,
         # timestamp and a tail of it cannot be mistaken for this run's alone.
         log = log_dir(digest)
         sections += [
+            ("runit-leaf-dirs", f"ls -1d /sys/fs/cgroup/vprouter-v2/{shlex.quote(digest)}/*/"),
             ("manager-view", f"sv status {shlex.quote(unit)} 2>&1"),
             ("manager-properties", f"stat -c '%n %a %U:%G' /etc/sv/{shlex.quote(unit)} "
                                    f"/etc/sv/{shlex.quote(unit)}/down 2>&1; "
@@ -1324,6 +1302,18 @@ def collect_script(manager, digest, release_name, log_offset=None,
         # document's line and the section would silently disappear.
         body += f"printf '\\n===== %s\\n' {shlex.quote(name)}\n{command}\n"
     return body
+
+
+def apparmor_enforced(sections):
+    """All three independent guest readbacks are required for D13."""
+    try:
+        options = json.loads(sections.get("docker-security", ""))
+    except ValueError:
+        return False
+    return ("apparmor" in sections.get("lsm", "").split(",")
+            and sections.get("docker-default") == "docker-default (enforce)"
+            and isinstance(options, list)
+            and any(opt in ("name=apparmor", "name=apparmor,profile=default") for opt in options))
 
 
 def parse_sections(text):
@@ -1454,7 +1444,7 @@ def stop_script(manager, digest, release_name):
         verifier = ["check", "--manager", "systemd", "--deployment", "DIGEST"]
         finisher = ["finish", "--manager", "systemd", "--deployment", "DIGEST"]
     else:
-        stop = f"sv -w 40 down {shlex.quote(unit)}"
+        stop = f"sv -w {release.RUNIT_STOP_WAIT_SECONDS} stop {shlex.quote(unit)}"
         after = f"sv status {shlex.quote(unit)} 2>&1 | head -1"
         verifier = ["check", "--manager", "runit", "--deployment", "DIGEST"]
         # runsv passes the exit code and the wait-status low byte; 0 0 is the
@@ -1490,7 +1480,7 @@ def cleanup_script(manager, release_name, digest, deployment=DEPLOYMENT_ID):
     body = ["#!/bin/sh", "set -u"]
     unit = service_name(manager, digest)
     if manager == "runit":
-        body.append(f"sv -w 20 force-stop {shlex.quote(unit)} >/dev/null 2>&1 || true")
+        body.append(f"sv -w {release.RUNIT_STOP_WAIT_SECONDS} stop {shlex.quote(unit)} || exit 1")
         body.append("for d in /var/service /etc/runit/runsvdir/current /service \
 "
                     "         /etc/runit/runsvdir/default; do "
@@ -1594,21 +1584,13 @@ def quarantine_evidence(sections, deployment=DEPLOYMENT_ID, exit_id=EXIT_ID,
 
 
 def staging_evidence(sections, digest):
-    """Whether step 6b ever staged a container pair under `STAGING_ROOT`.
-
-    `staging::spec_path`/`evidence_path` write `<digest>/<exit>.launch.json`
-    and `<exit>.staging.json`. `ProductStart::container` refuses with
-    `Unavailable(Seam::Lifecycle)` before either is written
-    (crates/vprouter-launch/src/runtime/manager.rs), so on this tree an empty
-    directory is the expected evidence and a populated one would mean the seam
-    has landed. This is the second half of the step-5-versus-6b discriminator.
-    """
-    text = sections.get("staged-pair") or ""
-    staged = sorted(set(re.findall(r"[\w.@=-]+\.(?:launch|staging)\.json", text)))
-    return {"root": f"{STAGING_ROOT}/{digest}", "staged": staged, "present": bool(staged),
-            "note": ("a staged pair exists: step 6b got further than this tree's "
-                     "`ProductStart::container` should allow" if staged else
-                     "no staged pair, which is where `Seam::Lifecycle` stops the start")}
+    """Report the two regular files step 6b stages for the lab exit."""
+    listing = (sections.get("staged-pair") or "").split("# specs", 1)[0]
+    files = {line.split()[-1] for line in listing.splitlines() if line.startswith("-")}
+    pair = {f"{EXIT_ID}.launch.json", f"{EXIT_ID}.staging.json"}
+    staged = sorted(pair & files)
+    return {"root": f"{STAGING_ROOT}/{digest}", "staged": staged, "present": pair <= files,
+            "note": "both staging files listed" if pair <= files else "complete staging pair unobserved"}
 
 
 # ------------------------------------------------------------- the measurement
@@ -1824,6 +1806,8 @@ def verdict(record):
         state = "SUPERVISED"
     elif "blocked" in phases and blocked_reasons and all(map(typed_seam, blocked_reasons)):
         state = "BLOCKED_AS_EXPECTED"
+    elif "image_pin_mismatch" in blocked_reasons:
+        state = "START_BLOCKED"
     elif "blocked" in phases:
         state = "ADMISSION_REFUSED"
     elif timeline.get("admission_result_s") is None:
@@ -2056,6 +2040,9 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
                        state_dir=document["exits"][0]["state_dir"]),
         "collect", timeout=240)
     record["collected"] = parse_sections(out)
+    record["apparmor_enforced"] = apparmor_enforced(record["collected"])
+    if not record["apparmor_enforced"]:
+        record["problems"].append("missing in-guest evidence for AppArmor docker-default (enforce)")
     leaked = secret_free(out)
     if leaked:
         record["problems"].append(f"collected artefacts matched secret shapes: {leaked}")
@@ -2083,7 +2070,10 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
     append_event(run_dir, "deploy", guest=guest, phase="crash", **record["crash"])
 
     # ---- 8. stop sequence and the two verifiers.
-    code, out, err = shell.script(stop_script(manager, digest, release_name), "stop", timeout=240)
+    # systemd may spend TimeoutStopSec twice (TERM and ExecStopPost). The
+    # explicit verifier and transport get their own allowance afterwards.
+    stop_timeout = 2 * release.OWNER_STOP_TIMEOUT_SECONDS + release.RUNIT_FINISH_TIMEOUT_SECONDS + 15
+    code, out, err = shell.script(stop_script(manager, digest, release_name), "stop", timeout=stop_timeout)
     record["stop"] = _keyvalues(out)
     append_event(run_dir, "deploy", guest=guest, phase="stop",
                  stop_code=record["stop"].get("stop_code"),
@@ -2101,7 +2091,7 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
         record["cleanup"] = {"kept": True}
     else:
         code, out, _ = shell.script(cleanup_script(manager, release_name, digest, deployment),
-                                    "cleanup", timeout=240)
+                                    "cleanup", timeout=stop_timeout)
         record["cleanup"] = {"kept": False, "code": code,
                              "complete": "cleanup-complete" in out}
         append_event(run_dir, "deploy", guest=guest, phase="cleanup", **record["cleanup"])

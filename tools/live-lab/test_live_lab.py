@@ -739,6 +739,12 @@ class ImageTests(unittest.TestCase):
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
         man = ll_images.manifest()
         self.assertTrue(any(n.startswith(man["void"]["kernel_package"] + "-") for n in lock["packages"]))
+        self.assertEqual(lock["requested"], man["void"]["packages"])
+        self.assertIn("apparmor", lock["requested"])
+        for package in ("apparmor", "runit-void-apparmor"):
+            self.assertTrue(any(n.startswith(package + "-") for n in lock["packages"]))
+        for arg in ("apparmor=1", "security=apparmor"):
+            self.assertIn(arg, ll_images.R1_APPEND.split())
 
     def test_cloud_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -993,6 +999,9 @@ class FakeGuest:
                                         "nft_table": alloc["nft_table"]}]})
         return ("\n===== status-json\n{\"phase\": \"BLOCKED\"}"
                 "\n===== supervision-json\n{\"schema\": 1}"
+                "\n===== lsm\ncapability,apparmor"
+                "\n===== docker-default\ndocker-default (enforce)"
+                '\n===== docker-security\n["name=apparmor","name=cgroupns"]'
                 "\n===== cli-status\n{\"phase\": \"BLOCKED\"}"
                 "\n===== cgroup-leaves\n# vprouter-v2/x/owner\n900"
                 "\n===== nft-tables\n" + "\n".join(tables) +
@@ -1018,6 +1027,28 @@ def _sh_n(body):
 
 class DeployContractTests(unittest.TestCase):
     """The constants the deploy path shares with the product."""
+
+    def test_apparmor_requires_three_guest_readbacks_on_each_manager(self):
+        good = {"lsm": "capability,apparmor,yama", "docker-default": "docker-default (enforce)",
+                "docker-security": '["name=apparmor","name=cgroupns"]'}
+        for manager in ll_deploy.MANAGERS.values():
+            script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")
+            for name in good:
+                self.assertIn(name, script)
+        self.assertTrue(ll_deploy.apparmor_enforced(good))
+        for name in good:
+            self.assertFalse(ll_deploy.apparmor_enforced({k: v for k, v in good.items() if k != name}))
+        for name, bad in (("docker-security", "daemon unavailable"), ("lsm", "capability"),
+                          ("docker-default", "docker-default (complain)"),
+                          ("docker-security", '["name=seccomp,profile=builtin"]')):
+            self.assertFalse(ll_deploy.apparmor_enforced({**good, name: bad}))
+
+    def test_step_6b_pin_refusal_is_a_post_admission_block(self):
+        timeline = ll_deploy.parse_samples(_transcript([
+            (1.0, _status_document("blocked", "image_pin_mismatch", "inv", 1001.0))]))
+        verdict = ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline})
+        self.assertEqual(verdict["verdict"], "START_BLOCKED")
+        self.assertEqual(verdict["blocked_reasons"], ["image_pin_mismatch"])
 
     def test_managers_are_the_two_router_guests(self):
         self.assertEqual(ll_deploy.MANAGERS, {"r1": "runit", "r2": "systemd"})
@@ -1342,7 +1373,7 @@ class DeployInstallerTests(unittest.TestCase):
             self.assertIn(f"finish --manager {manager} --deployment {DEPLOY_DIGEST}", stop)
             if manager == "runit":
                 self.assertIn(f"--deployment {DEPLOY_DIGEST} 0 0", stop)
-                self.assertIn("sv -w 40 down", stop)
+                self.assertIn(f"sv -w {ll_deploy.release.RUNIT_STOP_WAIT_SECONDS} stop", stop)
             else:
                 self.assertIn("systemctl stop", stop)
 
@@ -1911,6 +1942,7 @@ class DeployCollectionTests(unittest.TestCase):
         sections = ll_deploy.parse_sections(FakeGuest()._collected())
         self.assertEqual(sorted(sections),
                          ["allocation-record", "cgroup-leaves", "cli-status", "cli-validate",
+                          "docker-default", "docker-security", "lsm",
                           "nft-tables", "profile-shape", "staged-pair", "status-json",
                           "supervision-json", "vprouter-nft-tables"])
         self.assertEqual(sections["supervision-json"], '{"schema": 1}')
@@ -2368,7 +2400,9 @@ class DeployAllocationNameTests(unittest.TestCase):
         self.assertTrue(staged["present"])
         self.assertEqual(staged["staged"], ["mullvad-lab.launch.json",
                                             "mullvad-lab.staging.json"])
-        self.assertIn("6b", staged["note"])
+        partial = {"staged-pair": "-rw------- 1 root root 20 mullvad-lab.launch.json\n"
+                                  "-rw------- 1 root root 20 foreign.staging.json"}
+        self.assertFalse(ll_deploy.staging_evidence(partial, "abc123")["present"])
 
 
 class DeployMeasureTests(unittest.TestCase):

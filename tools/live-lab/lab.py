@@ -474,6 +474,7 @@ def cmd_deploy(lab: Lab, guest: str, bundle: pathlib.Path, image: pathlib.Path,
             "crash": record.get("crash"), "stop": record.get("stop"),
             "cleanup": record.get("cleanup"),
             "profile": record.get("profile", {}).get("ok"),
+            "apparmor_enforced": record.get("apparmor_enforced", False),
             "quarantine": record.get("quarantine"), "staging": record.get("staging"),
             "measure": record.get("measure"),
             "verdict": record.get("verdict", {"verdict": "INCOMPLETE"}),
@@ -653,7 +654,8 @@ def main(argv: list | None = None) -> int:
                     args.image, args.pin, args.release, args.observe, args.keep,
                     args.load)
             _print(out)
-            return 0 if out["verdict"]["verdict"] in ("BLOCKED_AS_EXPECTED", "SUPERVISED") else 1
+            return 0 if (out["apparmor_enforced"] and out["verdict"]["verdict"]
+                         in ("BLOCKED_AS_EXPECTED", "SUPERVISED")) else 1
         elif args.cmd == "measure":
             sys.stdout.write(cmd_measure(lab, args.guest))
         elif args.cmd == "report":

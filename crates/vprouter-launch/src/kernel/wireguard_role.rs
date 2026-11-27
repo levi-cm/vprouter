@@ -40,7 +40,8 @@ enum Complete {
     Sockets(Option<VerifiedSocketPreparation>),
     Provision(Option<VerifiedWireguardProvision>),
     Query(Option<VerifiedWireguardQuery>),
-    Move(VerifiedWireguardMove),
+    /// `None` only after `take_move` handed the move to retained custody.
+    Move(Option<VerifiedWireguardMove>),
 }
 struct Native {
     creator: u32,
@@ -619,7 +620,7 @@ impl Child {
                         wireguard: Some(wireguard.clone()),
                     });
                     n.accepted_at = Some(v.accepted_at().map_err(map)?);
-                    n.complete = Some(Complete::Move(v));
+                    n.complete = Some(Complete::Move(Some(v)));
                 }
                 Pending::Empty => return Err(Error::OwnershipMismatch),
             }
@@ -794,6 +795,27 @@ impl Verified {
             return Err(Error::OwnershipMismatch);
         }
         Ok(())
+    }
+    /// W4-C (P3): hand the verified move to `RetainedCustody`. Only an
+    /// acknowledged, historically complete Move child yields it, exactly once;
+    /// this record keeps every original registration and its history, and the
+    /// move itself retains its native custody on drop wherever it ends up.
+    /// Any other kind, a second take, or a foreign process is refused.
+    /// No product caller yet: the record is held by a module W4-C does not
+    /// own (see guard-lifecycle.md, "W4-C requests").
+    #[allow(dead_code)]
+    pub(crate) fn take_move(&mut self) -> Result<VerifiedWireguardMove> {
+        self.require_acknowledged()?;
+        match self
+            .native
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .complete
+            .as_mut()
+        {
+            Some(Complete::Move(slot)) => slot.take().ok_or(Error::OwnershipMismatch),
+            _ => Err(Error::OwnershipMismatch),
+        }
     }
     pub(crate) fn require_acknowledged(&self) -> Result<()> {
         self.verify_history()?;
@@ -1650,7 +1672,7 @@ impl Native {
             .flatten();
         let movement = match (&self.pending, &self.complete) {
             (Pending::Move(p), _) => p.lab_cached_progress(),
-            (_, Some(Complete::Move(c))) => c.lab_cached_progress(),
+            (_, Some(Complete::Move(Some(c)))) => c.lab_cached_progress(),
             _ => None,
         };
         Some(

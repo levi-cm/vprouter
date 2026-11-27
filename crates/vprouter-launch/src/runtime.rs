@@ -26,6 +26,7 @@ pub(crate) mod guard;
 pub(crate) mod lifecycle;
 pub(crate) mod manager;
 pub(crate) mod reconcile;
+pub(crate) mod quarantine;
 pub(crate) mod status;
 pub(crate) mod stop;
 pub(crate) mod watchdog;

@@ -3380,6 +3380,85 @@ struct JournalJob {
     deadline: f64,
     failed: bool,
 }
+/// Read-only replay of one member of a durable `namespaces.json` journal,
+/// before any `Transaction` exists (owner start step 6). It never grants a
+/// native capability: role scope names and boot ids are durable history,
+/// which the owner only compares against what it observes now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Replayed {
+    /// No journal, or no durable trace of this member.
+    None,
+    /// The member's last lifecycle reached a terminal record (or retired).
+    Terminal { boot: String, scopes: Vec<String> },
+    /// A non-terminal lifecycle or native resources without a terminal.
+    Live { boot: String, scopes: Vec<String> },
+    /// Oversized, torn, foreign, mixed-generation or unattributable records.
+    Ambiguous,
+}
+/// `bytes` is the journal file's content, `None` when it does not exist.
+pub(super) fn replay_member(
+    bytes: Option<&[u8]>,
+    expected: &AllocationRecord,
+    exit: &str,
+) -> Replayed {
+    let Some(bytes) = bytes else {
+        return Replayed::None;
+    };
+    if bytes.len() > 262144 {
+        return Replayed::Ambiguous;
+    }
+    let Ok(record) = serde_json::from_slice::<Record>(bytes) else {
+        return Replayed::Ambiguous;
+    };
+    if record.schema_version != 1
+        || record
+            .allocation
+            .validate(&expected.deployment_id, &[])
+            .is_err()
+        || !same_allocation(&record.allocation, expected).unwrap_or(false)
+    {
+        return Replayed::Ambiguous;
+    }
+    let mut entries = record.entries.iter().filter(|e| e.exit_id == exit);
+    let (Some(entry), None) = (entries.next(), entries.next()) else {
+        return if record.entries.iter().all(|e| e.exit_id != exit) {
+            Replayed::None
+        } else {
+            Replayed::Ambiguous
+        };
+    };
+    let scopes = entry
+        .attempt
+        .as_ref()
+        .map(|a| a.scopes.to_vec())
+        .unwrap_or_default();
+    if let Some(terminal) = &entry.terminal {
+        return Replayed::Terminal {
+            boot: terminal.binding.boot_id.clone(),
+            scopes,
+        };
+    }
+    if let Some(attempt) = &entry.attempt {
+        let boot = attempt.owner.boot.clone();
+        return if attempt.stage == AttemptStage::Retired {
+            Replayed::Terminal { boot, scopes }
+        } else {
+            Replayed::Live { boot, scopes }
+        };
+    }
+    let native = entry.data.is_some()
+        || entry.transport.is_some()
+        || entry.links.is_some()
+        || entry.producer.is_some();
+    match (native, &record.owner_epoch) {
+        (false, _) => Replayed::None,
+        (true, Some(epoch)) => Replayed::Live {
+            boot: epoch.boot.clone(),
+            scopes,
+        },
+        (true, None) => Replayed::Ambiguous,
+    }
+}
 impl JournalServer {
     #[cfg(test)]
     pub fn new(
@@ -9190,5 +9269,157 @@ mod tests {
         late.finished_at = 145.;
         late.validate().unwrap();
         assert_ne!(late.result, TerminalResult::VerifiedBeforeDeadline);
+    }
+    #[test]
+    fn replay_maps_member_history_and_refuses_ambiguity() {
+        let (s, _) = super::super::tests::fixture();
+        let base = Identity { dev: 4, ino: 10 };
+        let expected = s.allocation.clone();
+        let boot = "01234567-89ab-cdef-0123-456789abcdef".to_owned();
+        let bytes = |r: &Record| encode_record(r).unwrap();
+        let entry = |data: Option<Identity>| Entry {
+            exit_id: "one".into(),
+            data_name: s.exit.data_namespace.clone(),
+            transport_name: s.exit.transport_namespace.clone(),
+            phase: Phase::Bootstrap,
+            data,
+            transport: None,
+            producer: None,
+            terminal: None,
+            attempt: None,
+            preparation: None,
+            links: None,
+        };
+        // No file, no entry, or an entry without native trace: nothing to recover.
+        assert_eq!(replay_member(None, &expected, "one"), Replayed::None);
+        let mut r = Record::new(&s, "one", base).unwrap();
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::None
+        );
+        r.entries.push(entry(None));
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::None
+        );
+        // Native resources without an owner epoch cannot be attributed.
+        r.entries[0] = entry(Some(base));
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        let owner = super::super::supervision::OwnerDomainRecord {
+            boot: boot.clone(),
+            unit: "unit".into(),
+            invocation: "1".repeat(32),
+            pid: 77,
+            start: 9,
+            cgroup: Identity { dev: 1, ino: 3 },
+        };
+        r.owner_epoch = Some(owner.clone());
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::Live {
+                boot: boot.clone(),
+                scopes: Vec::new()
+            }
+        );
+        // A planned attempt is live with its scopes; retired is terminal.
+        let scopes = ["s0", "s1", "s2", "s3"].map(String::from);
+        r.entries[0].attempt = Some(AttemptOwnership {
+            exit_id: "one".into(),
+            lifecycle: "e".repeat(64),
+            allocation: "f".repeat(64),
+            launch: "0".repeat(64),
+            resources: "1".repeat(64),
+            owner,
+            scopes: scopes.clone(),
+            planned_at: 10.,
+            stage: AttemptStage::Planned,
+            birth: None,
+            guard_group: None,
+            retirement: None,
+        });
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::Live {
+                boot: boot.clone(),
+                scopes: scopes.to_vec()
+            }
+        );
+        r.entries[0].attempt.as_mut().unwrap().stage = AttemptStage::Retired;
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::Terminal {
+                boot: boot.clone(),
+                scopes: scopes.to_vec()
+            }
+        );
+        // A terminal record wins and carries its binding's boot.
+        r.entries[0].attempt.as_mut().unwrap().stage = AttemptStage::Released;
+        let terminal_boot = "fedcba98-7654-3210-fedc-ba9876543210".to_owned();
+        r.entries[0].terminal = Some(TerminalOwnership {
+            lifecycle: "e".repeat(64),
+            binding: vprouter_core::health::Binding {
+                deployment_id: s.allocation.deployment_id.clone(),
+                exit_id: "one".into(),
+                mode: s.exit.mode,
+                generation: 1,
+                display_name: "one".into(),
+                expected_server: None,
+                node_id: "node".into(),
+                config_fingerprint: "2".repeat(64),
+                boot_id: terminal_boot.clone(),
+            },
+            executors: Vec::new(),
+            acknowledged: Vec::new(),
+            guard_pid: 77,
+            guard_start: 9,
+            completions: Vec::new(),
+        });
+        assert_eq!(
+            replay_member(Some(&bytes(&r)), &expected, "one"),
+            Replayed::Terminal {
+                boot: terminal_boot,
+                scopes: scopes.to_vec()
+            }
+        );
+        // Ambiguous: torn, oversized, foreign deployment, other generation,
+        // other schema, duplicated member.
+        let good = bytes(&r);
+        assert_eq!(
+            replay_member(Some(&good[..good.len() - 1]), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        assert_eq!(
+            replay_member(Some(&vec![b' '; 262145]), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        let mut other = expected.clone();
+        other.generation = 2;
+        assert_eq!(
+            replay_member(Some(&good), &other, "one"),
+            Replayed::Ambiguous
+        );
+        let mut foreign = r.clone();
+        foreign.allocation.deployment_id = "elsewhere".into();
+        assert_eq!(
+            replay_member(Some(&bytes(&foreign)), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        let mut schema = r.clone();
+        schema.schema_version = 2;
+        assert_eq!(
+            replay_member(Some(&bytes(&schema)), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        let mut twice = r.clone();
+        twice.entries.push(twice.entries[0].clone());
+        assert_eq!(
+            replay_member(Some(&bytes(&twice)), &expected, "one"),
+            Replayed::Ambiguous
+        );
+        // Another member's history says nothing about this one.
+        assert_eq!(replay_member(Some(&good), &expected, "two"), Replayed::None);
     }
 }

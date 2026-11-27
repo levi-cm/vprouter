@@ -74,7 +74,10 @@ impl Actuator {
         let namespace = original.namespace_identity().map_err(|_| Error::Foreign)?;
         let [(main, main_port), (emergency, emergency_port)] =
             original.netfilter_sockets().map_err(|_| Error::Foreign)?;
-        if std::sync::Arc::ptr_eq(&main, &emergency) || main_port == emergency_port {
+        if std::sync::Arc::ptr_eq(&main, &emergency)
+            || main_port == emergency_port
+            || policy.quarantine_only
+        {
             return Err(Error::Foreign);
         }
         if let Some(producer) = &policy.producer {
@@ -331,6 +334,9 @@ impl Actuator {
     }
     pub fn open(policy: Policy) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
+        if policy.quarantine_only {
+            return Err(Error::InvalidInput);
+        }
         let before =
             std::fs::metadata("/proc/thread-self/ns/net").map_err(|_| Error::InvalidInput)?;
         let socket = Socket::open()?;
@@ -363,6 +369,9 @@ impl Actuator {
     /// in ONE atomic transaction. No table/rule becomes externally installed.
     /// Fails before retained policy/link/cgroup installation, no fallback.
     pub fn preflight_socket_cgroup(policy: &Policy) -> Result<()> {
+        if policy.quarantine_only {
+            return Err(Error::InvalidInput);
+        }
         let mut socket = Socket::open()?;
         let end = Self::deadline();
         let generation = socket.generation(end)?;

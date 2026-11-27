@@ -220,7 +220,8 @@ digest. Rebuild R1 after updating the lock; an older raw image carries its
 old boot command line in `build.json`.
 
 Both deploy collectors retain the raw LSM list, the kernel's
-`docker-default (enforce)` line and Docker's JSON SecurityOptions. The
+`docker-default (enforce)` line and Docker's JSON SecurityOptions. They also
+save DriverStatus and inspect the image loaded by tag for its ID and repo digests. The
 command requires all three before returning a successful deploy verdict.
 These readbacks are independent of how far the product owner advanced.
 The step-6b runs and their raw records are in [deploy.md](deploy.md).
@@ -260,8 +261,10 @@ because every Rust crate is read-only to this WP.
 - **The gateway image pin is store-specific.** R1 (containerd image store)
   resolves the pinned manifest digest; R2 (classic store) knows the loaded
   image only by its config digest and has no repo digest, so the pinned
-  reference does not exist there and `deploy` records a run problem. A pin
-  record has to be produced by the daemon that will run the image.
+  reference does not exist there and `deploy` records a run problem.
+  Step 6b on bf185f3 derives the content ID from the configured manifest digest.
+  The provisional platform requirement and the independent pre-fork inventory
+  refusal on both stores are documented in [deploy.md](deploy.md).
 - **`systemctl reset-failed` before the measured start**, so an earlier
   burst-limited failure is not recorded as this run's startup behaviour. The
   limit itself is untouched.

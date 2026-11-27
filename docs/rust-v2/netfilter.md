@@ -98,6 +98,41 @@ bookkeeping accepted; rule positions are represented by the verified dump order.
 Counters are not generated, and added counter expressions/chain attrs fail.
 The expected policy digest or userdata alone never substitutes for rule checks.
 
+## Restart and adoption (W4-C)
+
+A process that finds an earlier lifecycle's tables never repairs or rewrites
+them. It accepts them only when the kernel state matches exactly.
+
+- **Initial quarantine is Absent-or-Matching**
+  (`Actuator::install_initial_quarantine`, `actuator.rs:308`;
+  `initial_quarantine_plan`, `:874`). If the quarantine table is absent, it is
+  created. If it already matches the canonical table exactly (for example
+  after a guard restart), it is kept, and its handles and generation are
+  re-read. Anything else is refused: a foreign or drifted table, or any
+  permit table (a restart never lands past Offline). Unit test:
+  `initial_quarantine_is_absent_or_matching_and_accepts_a_restart`
+  (`actuator.rs:1082`).
+- **`Enforcement::adopt(host, transport, data, stage)`**
+  (`enforcement.rs:57`) is the Enforcement source for a process that did not
+  install the stage it finds: the guard after the owner's A6 Bootstrap.
+  - The three scopes pass the same admission checks as `quarantine`
+    (`admit`, `:78`).
+  - Each fresh actuator then calls `Actuator::adopt_stage` (`actuator.rs:467`).
+    It requires an unused actuator (no release, no cooperation, Offline/Ready
+    stages) and an exact projection (`adoption_projection`, `:885`):
+    - Offline = (quarantine Matching, permit Absent, emergency Matching);
+    - Bootstrap = (Matching, Matching, emergency Absent);
+    - Ready is never adoptable (`QuarantineRequired`).
+  - At Bootstrap, HOST also adopts its two Docker FORWARD cooperation rules
+    through `Cooperation::adopt` (`cooperation.rs:129`). That requires exactly
+    two rules with the binding prefix, one canonical rule per marker, and an
+    unchanged generation. It records the kernel handles, then re-verifies.
+  - On any refusal every scope is driven back to full quarantine
+    (`offline()`), and the original error is returned.
+  - Unit test: `adoption_accepts_only_the_exact_offline_or_bootstrap_state`.
+    Live: `vprouter-network`'s `activation_lab` cases `adopt_bootstrap` and
+    `adopt_offline_refused` (network.md, "Guard custody inputs").
+
 ## Verification and isolated harness
 
 Default offline tests use synthetic UAPI fixtures derived from Linux headers

@@ -14,6 +14,8 @@ deployment, exit_id)` (`guard_lifecycle.rs:62-64`).
 | `guard_lifecycle.rs` | `GuardStart`, `run`, `BootClock`, `Heart for GuardOwner` |
 | `guard_lifecycle/engine.rs` | product-independent engine: chain, parking (with `Driver::park`), request servicing, heartbeat, stop half, `Advance::Restart` |
 | `guard_lifecycle/product.rs` | the product `Driver` and the seams it is written against (`Owner`, `Chain`, `Ladder`, `Enrolling`) |
+| `guard_lifecycle/chain.rs` | `ProductChain`, the product `Chain` (W4-C) |
+| `guard_lifecycle/spine.rs` | the guard-side spine entry: configuration, protected profiles, allocation store lock (W4-C) |
 | `guard_lifecycle/tests.rs` | fake `OwnerLink`, fake clock, scripted driver, fake owner/chain/ladder/enrollment (28 unit tests) |
 | `guard_lifecycle/lab.rs`, `lab_main.rs` | privileged `operational_lab` (`harness = false`) |
 
@@ -81,7 +83,7 @@ is either real or a typed BLOCKED:
 | Seam | Product implementation | Line |
 | --- | --- | --- |
 | `Owner` | `GuardOwner`: `launch_spec`, `journal().binds`, `host_audit`; `staging` refuses `LaunchUnavailable` | `product.rs:214,225` |
-| `Chain<'g>` | `OwnerChain`: Bootstrap -> `OwnerCustody`, Activation/Operation -> `Custody`, reviewed enroll image, stop `Absent` | `product.rs:280,347` |
+| `Chain<'g>` | `ProductChain` (W4-C, below). `OwnerChain` (Bootstrap -> `OwnerCustody`, Activation/Operation -> `Custody`, stop `Absent`) is kept for the unit tests and `operational_lab` | `chain.rs`, `product.rs:291,359` |
 | `Ladder` | `Running<'g>` over `PendingOperation`/`OperationalExit` | `product.rs:300,373` |
 | `Enrolling` | `PendingEnrollment` | `product.rs:318,323` |
 
@@ -100,7 +102,7 @@ Per step:
   `spec.bind_staging`. The product owner has no accessor, so this is
   `Blocked{Staging, guard_unavailable}` today.
 - **Bootstrap / Activation**. `chain.bootstrap(spec, staging)` and
-  `chain.activation()`. `OwnerChain` refuses both (see requests below).
+  `chain.activation()`; see "The product chain (W4-C)" below.
 - **Operation** (`product.rs:602`). Builds the ladder once through
   `chain.operation(spec, bundle, owner.authority(spec)?)`, where
   `authority = AuditAuthority::Remote(owner.host_audit(spec)?)`
@@ -179,6 +181,99 @@ guard as staging evidence (request P1).
   `stop_monitor()`, `stop_daemon()` (state kept), each with readback.
   Product use: `Running::stop`.
 
+## The product chain (W4-C)
+
+`Product::new` builds `chain::ProductChain::new(owner, deployment, exit_id,
+CONFIG)` (`product.rs:512`; `chain.rs:29,66`). Under D8 it uses only `GuardOwner`'s public accessors
+(`Owner::binds` = `journal().binds`) plus what the guard opens itself.
+
+**Bootstrap = the guard-side spine** (`Spine::enter`, `spine.rs:185`).
+It is a `PendingValidation::initial`-equivalent. Each check below runs in
+order, and each refusal is typed:
+
+1. `JournalClient::binds(spec)`, then `spec.bind_staging(staging)`.
+2. **Configuration** (`spine::configuration`, `spine.rs:73`). The protected
+   `CONFIG` is re-read by the guard (`storage::read(PublicFile)`; unreadable
+   -> `Unavailable(Configuration)`). `product::exit_facts` checks the digest
+   (`OwnershipMismatch`), then the exit (`AllocationMismatch`), then
+   `enabled` (`UnsupportedConfiguration`). Then the spec must name this exit
+   and its state dir, and `AllocationRecord::from_structure(config,
+   spec.generation)` must equal `spec.allocation` (`AllocationMismatch`).
+3. **Protected profiles** (`spine::profiles`, `spine.rs:98`). Every Mullvad
+   profile, disabled exits included, as `Inputs::pin` pins them. An absent
+   file is `Unavailable(Configuration)`, because absent is a missing input,
+   checked with `symlink_metadata` first since `pin_secret` maps NotFound to
+   `UnsafePath`. An unsafe file is `Failed(UnsafeInput)`. Nothing is read,
+   and the pinned descriptor is dropped at once. The owner stays pristine.
+4. **Allocation store** (`spine::lock`, `spine.rs:125`). This is P55's lock
+   decision: §2.3 gives `<exit.state_dir>` to the guard, so **the guard takes
+   the lock and keeps it** for the lifecycle, as `Journal::open_context`
+   would. The guard opens the owner's store
+   (`spec.allocation.exits.first().state_dir`, as `runtime::manager` does)
+   and never creates it, so an open failure is `Unavailable(OwnerCustody)`.
+   `LockBusy` -> `Failed(LockBusy)`, any other lock error ->
+   `Failed(OwnershipMismatch)`. The stored record must equal the spec's:
+   `None` -> `Unavailable(OwnerCustody)`, a different record ->
+   `Failed(AllocationMismatch)`.
+5. **Entry**: `Unavailable(OwnerCustody)` -> `Blocked{Bootstrap,
+   guard_unavailable}`, with the lock **held** (`Held`). The reason:
+   `PendingValidation::initial` (`secret.rs:338`) takes `Rc<OwnerDomain>`.
+   Only `OwnerDomain::capture` builds one, after `Domains::verify_owner`
+   (owner pid and cgroup), and the guard is `verify_guard`'s. Its
+   `preparation::Server::initial` also opens an `OwnerHost` journal origin.
+   See request G1.
+
+A re-entry after a park re-checks nothing while the lock is held.
+
+- **Activation** -> `Unavailable(Custody)`: no `BootstrappedOwner` exists
+  without G1. The `RetainedCustody` inputs exist (activation.md, "Guard
+  seam") but reach the guard only through G2/G3.
+- **Operation** -> `Unavailable(Custody)`: needs an `ActivatedOwner` and G4.
+- **enroll_image**: `reviewed_enroll_image(bundle, None)`, unchanged.
+- **stop(stage)**: before a ladder exists the chain holds only the store
+  lock. It is released at `DaemonStop`, the last chain stage before the
+  container. Every other stage is `Absent`: the chain created nothing.
+
+### W4-C requests
+
+- **G1 (owner.rs `GuardInputs` / `GuardOwner`, and `owned/preparation.rs`
+  `Server::initial`; WP-P)**: the custody entry for the guard. One of two
+  options:
+  - (a) a guard-origin `Rc<OwnerDomain>`-equivalent and a guard
+    `JournalOrigin` accepted by `Journal::open_context`, so `ProductChain`
+    calls `PendingValidation::initial(&held.store, held.path,
+    held.record, member, primary, held.configuration, domain, domains)`
+    itself. `Held` already keeps every other argument.
+  - (b) a `GuardInputs` field handed over at fork, carrying the owner's
+    `Rc<OwnerDomain>` for the guard's lifetime (type `Rc<OwnerDomain>`,
+    authority: the owner's `verify_owner` capture, lifetime: one guard
+    lifecycle).
+
+  Until then Bootstrap is BLOCKED at step 5. Lab path: none, because the
+  domain is the owner's process identity. Typed refusal:
+  `Unavailable(OwnerCustody)`.
+- **G2 (attachment/host_addition/operation.rs:196,200; attachment/movement.rs:86)**:
+  `pub(super)` accessors returning `&mut host_link::Verified` /
+  `&mut wireguard_role::Verified` from the attachment records, so the chain
+  can call `take_move()` (`kernel/host_link.rs:681`,
+  `kernel/wireguard_role.rs:807`) into `RetainedCustody::new`.
+- **G3 (owned/** and attachment/operational.rs)**: hand the A6 three-scope
+  actuators (or their namespaces and policies) to the guard, so it builds
+  `Enforcement::adopt(.., Stage::Bootstrap)` over its own sockets. Hand the
+  HOST `DownLink`, record and declared snapshot to it as well, for
+  `HostAuthority::admit_member`.
+- **G4 (running.rs, W4-D)**: `OperationalBundle` borrows `&'g mut
+  Enforcement` separately from the `ActivatedOwner` that owns the custody
+  (and the enforcement). `Loaded` has no `'g` slot for a `&mut`, and the
+  crate denies `unsafe_code`. A `PendingOperation::new` that takes the
+  enforcement from the activated custody would remove the split borrow.
+- **Disagreement (P55 §2.2 vs code)**: P55 places the spine in the guard, but
+  `PendingValidation::initial` binds it to the owner through `OwnerDomain`.
+  Also, the guard now holds the store lock for its lifecycle, so the owner's
+  own `staging::commit_allocation` during that lifecycle gets `LockBusy`
+  (shown live in `operational_lab` `spine_entry`). The owner must commit
+  before fork and never while a guard runs, or go through the guard.
+
 ## A6 and the journal (activation.md)
 
 `Custody::fresh_bootstrap` returns `Option<FreshLifecycle>`, one
@@ -207,7 +302,7 @@ Offline job is introduced.
 ## Tests
 
 ```sh
-nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle   # 28 passed
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle   # 37 passed (W4-C: +5 spine, +4 chain)
 nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib enrollment        # 16 passed
 nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test operational_lab --no-run
 sudo -n modprobe dummy numdummies=0
@@ -246,16 +341,34 @@ read by `LaunchSpec::load`:
   through the confined verb (3.25 s).
 - `stop_fault`: the spec names a container removed under the guard ->
   `Failed{Stopping}`, `Err(ChildFailed)`. Six or more beats, none late.
+- `spine_entry` (W4-C, `lab.rs:655`): the product `ProductChain::bootstrap`
+  is called directly, because Staging is still owner-blocked. Its inputs are
+  lab-owned: a root `0644` configuration (`chain::lab_configuration`, the
+  `runtime::status` fixture re-rooted under the lab dir), two synthetic
+  root `0600` profiles (all-zero keys, TEST-NET-1 peer `192.0.2.1`, D9), and
+  the owner's root `0700` allocation store with the generation-1 record
+  committed first.
+  - Bootstrap -> `Unavailable(OwnerCustody)` with the lock held at the
+    primary state dir, and 2 profiles pinned (1033 us).
+  - The owner's own later `lock()` -> `LockBusy`, and a second lifecycle ->
+    `Failed(LockBusy)`.
+  - Re-entry keeps the lock.
+  - Stop: `DaemonStop` -> `Done`, every other stage `Absent`, and the owner
+    can lock again.
+  - With `a.conf` removed -> `Unavailable(Configuration)`.
 
 Cleanup removes containers by ID and then sweeps by label. It removes the
 image by ID and the `/run/vprouter-v2-test-<nonce>` dir. Recorded 2026-11-27:
-4 scenarios passed; 0 labelled containers and 0 labelled images left; host
+5 scenarios passed; 0 labelled containers and 0 labelled images left; host
 `ip -br link` unchanged (`lo enp3s0 tailscale0 docker0`).
 
 ## NOT_TESTED
 
-- Lab spine -> `ActivatedOwner` with a real `RetainedCustody` -> A6 -> stop
-  half. Unreachable from launch: requests P2 and P3. A6 journalling is
+- Lab spine custody entry -> `ActivatedOwner` with a real `RetainedCustody`
+  -> A6 -> `chain.operation()` -> first ladder poll. NOT exercised: the
+  guard-side spine runs live up to the entry (`spine_entry`), and the A1-A6
+  chain with the new inputs runs live in the network `activation_lab` /
+  launch `ladder_lab`. The joint path needs requests G1-G4. A6 journalling is
   tested with a fake custody, and `RetainedCustody`'s policy binding is
   unit-tested.
 - `Running` (the real `Ladder`) under the guard, and real `service_parked`.

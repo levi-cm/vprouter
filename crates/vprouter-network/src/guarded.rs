@@ -664,6 +664,69 @@ impl HostAuthority {
             creator: std::process::id(),
         })
     }
+    /// Admission for a process that did not create the exit's HOST link: the
+    /// guard, after the owner's attachment chain placed the down HOST veth
+    /// end. Same protected declaration and exact allocation checks as
+    /// `admit_declared`, plus exactly one member - `member`, which must be this
+    /// plan's ownership-aliased, down, peered veth in HOST and must not collide
+    /// with the declared baseline. Two native observations must equal
+    /// baseline+member exactly. Nothing is created and nothing is learned from
+    /// the observation: a missing, extra or changed link is `HostDrift`.
+    pub fn admit_member(
+        host: &mut NativeNetwork,
+        record: &vprouter_core::allocation::AllocationRecord,
+        declared: Snapshot,
+        member: &DownLink,
+    ) -> Result<Self> {
+        record
+            .validate(&record.deployment_id, &[])
+            .map_err(|_| Error::InvalidInput)?;
+        let mut model = HostModel::new(
+            record.deployment_id.clone(),
+            record.generation,
+            host.namespace,
+            declared,
+        );
+        let owner = host.plan.ownership_alias().to_owned();
+        model.owner(&owner)?;
+        let link = &member.link;
+        if !record.exits.contains(&host.plan.allocation)
+            || model.baseline.links.iter().any(|l| {
+                l.alias
+                    .starts_with(&format!("vprouter-v2:{}:", record.deployment_id))
+                    || l.index == link.index
+                    || l.name == link.name
+            })
+        {
+            return Err(Error::Foreign);
+        }
+        if member.namespace != host.namespace
+            || link.index == 0
+            || link.alias != owner
+            || link.kind != "veth"
+            || link.up
+            || link.peer_index.is_none_or(|index| index == 0)
+        {
+            return Err(Error::Foreign);
+        }
+        model.members.insert(
+            owner,
+            Snapshot {
+                links: vec![link.clone()],
+                ..Snapshot::default()
+            },
+        );
+        let expected = model.expected(None, None);
+        crate::HostObservation::from_snapshot(model.namespace, expected.clone()).encode()?;
+        exact(&host.observe_with_wireguard()?, &expected).map_err(|_| Error::HostDrift)?;
+        exact(&host.observe_with_wireguard()?, &expected).map_err(|_| Error::HostDrift)?;
+        Ok(Self {
+            model: std::rc::Rc::new(std::cell::RefCell::new(model)),
+            allowed: std::rc::Rc::new(record.exits.clone()),
+            record: std::rc::Rc::new(record.clone()),
+            creator: std::process::id(),
+        })
+    }
     fn bind(&self, host: &NativeNetwork) -> Result<()> {
         if self.creator != std::process::id() {
             return Err(Error::Foreign);

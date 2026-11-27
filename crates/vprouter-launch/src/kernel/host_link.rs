@@ -43,7 +43,8 @@ enum Pending {
 enum Complete {
     Sockets(Option<VerifiedSocketPreparation>),
     Pair(Option<VerifiedVethCreation>),
-    Move(VerifiedVethHostMove),
+    /// `None` only after `take_move` handed the move to retained custody.
+    Move(Option<VerifiedVethHostMove>),
 }
 fn map(_: vprouter_network::Error) -> Error {
     Error::NetworkOperation
@@ -545,7 +546,7 @@ impl Child {
                     let Some(v) = p.poll().map_err(map)? else {
                         return Ok(false);
                     };
-                    Complete::Move(v)
+                    Complete::Move(Some(v))
                 }
                 Pending::Empty => return Err(Error::Interrupted),
             });
@@ -570,7 +571,7 @@ impl Child {
                     });
                     n.accepted_at = Some(v.accepted_at().map_err(map)?);
                 }
-                Complete::Move(v) => {
+                Complete::Move(Some(v)) => {
                     let (h, t) = v.observation().map_err(map)?;
                     n.result = Some(PublicResult {
                         namespace: n.request.binding().host(),
@@ -668,6 +669,27 @@ impl Verified {
     }
     pub(crate) fn verify(&self) -> Result<()> {
         self.history()?.request.verify()
+    }
+    /// W4-C (P3): hand the verified move to `RetainedCustody`. Only an
+    /// acknowledged, historically complete Move child yields it, exactly once;
+    /// this record keeps every original registration and its history, and the
+    /// move itself retains its native custody on drop wherever it ends up.
+    /// Any other kind, a second take, or a foreign process is refused.
+    /// No product caller yet: the record is held by a module W4-C does not
+    /// own (see guard-lifecycle.md, "W4-C requests").
+    #[allow(dead_code)]
+    pub(crate) fn take_move(&mut self) -> Result<VerifiedVethHostMove> {
+        self.require_acknowledged()?;
+        match self
+            .native
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .complete
+            .as_mut()
+        {
+            Some(Complete::Move(slot)) => slot.take().ok_or(Error::OwnershipMismatch),
+            _ => Err(Error::OwnershipMismatch),
+        }
     }
     pub(crate) fn require_acknowledged(&self) -> Result<()> {
         if !self.history()?.acknowledged {
@@ -808,7 +830,7 @@ impl Native {
             slots += t.lab_live_slots()?;
         }
         let host_observation = match self.complete.as_ref() {
-            Some(Complete::Move(v)) => Some(v.host_observation().map_err(map)?),
+            Some(Complete::Move(Some(v))) => Some(v.host_observation().map_err(map)?),
             _ => None,
         };
         let state = self.intent.lease().native_job_mut().state.get();

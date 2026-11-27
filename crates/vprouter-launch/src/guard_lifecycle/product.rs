@@ -18,8 +18,10 @@
 //!   (`vprouter_linux::docker` marks ingress), after which no confined role
 //!   can be forked: they are the owner's confined inspection's job.
 //! * **Bootstrap / Activation**: the custody chain, through a [`Chain`]. The
-//!   product chain is [`OwnerChain`]: both steps are BLOCKED on the owner
-//!   accessors guard-lifecycle.md lists ("WP-Q requests").
+//!   product chain is `chain::ProductChain` (W4-C): Bootstrap runs the
+//!   guard-side spine and holds the store lock, then is BLOCKED on the owner
+//!   inputs guard-lifecycle.md lists ("W4-C requests"). [`OwnerChain`] stays
+//!   for the unit tests and the lab.
 //! * **Operation**: [`Chain::operation`] builds the `OperationalBundle` with
 //!   `authority = AuditAuthority::Remote(owner.host_audit(spec)?)` and returns
 //!   the O-ladder as a [`Ladder`]; each tick polls it. While it is parked at
@@ -345,7 +347,8 @@ pub(crate) fn start_reviewed<'g>(
     Ok(Box::new(start_enrollment(key, exit, context)?))
 }
 
-/// The product custody chain. Bootstrap and Activation cannot be built from
+/// The WP-Q custody chain, kept for the unit tests and the lab (the product
+/// uses `chain::ProductChain`). Bootstrap and Activation cannot be built from
 /// the frozen guard inputs (`GuardOwner::{launch_spec, journal, host_audit,
 /// domains}` + inherited `GuardInputs`): the spine entry
 /// (`PendingValidation::initial`) needs the owner's `AllocationStore` lock,
@@ -506,7 +509,12 @@ impl<'g> Product<'g> {
             deployment,
             exit_id,
             PathBuf::from(CONFIG),
-            Box::new(OwnerChain),
+            Box::new(super::chain::ProductChain::new(
+                owner,
+                deployment,
+                exit_id,
+                PathBuf::from(CONFIG),
+            )),
             start_reviewed,
         )
     }

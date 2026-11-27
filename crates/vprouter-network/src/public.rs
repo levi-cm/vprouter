@@ -406,7 +406,7 @@ pub(crate) mod tests {
         (
             "crates/vprouter-network/src/guarded.rs",
             "host",
-            7,
+            9, // +2: W4-C `HostAuthority::admit_member`
             NO_WIREGUARD,
         ),
     ];

@@ -26,7 +26,14 @@
 //! `attachment/operational/activation.rs`; and every O2-O5 fault case, because
 //! they need a real `Unenrolled` daemon, which needs the pinned tailscaled
 //! image and an admissible host.
+use super::super::super::daemon::StateDirectory;
 use super::super::super::kernel::activation::PublicAudit;
+use super::super::{Error, Result};
+use super::running::stop::{REAP_BOUND, StopTarget, StopVerb, VERBS, stop_and_reap};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::time::{Duration, Instant};
 use vprouter_network::activation_lab::{LadderPair, TunHook, ladder_chain};
 
 type LabResult<T> = std::result::Result<T, String>;
@@ -132,6 +139,295 @@ fn judge_refuses_without_evidence() -> LabResult<()> {
     Ok(())
 }
 
+/// Is this pidfd readable (the process has exited) within `within`?
+fn ready(fd: BorrowedFd<'_>, within: Duration) -> Result<bool> {
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let span = Timespec::try_from(within).map_err(|_| Error::Deadline)?;
+    Ok(poll(&mut fds, Some(&span)).map_err(|_| Error::DescriptorPolicy)? > 0)
+}
+
+/// `(exit code, terminating signal)` of a reaped peer, shared out of the
+/// handle because [`StopTarget::force`] consumes it.
+type ReapStatus = std::rc::Rc<std::cell::Cell<Option<(Option<i32>, Option<i32>)>>>;
+/// A REAL process the ladder's stop algorithm can be run against.
+///
+/// `kernel::Child` cannot be minted on a bare host - its charge comes from a
+/// placed container, and O3's gateway container is refused at admission here -
+/// so without this the only stop code the lab could execute would be a copy of
+/// the real one. [`StopTarget`] exists exactly so that this peer and a
+/// `kernel::Child` run the SAME `stop_and_reap`: ask once through a retained
+/// pidfd, watch that pidfd for the grace, then kill and reap within
+/// [`REAP_BOUND`].
+///
+/// Every script below self-limits to about 60 s, so a lab that dies between
+/// the spawn and the stop cannot leave a loop behind on the host.
+struct LabPeer {
+    pid: u32,
+    pidfd: OwnedFd,
+    child: std::process::Child,
+    /// `(code, signal)` of the reap, written by `force` so the caller can read
+    /// back HOW the peer ended after the handle is consumed.
+    status: ReapStatus,
+}
+impl LabPeer {
+    fn spawn(script: &str) -> LabResult<Self> {
+        let child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn lab peer: {e}"))?;
+        let pid = child.id();
+        let raw = i32::try_from(pid).map_err(|_| "lab peer pid".to_string())?;
+        let pidfd = pidfd_open(
+            Pid::from_raw(raw).ok_or("lab peer pid 0")?,
+            PidfdFlags::NONBLOCK,
+        )
+        .map_err(|e| format!("pidfd_open: {e}"))?;
+        Ok(Self {
+            pid,
+            pidfd,
+            child,
+            status: std::rc::Rc::new(std::cell::Cell::new(None)),
+        })
+    }
+}
+impl StopTarget for LabPeer {
+    fn live(&self) -> Result<bool> {
+        Ok(!ready(self.pidfd.as_fd(), Duration::ZERO)?)
+    }
+    fn ask_stop(&self) -> Result<()> {
+        pidfd_send_signal(&self.pidfd, Signal::TERM).map_err(|_| Error::PlacementFailed)
+    }
+    fn force(mut self) -> Result<()> {
+        // Exactly what `kernel::Child::terminate` does: SIGKILL through the
+        // retained pidfd, then a reap bounded by the same three seconds.
+        let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
+        if !ready(self.pidfd.as_fd(), REAP_BOUND)? {
+            return Err(Error::Deadline);
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let status = self.child.wait().map_err(|_| Error::ChildFailed)?;
+        self.status.set(Some((status.code(), status.signal())));
+        Ok(())
+    }
+}
+
+/// A peer that honours SIGTERM, and one that refuses it. Both must end up
+/// stopped AND reaped, and the difference must be reported, not smoothed over.
+fn stop_real_peers() -> LabResult<()> {
+    for (name, script, grace, want_graceful) in [
+        (
+            "stop_monitor_mechanism_on_a_real_peer",
+            "trap 'exit 0' TERM; i=0; while [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done",
+            StopVerb::Monitor,
+            true,
+        ),
+        (
+            "stop_daemon_mechanism_on_a_peer_that_refuses_sigterm",
+            "trap '' TERM; i=0; while [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done",
+            StopVerb::Daemon,
+            false,
+        ),
+    ] {
+        let peer = LabPeer::spawn(script)?;
+        let (pid, status) = (peer.pid, std::rc::Rc::clone(&peer.status));
+        // The peer must be RUNNING before the stop, or the case proves nothing.
+        if !peer.live().map_err(|e| format!("{name}: live: {e}"))? {
+            return Err(format!("{name}: the lab peer was never running"));
+        }
+        let started = Instant::now();
+        let reaped = stop_and_reap(peer, grace.bound() - REAP_BOUND)
+            .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
+        let took = started.elapsed();
+        let ended = status.get().ok_or(format!("{name}: no reap status"))?;
+        if reaped.graceful != want_graceful {
+            return Err(format!(
+                "{name}: graceful={} want {want_graceful}",
+                reaped.graceful
+            ));
+        }
+        // Readback: the process is gone, and it is gone the way the report
+        // says. A graceful stop exited 0; a refused SIGTERM died of SIGKILL.
+        let wanted = if want_graceful {
+            (Some(0), None)
+        } else {
+            (None, Some(libc::SIGKILL))
+        };
+        if ended != wanted {
+            return Err(format!("{name}: reaped {ended:?}, want {wanted:?}"));
+        }
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return Err(format!("{name}: /proc/{pid} still exists after the reap"));
+        }
+        if took > grace.bound() {
+            return Err(format!("{name}: took {took:?}, bound {:?}", grace.bound()));
+        }
+        case(
+            name,
+            &format!(
+                "pid {pid} asked through its pidfd, {} in {:.3}s (stage bound {:?}), \
+                 reaped {ended:?}, /proc/{pid} gone",
+                if reaped.graceful {
+                    "exited on SIGTERM"
+                } else {
+                    "outlived the grace and was killed"
+                },
+                took.as_secs_f64(),
+                grace.bound(),
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The `stop_daemon` verb's "state kept" readback, over a REAL directory and a
+/// REAL process stop.
+///
+/// This is the daemon-side readback with the daemon's own pin left out: the
+/// `/state` tree, the `O_PATH` measurement taken before the stop, and the
+/// re-read after the process is gone and reaped.
+fn stop_keeps_the_state_directory() -> LabResult<()> {
+    let root = std::env::temp_dir().join(format!("vpr-ladder-stop-{}", std::process::id()));
+    let state = root.join("state");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&state).map_err(|e| format!("state dir: {e}"))?;
+    let file = state.join("tailscaled.state");
+    std::fs::write(&file, b"lab").map_err(|e| format!("state file: {e}"))?;
+    let dir = rustix::fs::open(
+        &root,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| format!("open root: {e}"))?;
+    let measured = StateDirectory::measure(&dir).map_err(|e| format!("measure: {e}"))?;
+    if !measured.had_state() {
+        return Err("the measurement missed a state file that exists".into());
+    }
+    // A peer that writes its state on the way out, the way a stopping
+    // tailscaled does, and keeps the same inode while doing it.
+    let peer = LabPeer::spawn(&format!(
+        "trap 'printf flushed >> {} ; exit 0' TERM; i=0; while [ $i -lt 300 ]; \
+         do sleep 0.2; i=$((i+1)); done",
+        file.display()
+    ))?;
+    let started = Instant::now();
+    let reaped = stop_and_reap(peer, StopVerb::Daemon.bound() - REAP_BOUND)
+        .map_err(|e| format!("state peer: {e}"))?;
+    let took = started.elapsed();
+    if !reaped.graceful {
+        return Err("the state peer had to be killed; its flush is unproven".into());
+    }
+    if !measured.kept().map_err(|e| format!("kept: {e}"))? {
+        return Err("the state directory did not read back after the stop".into());
+    }
+    let written = std::fs::read(&file).map_err(|e| format!("read state: {e}"))?;
+    if written != b"labflushed" {
+        return Err("the stopped peer did not flush into the kept state file".into());
+    }
+    // And the negative: a state file that disappears during the stop must NOT
+    // read back as kept. "Absent" is not "safe" for state.
+    std::fs::remove_file(&file).map_err(|e| format!("remove state: {e}"))?;
+    if measured
+        .kept()
+        .map_err(|e| format!("kept after removal: {e}"))?
+    {
+        return Err("a removed tailscaled.state still read back as kept".into());
+    }
+    std::fs::remove_dir_all(&root).map_err(|e| format!("cleanup: {e}"))?;
+    case(
+        "stop_daemon_keeps_the_state_directory",
+        &format!(
+            "measured before the stop, re-read after a real {:.3}s graceful stop: \
+             same directory, same tailscaled.state inode, flush visible; a removed \
+             state file reads back as NOT kept",
+            took.as_secs_f64()
+        ),
+    );
+    Ok(())
+}
+
+/// The `withdraw_localapi` verb's mechanism, over a REAL connected pair.
+///
+/// The verb shuts the retained stream down in both directions, closes it and
+/// latches the daemon. The readback inside the verb is that `localapi()`
+/// refuses afterwards; the readback HERE is the other half of that - the peer
+/// sees the offer end, so nothing can still be spoken over it.
+fn stop_withdraw_ends_a_real_offer() -> LabResult<()> {
+    use rustix::net;
+    let (ours, theirs) = net::socketpair(
+        net::AddressFamily::UNIX,
+        net::SocketType::STREAM,
+        net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| format!("socketpair: {e}"))?;
+    let mut fds = [PollFd::new(&theirs, PollFlags::IN)];
+    let span = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if poll(&mut fds, Some(&span)).map_err(|e| format!("poll: {e}"))? != 0 {
+        return Err("a live offer already reads as finished".into());
+    }
+    net::shutdown(&ours, net::Shutdown::Both).map_err(|e| format!("shutdown: {e}"))?;
+    drop(ours);
+    let mut fds = [PollFd::new(&theirs, PollFlags::IN)];
+    let span = Timespec::try_from(Duration::from_secs(1)).map_err(|_| "span".to_string())?;
+    if poll(&mut fds, Some(&span)).map_err(|e| format!("poll: {e}"))? == 0 {
+        return Err("the peer did not see the offer end".into());
+    }
+    let revents = fds[0].revents();
+    if !revents.intersects(PollFlags::IN | PollFlags::HUP) {
+        return Err(format!("the peer saw {revents:?}, not an end"));
+    }
+    case(
+        "stop_withdraw_ends_a_real_offer",
+        &format!("the peer of a shut-down and closed stream reads back {revents:?}"),
+    );
+    Ok(())
+}
+
+/// The stop half against the owner's heartbeat contract, with the engine's
+/// forced beat before every stage.
+fn stop_budget() -> LabResult<()> {
+    use super::super::super::guard_lifecycle::engine::{
+        HEARTBEAT_CONTRACT, HEARTBEAT_INTERVAL, STOP_ORDER, StopStage,
+    };
+    use super::super::super::guard_lifecycle::product::{STOP_GRACE, STOP_SLACK};
+    if STOP_ORDER.len() != VERBS.len() + 1
+        || STOP_ORDER[STOP_ORDER.len() - 1] != StopStage::ContainerStop
+    {
+        return Err("STOP_ORDER is no longer four ladder verbs plus the container".into());
+    }
+    let verbs: u64 = VERBS.iter().map(|v| v.bound().as_secs()).sum();
+    let container = 3 * (3 + u64::from(STOP_GRACE)) + STOP_SLACK.as_secs();
+    for verb in VERBS {
+        if verb.bound().as_secs() + HEARTBEAT_INTERVAL.as_secs() > HEARTBEAT_CONTRACT.as_secs() {
+            return Err(format!("{verb:?} does not fit a beat interval"));
+        }
+    }
+    if verbs + container > HEARTBEAT_CONTRACT.as_secs() {
+        return Err(format!("{verbs}s + {container}s exceeds the contract"));
+    }
+    case(
+        "stop_half_fits_the_heartbeat_contract",
+        &format!(
+            "withdraw {}s + offline {}s + monitor {}s + daemon {}s = {verbs}s, \
+             container stop {container}s, total {}s <= {}s contract",
+            StopVerb::Withdraw.bound().as_secs(),
+            StopVerb::Offline.bound().as_secs(),
+            StopVerb::Monitor.bound().as_secs(),
+            StopVerb::Daemon.bound().as_secs(),
+            verbs + container,
+            HEARTBEAT_CONTRACT.as_secs(),
+        ),
+    );
+    Ok(())
+}
+
 fn percentile(sorted: &[u64], p: f64) -> u64 {
     if sorted.is_empty() {
         return 0;
@@ -183,6 +479,33 @@ pub(crate) fn run(tun: TunHook<'_>) -> LabResult<()> {
         std::fs::read_to_string("/proc/loadavg")
             .unwrap_or_default()
             .trim()
+    );
+    stop_budget()?;
+    stop_withdraw_ends_a_real_offer()?;
+    stop_real_peers()?;
+    stop_keeps_the_state_directory()?;
+    not_run(
+        "stop_from_a_parked_ladder_with_a_real_daemon",
+        "the four verbs were run over the shapes they refuse and over real \
+         peers, but a parked ladder's own Done side needs a pinned LiveDaemon \
+         behind a real tailscaled, and no reviewable tailscaled image exists \
+         on this host (O3's gateway container is refused at admission: \
+         iptables 1.8.11 legacy, host_firewall_legacy_unsupported); never \
+         bypassed",
+    );
+    not_run(
+        "stop_from_serving_with_a_real_monitor",
+        "MonitorStop's Done side needs a kernel::Child monitor under an \
+         AuthorizedEnrollment, which needs that same container; the stop \
+         algorithm it would run is exercised above against real peers through \
+         the same StopTarget seam",
+    );
+    not_run(
+        "scopes_offline_readback_through_a_real_audit",
+        "ScopesOffline reads the stage back through Handoff::operational_phase \
+         over a live three-scope Enforcement; this bare host refuses the host \
+         scope (host_firewall_legacy_unsupported), so the mapped-phase readback \
+         belongs to the KVM guests",
     );
     not_run(
         "unenrolled_park_with_a_real_daemon",

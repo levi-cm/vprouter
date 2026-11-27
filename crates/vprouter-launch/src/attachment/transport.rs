@@ -435,6 +435,15 @@ impl MountRequest {
     pub(crate) fn original(&self) -> &kernel::fresh_transport::Source {
         &self.original
     }
+    pub(in super::super) fn select_guard_namespace(
+        &self,
+        inputs: &mut super::super::inventory::GuardInputs,
+    ) -> Result<()> {
+        inputs.include(
+            &self.source_token,
+            super::super::inventory::GuardAuthority::SelectedMember,
+        )
+    }
     pub(crate) fn source(&self) -> BorrowedFd<'_> {
         self.source.as_fd()
     }

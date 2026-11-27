@@ -64,6 +64,34 @@ impl Actuator {
     pub(crate) fn descriptors(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
         [self.socket.descriptor(), self.emergency.descriptor()]
     }
+    /// Borrow the exact scope pair for selection by the guard fork boundary.
+    pub fn guard_descriptors(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
+        self.descriptors()
+    }
+    /// Select the independent group pin used by the DATA policy, if present.
+    pub fn guard_producer_descriptor(&self) -> Result<Option<std::os::fd::BorrowedFd<'_>>> {
+        self.policy
+            .producer
+            .as_deref()
+            .map(crate::SocketProducer::guard_descriptor)
+            .transpose()
+    }
+
+    /// Match the preparation journal before adoption may write emergency policy.
+    pub fn verify_guard_policy(
+        &self,
+        digest: [u8; 32],
+        producer: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let mut policy = self.policy.clone();
+        let group = policy.producer.take();
+        if policy.initial_digest()? != digest
+            || group.as_ref().map(|group| group.guard_identity()) != producer
+        {
+            return Err(Error::Foreign);
+        }
+        self.verify_producer()
+    }
 
     // Only our exact pending socket operation can invoke this after storing its
     // original completion. No arbitrary descriptor/parsed report entry point.
@@ -410,13 +438,18 @@ impl Actuator {
         }
     }
     pub fn install_quarantine(&mut self) -> Result<()> {
+        self.install_quarantine_until(Self::deadline())
+    }
+    pub(crate) fn install_quarantine_until(&mut self, end: Instant) -> Result<()> {
+        if Instant::now() >= end {
+            return Err(Error::Deadline);
+        }
         self.released = false;
         // A failed exchange must not disable independent quarantine restoration.
         // Both descriptors were opened in this exact namespace before activation.
         if self.socket.poisoned() && !self.emergency.poisoned() {
             std::mem::swap(&mut self.socket, &mut self.emergency);
         }
-        let end = Self::deadline();
         // A distinct preallocated policy identity restores full containment even
         // if the main quarantine table has been removed, changed, or its last
         // atomic ACK was lost. Never overwrite the changed resource itself.
@@ -551,8 +584,11 @@ impl Actuator {
         )
     }
     pub(crate) fn verify_emergency(&mut self) -> Result<()> {
+        self.verify_emergency_until(Self::deadline())
+    }
+    pub(crate) fn verify_emergency_until(&mut self, end: Instant) -> Result<()> {
         require(
-            self.inspect_table(&self.policy.emergency_table(), Self::deadline())?,
+            self.inspect_table(&self.policy.emergency_table(), end)?,
             Reconciliation::Matching,
         )
     }

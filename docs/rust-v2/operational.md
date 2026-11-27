@@ -83,16 +83,20 @@ and no observation to project, so `None` is the honest value and every
 `LaunchUnavailable`. Falling back to the privileged `pin_daemon_metadata` would
 issue a `GetDevice` and taint the operational parent for life.
 
-## Under the guard (WP-M)
+## Under the guard (D11)
 
-`guard_lifecycle::run` drives this continuation as its Operation and Serving
-steps (`guard-lifecycle.md`). O1's `LaunchUnavailable` is reported as
-`Blocked{Operation, provider_unverified}` (A1–A6 are already durable, so
-`activation_pending` would be false); O2's missing enrollment is
-`Blocked{Operation, enrollment_required}`. The bundle's `authority` is
-`AuditAuthority::Remote(owner.host_audit(spec))`. Initial enrollment is
-circular as ordered: `EnrollmentContext` needs the O3 LocalAPI while O2
-requires `AuthorizedEnrollment` (see `guard-lifecycle.md`).
+`PendingOperation::new` consumes the activated slot after it takes the
+same enforcement object A6 used. It keeps both until O1 constructs an
+owned `ActiveAudit`. Dropping the pending ladder before O1 or refusing
+a rebound handoff restores Offline through that enforcement. The
+rebound handoff requires the matching remote journal transaction and
+verified admission, producer and namespaces.
+
+Orderly Offline installs and reads back all three scopes within one
+3 s window and leaves the executor channels armed. The 7 s daemon
+window covers the pinned process TERM, the remaining launcher grace,
+reap and state readback. A failed proof remains a refusal on retries.
+See the guard lifecycle stop budget for the Docker and executor limits.
 
 ## The Unenrolled branch (D2)
 
@@ -117,6 +121,11 @@ case: `Driver::stop` drops the in-flight `Enrolling` before any stage runs
 exactly a parked ladder. After a durable enrollment `Document` the guard exits 0 without an
 owner `Stop`, which D3 defines as a completed lifecycle asking for a fresh one
 (no backoff); the new lifecycle takes the `PreservedEnrollment` path.
+
+The W5-B `ladder_lab` regression run recorded 23 passes, one typed
+no-handshake refusal and six cases marked `NOT_RUN`. It reaped its test
+peers, cleaned up all three disposable namespaces and left the host links
+at `lo enp3s0 tailscale0 docker0`.
 
 ## NOT_TESTED
 

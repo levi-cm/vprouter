@@ -1,122 +1,193 @@
-//! The product custody chain (W4-C, D8): [`ProductChain`] implements the
-//! frozen [`Chain`] over the guard-side [`Spine`].
-//!
-//! * **Bootstrap** runs the spine for real: journal binding, the protected
-//!   configuration (re-read here, bound to the deployment digest and the
-//!   spec's allocation), the protected profiles, and the allocation store
-//!   lock the guard takes and keeps (P55 §2.3). The custody entry itself
-//!   (`PendingValidation::initial` → `PendingBootstrap`) needs the owner's
-//!   `Rc<OwnerDomain>`, so the step ends `Unavailable(OwnerCustody)` with the
-//!   lock HELD (request G1 in guard-lifecycle.md, "W4-C requests").
-//! * **Activation** needs a `BootstrappedOwner`, which only the custody entry
-//!   creates: `Unavailable(Custody)`. Its RetainedCustody inputs exist
-//!   (`Verified::take_move` in `kernel::{host_link, wireguard_role}`,
-//!   `Enforcement::adopt`, `HostAuthority::admit_member`) and are exercised
-//!   by `activation_lab`; handing them to the guard is requests G2-G3.
-//! * **Operation** needs an `ActivatedOwner` and an `OperationalBundle`
-//!   whose `&'g mut Enforcement` the activated custody owns: request G4.
-//! * **enroll_image** is the reviewed image, unchanged.
-//! * **stop**: before a ladder exists the chain holds only the store lock,
-//!   released at `DaemonStop` (the last chain stage before the
-//!   container). Everything else is `Absent`: the chain created nothing.
+//! D11 guard handoff. The owner runs the preparation spine.
 use super::super::programs::ReviewedBundle;
-use super::super::{LaunchSpec, Result, StagingEvidence, audit::AuditAuthority};
+use super::super::supervision::Domains;
+use super::super::{Error, LaunchSpec, Result, StagingEvidence, audit::AuditAuthority};
 use super::engine::{Advance, Seam, Step, StepError, StopStage, Stopped};
-use super::product::{Chain, EnrollImage, Ladder, Owner, reviewed_enroll_image};
-use super::spine::Spine;
-use std::path::{Path, PathBuf};
+use super::product::{Chain, EnrollImage, Ladder, reviewed_enroll_image};
+use super::{GuardStart, InheritedCustody};
+
+use super::super::{
+    Admission,
+    attachment::operational::{
+        activation::{ActivatedOwner, PendingActivation},
+        bootstrap::ReboundCustody,
+        running::{OperationalBundle, stop::StopVerb},
+    },
+    enrollment::AuthorizedEnrollment,
+    owned::{OwnedNamespaces, Transaction},
+    owner::GuardOwner,
+    producer::ProducerGroup,
+};
+use super::product::{Loaded, Running};
+use std::{
+    cell::{OnceCell, RefCell},
+    net::Ipv4Addr,
+    rc::Rc,
+    time::Instant,
+};
+use vprouter_core::health::Binding;
+
+pub(super) struct OperationFrame {
+    admission: Rc<Admission>,
+    producer: Rc<ProducerGroup>,
+    transaction: Transaction,
+    namespaces: Rc<OwnedNamespaces>,
+    plan: vprouter_network::Plan,
+    resolver: Ipv4Addr,
+    health: Binding,
+    enrollment: RefCell<Option<AuthorizedEnrollment>>,
+    authority: OnceCell<AuditAuthority>,
+}
 
 pub(crate) struct ProductChain<'g> {
-    owner: &'g dyn Owner,
-    deployment: [u8; 32],
-    exit_id: String,
-    config: PathBuf,
-    /// Unit tests only: bytes standing in for the root-owned configuration.
-    #[cfg(test)]
-    config_bytes: Option<Vec<u8>>,
-    spine: Spine,
+    start: GuardStart,
+    domains: &'g Domains,
+    inherited: Option<InheritedCustody>,
+    guard: Option<(&'g GuardOwner, &'g Loaded)>,
+    pending: Option<PendingActivation>,
+    activated: Option<ActivatedOwner>,
 }
 impl<'g> ProductChain<'g> {
-    pub(crate) fn new(
-        owner: &'g dyn Owner,
-        deployment: [u8; 32],
-        exit_id: &str,
-        config: PathBuf,
-    ) -> Self {
+    pub(crate) fn new(start: GuardStart, domains: &'g Domains) -> Self {
         Self {
-            owner,
-            deployment,
-            exit_id: exit_id.to_owned(),
-            config,
-            #[cfg(test)]
-            config_bytes: None,
-            spine: Spine::default(),
+            start,
+            domains,
+            inherited: None,
+            guard: None,
+            pending: None,
+            activated: None,
         }
     }
-    #[cfg(test)]
-    pub(crate) fn configured(mut self, bytes: Vec<u8>) -> Self {
-        self.config_bytes = Some(bytes);
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn spine(&self) -> &Spine {
-        &self.spine
+
+    pub(super) fn for_guard(start: GuardStart, owner: &'g GuardOwner, loaded: &'g Loaded) -> Self {
+        let mut chain = Self::new(start, owner.domains());
+        chain.guard = Some((owner, loaded));
+        chain
     }
 }
+
+fn missing_as(error: Error, seam: Seam) -> StepError {
+    match error {
+        Error::LaunchUnavailable => StepError::Unavailable(seam),
+        error => StepError::Failed(error),
+    }
+}
+
 impl<'g> Chain<'g> for ProductChain<'g> {
     fn bootstrap(&mut self, spec: &'g LaunchSpec, staging: &StagingEvidence) -> Step<Advance> {
-        let owner = self.owner;
-        let config = &self.config;
-        #[cfg(test)]
-        let test_bytes = self.config_bytes.as_ref();
-        #[cfg(not(test))]
-        let test_bytes: Option<&Vec<u8>> = None;
-        self.spine.enter(
-            |spec| owner.binds(spec),
-            || read_config(config, test_bytes),
-            &self.deployment,
-            &self.exit_id,
-            spec,
-            staging,
-        )?;
-        // `Spine::enter` has no success path until request G1 lands.
-        Err(StepError::Unavailable(Seam::OwnerCustody))
+        let Some(custody) = self.start.take_custody() else {
+            return Err(StepError::Unavailable(Seam::OwnerCustody));
+        };
+        let inherited = self.inherited.insert(custody);
+        let (Some((owner, loaded)), Some(inputs)) = (self.guard, inherited.inputs.take()) else {
+            inherited
+                .owner
+                .verify_inherited_namespaces(spec, staging, self.domains)?;
+            return Err(StepError::Unavailable(Seam::OwnerCustody));
+        };
+        let (sockets, operation) = inputs.into_guard()?;
+        let ReboundCustody {
+            activation,
+            admission,
+            namespaces,
+            plan,
+        } = inherited
+            .owner
+            .rebind_guard(spec, staging, owner, sockets)
+            .map_err(|error| missing_as(error, Seam::OwnerCustody))?;
+        self.pending = Some(PendingActivation::from_guard(activation, owner.journal()));
+        if let Some(super::GuardOperationPins {
+            transaction,
+            producer,
+            resolver,
+            health,
+            enrollment,
+        }) = operation
+        {
+            let transaction = transaction.fork_remote(spec, owner)?;
+            let frame = OperationFrame {
+                admission,
+                producer,
+                transaction,
+                namespaces,
+                plan,
+                resolver,
+                health,
+                enrollment: RefCell::new(enrollment),
+                authority: OnceCell::new(),
+            };
+            loaded
+                .operation
+                .set(frame)
+                .map_err(|_| Error::Interrupted)?;
+        }
+        Ok(Advance::Done)
     }
     fn activation(&mut self) -> Step<Advance> {
-        Err(StepError::Unavailable(Seam::Custody))
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(StepError::Unavailable(Seam::Custody))?;
+        match pending
+            .poll()
+            .map_err(|error| missing_as(error.launch(), Seam::Custody))?
+        {
+            None => Ok(Advance::Pending),
+            Some(activated) => {
+                self.pending = None;
+                self.activated = Some(activated);
+                Ok(Advance::Done)
+            }
+        }
     }
     fn operation(
         &mut self,
         _spec: &'g LaunchSpec,
-        _bundle: &'g ReviewedBundle,
-        _authority: AuditAuthority,
+        programs: &'g ReviewedBundle,
+        authority: AuditAuthority,
     ) -> Step<Box<dyn Ladder + 'g>> {
-        Err(StepError::Unavailable(Seam::Custody))
+        let frame = self
+            .guard
+            .and_then(|(_, loaded)| loaded.operation.get())
+            .ok_or(StepError::Unavailable(Seam::Custody))?;
+        let authority = frame.authority.get_or_init(|| authority);
+        let bundle = OperationalBundle {
+            admission: &frame.admission,
+            programs,
+            producer: &frame.producer,
+            transaction: &frame.transaction,
+            namespaces: &frame.namespaces,
+            authority,
+            plan: &frame.plan,
+            resolver: frame.resolver,
+            enrollment: frame.enrollment.borrow_mut().take(),
+        };
+        Ok(Box::new(Running::new(
+            &mut self.activated,
+            bundle,
+            frame.health.clone(),
+        )?))
     }
     fn enroll_image(&self, bundle: &ReviewedBundle) -> Result<EnrollImage> {
         reviewed_enroll_image(bundle, None)
     }
     fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
-        match stage {
-            StopStage::DaemonStop => Ok(self.spine.stop()),
-            _ => Ok(Stopped::Absent),
+        if stage == StopStage::ScopesOffline {
+            let end = Instant::now() + StopVerb::Offline.bound();
+            if let Some(pending) = &mut self.pending {
+                pending.stop_offline_until(end)?;
+                return Ok(Stopped::Done);
+            }
+            if let Some(activated) = &mut self.activated {
+                activated.stop_offline_until(end)?;
+                return Ok(Stopped::Done);
+            }
+            if self.start.custody.is_some() || self.inherited.is_some() {
+                return Err(StepError::Failed(Error::NetworkPolicy));
+            }
         }
+        Ok(Stopped::Absent)
     }
-}
-
-/// The protected public configuration, read the way the product reads it
-/// (`Kind::PublicFile`, bounded). Absent or unreadable is BLOCKED. Only unit
-/// tests pass `bytes`, for the root-owned file they cannot create.
-fn read_config(config: &Path, bytes: Option<&Vec<u8>>) -> Step<Vec<u8>> {
-    if let Some(bytes) = bytes {
-        return Ok(bytes.clone());
-    }
-    vprouter_linux::storage::read(
-        config,
-        vprouter_linux::storage::Kind::PublicFile,
-        vprouter_core::config::MAX_PUBLIC_CONFIGURATION_BYTES,
-    )
-    .map_err(|_| StepError::Unavailable(Seam::Configuration))
 }
 
 /// The `runtime::status` fixture configuration (deployment `lab`; Mullvad
@@ -124,7 +195,7 @@ fn read_config(config: &Path, bytes: Option<&Vec<u8>>) -> Step<Vec<u8>> {
 /// in `root/profiles/<id>.conf`, state in `root/state/<id>`. With its
 /// deployment digest. `operational_lab` writes it as a protected file.
 #[cfg(test)]
-pub(crate) fn lab_configuration(root: &Path) -> (Vec<u8>, [u8; 32]) {
+pub(crate) fn lab_configuration(root: &std::path::Path) -> (Vec<u8>, [u8; 32]) {
     use sha2::Digest;
     let config = super::super::runtime::status::tests::config();
     let mut value = serde_json::to_value(&config).unwrap_or_default();
@@ -150,99 +221,41 @@ pub(crate) fn lab_configuration(root: &Path) -> (Vec<u8>, [u8; 32]) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{Error, tests::fixture};
+    use super::super::super::tests::fixture;
     use super::*;
-    use std::cell::Cell;
-
-    struct Journal {
-        binds: Result<()>,
-        calls: Cell<u32>,
-    }
-    impl Owner for Journal {
-        fn launch_spec(&self) -> Result<LaunchSpec> {
-            Err(Error::LaunchUnavailable)
-        }
-        fn binds(&self, _spec: &LaunchSpec) -> Result<()> {
-            self.calls.set(self.calls.get() + 1);
-            self.binds
-        }
-        fn staging(&self, _spec: &LaunchSpec) -> Result<StagingEvidence> {
-            Err(Error::LaunchUnavailable)
-        }
-        fn authority(&self, _spec: &LaunchSpec) -> Result<AuditAuthority> {
-            Err(Error::LaunchUnavailable)
-        }
-    }
-    fn journal(binds: Result<()>) -> Journal {
-        Journal {
-            binds,
-            calls: Cell::new(0),
-        }
-    }
-    fn chain<'g>(owner: &'g Journal) -> ProductChain<'g> {
-        ProductChain::new(
-            owner,
-            [0; 32],
-            "a",
-            PathBuf::from("/nonexistent/vprouter-w4c/config.json"),
-        )
-    }
 
     #[test]
-    fn bootstrap_dispatches_to_the_spine_and_its_journal_first() {
+    fn missing_custody_parks_without_an_offline_obligation() {
         let (spec, staging) = fixture();
-        let owner = journal(Err(Error::AllocationMismatch));
-        let mut c = chain(&owner);
-        assert_eq!(
-            c.bootstrap(&spec, &staging),
-            Err(StepError::Failed(Error::AllocationMismatch))
-        );
-        assert_eq!(owner.calls.get(), 1);
-        assert!(c.spine().held().is_none());
-    }
-
-    #[test]
-    fn bootstrap_blocks_on_an_absent_configuration_file() {
-        let (spec, staging) = fixture();
-        let owner = journal(Ok(()));
-        let mut c = chain(&owner);
-        assert_eq!(
-            c.bootstrap(&spec, &staging),
-            Err(StepError::Unavailable(Seam::Configuration))
-        );
-        // A configuration for another deployment is not this guard's.
-        let mut c = chain(&owner).configured(
-            serde_json::to_vec(&super::super::super::runtime::status::tests::config()).unwrap(),
-        );
-        assert_eq!(
-            c.bootstrap(&spec, &staging),
-            Err(StepError::Failed(Error::OwnershipMismatch))
-        );
-        assert!(c.spine().held().is_none());
-    }
-
-    #[test]
-    fn activation_and_operation_need_custody_and_stop_holds_nothing_unentered() {
-        let owner = journal(Ok(()));
-        let mut c = chain(&owner);
-        assert_eq!(c.activation(), Err(StepError::Unavailable(Seam::Custody)));
-        for stage in super::super::engine::STOP_ORDER {
-            assert_eq!(c.stop(stage), Ok(Stopped::Absent), "{stage:?}");
+        let domains = Domains::new(&spec, &"1".repeat(64)).unwrap();
+        let mut chain = ProductChain::new(GuardStart::new([0; 32]), &domains);
+        for _ in 0..2 {
+            assert_eq!(
+                chain.bootstrap(&spec, &staging),
+                Err(StepError::Unavailable(Seam::OwnerCustody))
+            );
         }
+        assert_eq!(
+            chain.activation(),
+            Err(StepError::Unavailable(Seam::Custody))
+        );
+        assert_eq!(chain.stop(StopStage::ScopesOffline), Ok(Stopped::Absent));
     }
 
     #[test]
-    fn the_lab_configuration_validates_and_is_rooted_where_the_lab_writes() {
-        let root = Path::new("/run/vprouter-v2-test-x/spine");
-        let (bytes, digest) = lab_configuration(root);
-        let structured = vprouter_core::config::Configuration::parse(&bytes)
-            .unwrap()
-            .validate_structure()
-            .unwrap();
-        let record =
-            vprouter_core::allocation::AllocationRecord::from_structure(&structured, 1).unwrap();
-        assert_eq!(record.exits[0].exit_id, "a");
-        assert_eq!(record.exits[0].state_dir, root.join("state/a"));
-        assert!(super::super::product::exit_facts(&bytes, &digest, "a").is_ok());
+    fn custody_is_taken_once_and_a_refusal_cannot_claim_offline() {
+        use super::super::super::attachment::operational::bootstrap::BootstrappedOwner;
+        let (spec, staging) = fixture();
+        let domains = Domains::new(&spec, &"1".repeat(64)).unwrap();
+        let custody = InheritedCustody::new(BootstrappedOwner::empty_for_test());
+        let mut chain = ProductChain::new(GuardStart::with_custody([0; 32], custody), &domains);
+        let offline = Err(StepError::Failed(Error::NetworkPolicy));
+        assert_eq!(chain.stop(StopStage::ScopesOffline), offline);
+        assert_eq!(
+            chain.bootstrap(&spec, &staging),
+            Err(StepError::Failed(Error::Interrupted))
+        );
+        assert!(chain.start.take_custody().is_none());
+        assert_eq!(chain.stop(StopStage::ScopesOffline), offline);
     }
 }

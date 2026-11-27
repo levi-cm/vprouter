@@ -24,6 +24,11 @@ pub(super) struct Custody<'a> {
     pub(super) binding: std::rc::Rc<super::super::owned::preparation::quarantine::Binding>,
     pub(super) service: &'a super::super::owned::preparation::Server,
 }
+pub(crate) struct InheritedMoves<'a> {
+    pub(crate) plan: vprouter_network::Plan,
+    pub(crate) veth: &'a mut vprouter_network::VerifiedVethHostMove,
+    pub(crate) wireguard: &'a mut vprouter_network::VerifiedWireguardMove,
+}
 struct Native {
     creator: u32,
     original: HostAddedPrimary,
@@ -55,6 +60,14 @@ impl Native {
     }
 }
 impl OperationalOwner {
+    pub(super) fn inherited_moves(&mut self, creator: u32) -> Result<InheritedMoves<'_>> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if n.creator != creator || n.failure.is_some() || !n.complete || n.retired != 5 {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.original.inherited_moves(creator)
+    }
+
     #[cfg(test)]
     pub(super) fn lab_policy_result_checkpoint(
         &mut self,

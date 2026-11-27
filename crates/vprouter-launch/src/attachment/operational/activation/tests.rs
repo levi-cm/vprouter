@@ -52,6 +52,7 @@ struct World {
     policy: Policy,
     links_up: bool,
     audited: bool,
+    journal_receipts: Option<Receipts>,
     intent_durable: bool,
     result_durable: bool,
     violations: Vec<&'static str>,
@@ -71,6 +72,7 @@ fn world() -> Rc<RefCell<World>> {
         policy: Policy::Bootstrap,
         links_up: false,
         audited: false,
+        journal_receipts: None,
         intent_durable: false,
         result_durable: false,
         violations: Vec::new(),
@@ -113,6 +115,7 @@ impl Driver for Fake {
     }
     fn start_intent(&mut self, r: &Receipts) -> Result<Intent> {
         self.enter(Ev::StartIntent)?;
+        let r = self.0.borrow().journal_receipts.unwrap_or(*r);
         Ok(Intent::lab(r.namespaces, r.links, 50.))
     }
     fn poll_intent(&mut self, i: &Intent) -> Result<bool> {
@@ -255,6 +258,52 @@ fn activation_orders_journal_offline_links_audit_then_permit() {
     // Retained, not released: the fake (and its world) is still held.
     assert_eq!(Rc::strong_count(&w), 2);
     assert_eq!(w.borrow().restores, 1);
+}
+
+#[test]
+fn mismatched_journal_intent_cannot_enter_offline() {
+    for receipt in [
+        Receipts {
+            namespaces: [NS[0], NS[2], NS[1]],
+            links: [11, 12, 13],
+        },
+        Receipts {
+            namespaces: NS,
+            links: [11, 12, 14],
+        },
+    ] {
+        let w = world();
+        w.borrow_mut().journal_receipts = Some(receipt);
+        assert_eq!(pending(&w).poll().err(), Some(ActivationError::Refused));
+        let w = w.borrow();
+        assert_eq!(w.log, [Ev::Receipts, Ev::StartIntent]);
+        assert_eq!((w.policy, w.restores), (Policy::Bootstrap, 0));
+        assert!(!w.links_up);
+    }
+}
+
+#[test]
+fn unavailable_reaudit_restores_offline_and_latches() {
+    let w = world();
+    let mut owner = run(&mut pending(&w)).unwrap();
+    w.borrow_mut().pend_once = Some(Ev::Audit);
+    assert_eq!(owner.reaudit(), Err(ActivationError::Refused));
+    assert_eq!(owner.reaudit(), Err(ActivationError::Refused));
+    let w = w.borrow();
+    assert_eq!((w.policy, w.restores), (Policy::Offline, 1));
+}
+
+#[test]
+fn a_refused_enforcement_move_preserves_the_activated_owner() {
+    let w = world();
+    let mut owner = run(&mut pending(&w)).unwrap();
+    assert!(matches!(
+        owner.take_enforcement(),
+        Err(ActivationError::Refused)
+    ));
+    assert!(owner.outcome().is_ok());
+    drop(owner);
+    assert_eq!(w.borrow().policy, Policy::Offline);
 }
 
 #[test]

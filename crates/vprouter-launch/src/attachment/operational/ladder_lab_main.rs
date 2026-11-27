@@ -69,6 +69,104 @@ fn open_tun() -> Result<OwnedFd, String> {
     Ok(file.into())
 }
 
+#[allow(unsafe_code)]
+fn create_scope(
+    plan: vprouter_network::Plan,
+    policy: vprouter_netfilter::Policy,
+    host: bool,
+) -> Result<ladder::operational_ladder_lab::LabScope, String> {
+    std::thread::spawn(move || {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: this freshly spawned thread changes only its own network
+        // namespace. It exits before the lab forks and creates no host state.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            return Err(format!("new scope: {}", std::io::Error::last_os_error()));
+        }
+        let namespace = std::fs::metadata("/proc/thread-self/ns/net")
+            .map_err(|error| format!("scope identity: {error}"))?;
+        if host {
+            for args in [
+                &["add", "table", "ip", "filter"][..],
+                &[
+                    "add",
+                    "chain",
+                    "ip",
+                    "filter",
+                    "FORWARD",
+                    "{ type filter hook forward priority 0; policy drop; }",
+                ][..],
+            ] {
+                let output = std::process::Command::new("nft")
+                    .args(args)
+                    .output()
+                    .map_err(|error| format!("scope nft: {error}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "scope nft: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+        }
+        Ok(ladder::operational_ladder_lab::LabScope {
+            identity: (namespace.dev(), namespace.ino()),
+            owner: vprouter_netfilter::Actuator::open(policy.clone())
+                .map_err(|error| format!("owner actuator: {error:?}"))?,
+            guard: vprouter_netfilter::Actuator::open(policy)
+                .map_err(|error| format!("guard actuator: {error:?}"))?,
+            network: vprouter_network::NativeNetwork::open(plan)
+                .map_err(|error| format!("guard network: {error:?}"))?,
+        })
+    })
+    .join()
+    .map_err(|_| "scope thread panicked".to_string())?
+}
+
+#[allow(unsafe_code)]
+fn fork_guard(run: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{Pid, PidfdFlags, Signal, WaitOptions, pidfd_open, pidfd_send_signal, waitpid},
+    };
+    let tasks = std::fs::read_dir("/proc/self/task").map_err(|error| error.to_string())?;
+    if tasks.count() != 1 {
+        return Err("guard fork requires a single-threaded lab owner".into());
+    }
+    // SAFETY: all namespace builder threads have joined. The child uses its
+    // selected descriptors and then exits without running inherited destructors.
+    let raw = unsafe { libc::fork() };
+    if raw < 0 {
+        return Err(format!("guard fork: {}", std::io::Error::last_os_error()));
+    }
+    if raw == 0 {
+        let result = run();
+        if let Err(error) = &result {
+            eprintln!("scope guard: {error}");
+        }
+        // SAFETY: exit this fork child only, preserving the lab owner's custody.
+        unsafe { libc::_exit(i32::from(result.is_err())) }
+    }
+    let pid = Pid::from_raw(raw).ok_or("guard pid")?;
+    let pidfd = pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(|error| error.to_string())?;
+    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: 15,
+        tv_nsec: 0,
+    };
+    if poll(&mut fds, Some(&timeout)).map_err(|error| error.to_string())? == 0 {
+        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        let _ = waitpid(Some(pid), WaitOptions::empty());
+        return Err("lab guard exceeded its test window".into());
+    }
+    let (_, status) = waitpid(Some(pid), WaitOptions::empty())
+        .map_err(|error| error.to_string())?
+        .ok_or("guard status")?;
+    if status.exit_status() != Some(0) {
+        return Err(format!("lab guard exit: {status:?}"));
+    }
+    Ok(())
+}
+
 fn main() {
     if !std::env::args().any(|argument| argument == "--ignored") {
         println!(
@@ -77,7 +175,7 @@ fn main() {
         );
         return;
     }
-    if let Err(error) = ladder::operational_ladder_lab::run(&open_tun) {
+    if let Err(error) = ladder::operational_ladder_lab::run(&open_tun, create_scope, fork_guard) {
         eprintln!("ladder_lab: FAILED: {error}");
         std::process::exit(1);
     }

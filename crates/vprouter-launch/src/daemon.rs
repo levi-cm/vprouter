@@ -291,6 +291,7 @@ impl Process {
 /// a cached native verdict: every verification sends a fresh authenticated job.
 pub(super) struct LiveDaemon<'g> {
     state: DaemonState,
+    rebound_pin: Option<Box<LocalDaemon>>,
     pid: u32,
     bootstrap_digest: String,
     bundle_digest: String,
@@ -302,14 +303,15 @@ pub(super) struct LiveDaemon<'g> {
     revoked: bool,
 }
 enum DaemonState {
-    Local {
-        native: NativeDaemon,
-        guard: LocalGuard,
-    },
+    Local(LocalDaemon),
     Remote {
         token: super::inspection::Token,
         client: super::owner::JournalClient,
     },
+}
+struct LocalDaemon {
+    native: NativeDaemon,
+    guard: LocalGuard,
 }
 /// The local verifier retains its creator independently of the daemon chain.
 /// Keep the exact registration with both native pins until this owner drops.
@@ -372,39 +374,44 @@ impl<'g> LiveDaemon<'g> {
         pid: u32,
         bootstrap_digest: &str,
         configuration_kind: kernel::DaemonConfiguration,
+        rebound: bool,
     ) -> Result<Self> {
         child.require_live()?;
         transaction.revalidate(&admission.spec)?;
         producer.verify(transaction, &admission.spec)?;
-        let state = match transaction.inspection_client(&admission.spec)? {
+        let pin_local = || -> Result<LocalDaemon> {
+            let guard = LocalGuard::current()?;
+            let root = Process::open(child.pid())?;
+            let native = NativeDaemon::pin(
+                admission,
+                owned,
+                producer,
+                bundle,
+                &root,
+                &guard.process,
+                pid,
+                bootstrap_digest,
+                configuration_kind,
+            )?;
+            Ok(LocalDaemon { native, guard })
+        };
+        let (state, rebound_pin) = match transaction.inspection_client(&admission.spec)? {
             Some(client) => {
                 let token = client.inspect(super::inspection::Request::PinDaemon {
                     pid,
                     child: child.pid(),
                     bootstrap: bootstrap_digest.into(),
                 })?;
-                DaemonState::Remote { token, client }
+                let local = rebound.then(pin_local).transpose()?.map(Box::new);
+                (DaemonState::Remote { token, client }, local)
             }
-            None => {
-                let guard = LocalGuard::current()?;
-                let root = Process::open(child.pid())?;
-                let native = NativeDaemon::pin(
-                    admission,
-                    owned,
-                    producer,
-                    bundle,
-                    &root,
-                    &guard.process,
-                    pid,
-                    bootstrap_digest,
-                    configuration_kind,
-                )?;
-                DaemonState::Local { native, guard }
-            }
+            None if rebound => return Err(Error::OwnershipMismatch),
+            None => (DaemonState::Local(pin_local()?), None),
         };
         child.require_live()?;
         Ok(Self {
             state,
+            rebound_pin,
             pid,
             bootstrap_digest: bootstrap_digest.into(),
             bundle_digest: bundle.digest().into(),
@@ -444,12 +451,9 @@ impl<'g> LiveDaemon<'g> {
     /// binding too.
     pub(super) fn open_localapi(&mut self, bundle: &ReviewedBundle, end: Instant) -> Result<()> {
         self.revalidate(bundle)?;
-        let result = match &mut self.state {
-            DaemonState::Local { native, .. } => native.connect_localapi(end),
-            // A remotely inspected daemon has no descriptor in THIS process to
-            // hand out, and an inspection token cannot be turned into one.
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        };
+        let result = self
+            .native_mut()
+            .and_then(|native| native.connect_localapi(end));
         if result.is_err() {
             self.revoked = true;
         }
@@ -461,10 +465,7 @@ impl<'g> LiveDaemon<'g> {
         if self.revoked {
             return Err(Error::PlacementFailed);
         }
-        match &self.state {
-            DaemonState::Local { native, .. } => native.localapi(),
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        }
+        self.native()?.localapi()
     }
     /// The daemon's DATA network namespace as pinned. `verify` proves on every
     /// call that this is still `OwnedNamespaces::data` AND still the namespace
@@ -474,10 +475,7 @@ impl<'g> LiveDaemon<'g> {
         if self.revoked {
             return Err(Error::PlacementFailed);
         }
-        match &self.state {
-            DaemonState::Local { native, .. } => native.data_namespace(),
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        }
+        self.native()?.data_namespace()
     }
     /// Stop offering the LocalAPI: `running.rs`'s `withdraw_localapi` verb.
     ///
@@ -487,34 +485,42 @@ impl<'g> LiveDaemon<'g> {
     /// inspected daemon has no descriptor here to withdraw, which is reported
     /// as nothing withdrawn rather than as a withdrawal.
     pub(super) fn withdraw_localapi(&mut self) -> Result<bool> {
-        match &mut self.state {
-            DaemonState::Local { native, .. } => native.withdraw_localapi(),
-            DaemonState::Remote { .. } => Ok(false),
+        match self.native_mut() {
+            Ok(native) => native.withdraw_localapi(),
+            Err(Error::OwnershipMismatch) => Ok(false),
+            Err(error) => Err(error),
         }
     }
     /// Ask tailscaled to stop and watch its pidfd: `running.rs`'s `stop_daemon`
-    /// verb. `Ok(false)` means it outlived `grace`.
-    pub(super) fn stop_target(&mut self, grace: Duration) -> Result<bool> {
-        match &self.state {
-            DaemonState::Local { native, .. } => native.stop_target(grace),
-            // An inspection token cannot carry a signal, and this process holds
-            // no pidfd for a remotely inspected daemon.
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        }
+    /// verb. `Ok(false)` means it outlived its TERM window.
+    pub(super) fn stop_target(&mut self, end: Instant) -> Result<bool> {
+        self.native()?.stop_target(end)
     }
     /// Has the pinned main process exited? The readback of `stop_daemon`.
     pub(super) fn target_exited(&self) -> Result<bool> {
-        match &self.state {
-            DaemonState::Local { native, .. } => native.target_exited(),
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        }
+        self.native()?.target_exited()
     }
     /// Measure `/state` before a stop, for the "state kept" readback.
     pub(super) fn state_directory(&self) -> Result<StateDirectory> {
-        match &self.state {
-            DaemonState::Local { native, .. } => native.state_directory(),
-            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
-        }
+        self.native()?.state_directory()
+    }
+    fn native(&self) -> Result<&NativeDaemon> {
+        let pin = match &self.state {
+            DaemonState::Local(pin) => pin,
+            DaemonState::Remote { .. } => {
+                self.rebound_pin.as_ref().ok_or(Error::OwnershipMismatch)?
+            }
+        };
+        Ok(&pin.native)
+    }
+    fn native_mut(&mut self) -> Result<&mut NativeDaemon> {
+        let pin = match &mut self.state {
+            DaemonState::Local(pin) => pin,
+            DaemonState::Remote { .. } => {
+                self.rebound_pin.as_mut().ok_or(Error::OwnershipMismatch)?
+            }
+        };
+        Ok(&mut pin.native)
     }
     pub(super) fn revalidate(&mut self, bundle: &ReviewedBundle) -> Result<()> {
         self.verify(bundle, &self.bootstrap_digest.clone())
@@ -531,18 +537,22 @@ impl<'g> LiveDaemon<'g> {
             if bundle.digest() != self.bundle_digest || bootstrap_digest != self.bootstrap_digest {
                 return Err(Error::ExecutableMismatch);
             }
-            match &self.state {
-                DaemonState::Local { native, guard } => native.verify(
+            let verify_local = |pin: &LocalDaemon| {
+                pin.native.verify(
                     self.admission,
                     self.owned,
                     self.producer,
                     bundle,
                     bootstrap_digest,
-                    &guard.process,
-                ),
-                DaemonState::Remote { token, client } => client
-                    .inspect(super::inspection::Request::Reinspect { token: *token })
-                    .map(|_| ()),
+                    &pin.guard.process,
+                )
+            };
+            match &self.state {
+                DaemonState::Local(pin) => verify_local(pin),
+                DaemonState::Remote { token, client } => {
+                    client.inspect(super::inspection::Request::Reinspect { token: *token })?;
+                    self.rebound_pin.as_deref().map_or(Ok(()), verify_local)
+                }
             }
         })();
         if result.is_err() {
@@ -804,9 +814,9 @@ impl NativeDaemon {
     /// SIGTERM goes to the RETAINED pidfd of `chain[0]`, never to a PID number,
     /// so a recycled PID cannot be signalled by this verb. `Ok(true)` means
     /// tailscaled is gone (including a daemon that had already exited),
-    /// `Ok(false)` that it outlived `grace` and the caller must kill the
+    /// `Ok(false)` that it outlived the TERM window and the caller must kill the
     /// container-side child it is descended from.
-    fn stop_target(&self, grace: Duration) -> Result<bool> {
+    fn stop_target(&self, end: Instant) -> Result<bool> {
         if self.target_exited()? {
             return Ok(true);
         }
@@ -820,15 +830,15 @@ impl NativeDaemon {
             Err(_) if self.target_exited()? => return Ok(true),
             Err(_) => return Err(Error::PlacementFailed),
         }
-        let end = Instant::now() + grace;
         loop {
             if self.target_exited()? {
                 return Ok(true);
             }
-            if Instant::now() >= end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(false);
             }
-            std::thread::sleep(STOP_POLL);
+            std::thread::sleep(STOP_POLL.min(left));
         }
     }
     /// Measure the daemon's own writable `/state` through the retained

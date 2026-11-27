@@ -41,12 +41,14 @@ fn native(step: Step, creator: u32, failure: Option<Error>) -> Box<Native<'stati
         step,
         binding: binding(),
         owner: None,
+        enforcement: None,
         bundle: None,
         programs: None,
         enrolled: step == Step::Serve,
         handoff: None,
         daemon_child: None,
         daemon: None,
+        daemon_stop_failure: None,
         monitor: None,
         publisher: None,
         phase: if failure.is_some() {
@@ -218,7 +220,7 @@ impl StopTarget for Peer<'_> {
         self.asked.set(self.asked.get() + 1);
         Ok(())
     }
-    fn force(self) -> Result<()> {
+    fn force(self, _end: Instant) -> Result<()> {
         self.forced.set(self.forced.get() + 1);
         if self.reap_fails {
             Err(Error::Deadline)
@@ -247,14 +249,22 @@ fn stop_and_reap_asks_once_watches_the_pidfd_and_always_reaps() {
     // dead child is not stopped, it is a zombie.
     let c = (Cell::new(0), Cell::new(0), Cell::new(0));
     assert_eq!(
-        stop_and_reap(peer(&c, 0, false), Duration::ZERO),
+        stop_and_reap(
+            peer(&c, 0, false),
+            Duration::ZERO,
+            Instant::now() + StopVerb::Daemon.bound()
+        ),
         Ok(Reaped { graceful: true })
     );
     assert_eq!((c.0.get(), c.1.get(), c.2.get()), (1, 0, 1));
     // Exits on its SIGTERM: asked exactly once, then watched until gone.
     let c = (Cell::new(0), Cell::new(0), Cell::new(0));
     assert_eq!(
-        stop_and_reap(peer(&c, 1, false), Duration::from_secs(1)),
+        stop_and_reap(
+            peer(&c, 1, false),
+            Duration::from_secs(1),
+            Instant::now() + StopVerb::Daemon.bound()
+        ),
         Ok(Reaped { graceful: true })
     );
     assert_eq!((c.0.get(), c.1.get(), c.2.get()), (2, 1, 1));
@@ -266,7 +276,11 @@ fn stop_and_reap_asks_once_watches_the_pidfd_and_always_reaps() {
 fn stop_and_reap_kills_a_target_that_outlives_its_grace() {
     let c = (Cell::new(0), Cell::new(0), Cell::new(0));
     assert_eq!(
-        stop_and_reap(peer(&c, u32::MAX, false), Duration::ZERO),
+        stop_and_reap(
+            peer(&c, u32::MAX, false),
+            Duration::ZERO,
+            Instant::now() + StopVerb::Daemon.bound()
+        ),
         Ok(Reaped { graceful: false })
     );
     assert_eq!((c.1.get(), c.2.get()), (1, 1));
@@ -278,8 +292,44 @@ fn stop_and_reap_kills_a_target_that_outlives_its_grace() {
 fn stop_and_reap_refuses_when_the_reap_cannot_be_proven() {
     let c = (Cell::new(0), Cell::new(0), Cell::new(0));
     assert_eq!(
-        stop_and_reap(peer(&c, 0, true), Duration::ZERO),
+        stop_and_reap(
+            peer(&c, 0, true),
+            Duration::ZERO,
+            Instant::now() + StopVerb::Daemon.bound()
+        ),
         Err(Error::Deadline)
     );
     assert_eq!(c.2.get(), 1);
+}
+
+#[test]
+fn expired_stop_deadline_refuses_before_signalling_or_reaping() {
+    let c = (Cell::new(0), Cell::new(0), Cell::new(0));
+    assert_eq!(
+        stop_and_reap(
+            peer(&c, u32::MAX, false),
+            Duration::from_secs(1),
+            Instant::now()
+        ),
+        Err(Error::Deadline),
+    );
+    assert_eq!((c.0.get(), c.1.get(), c.2.get()), (0, 0, 0));
+}
+
+#[test]
+fn launcher_term_uses_only_the_time_left_before_the_reap_reserve() {
+    let end = Instant::now() + REAP_RESERVE + Duration::from_millis(10);
+    assert_eq!(term_deadline(LAUNCHER_GRACE, end), Ok(end - REAP_RESERVE));
+}
+
+#[test]
+fn repeated_daemon_stop_refuses_if_either_readback_failed() {
+    for error in [Error::PlacementFailed, Error::MountState] {
+        let mut pending = pending(Step::Parked);
+        // The launch child has been reaped, but its pin or state proof
+        // failed. Even with empty process slots this obligation survives.
+        pending.native.as_mut().unwrap().daemon_stop_failure = Some(error);
+        assert_eq!(pending.stop(StopVerb::Daemon), Err(error));
+        assert_eq!(pending.stop(StopVerb::Daemon), Err(error));
+    }
 }

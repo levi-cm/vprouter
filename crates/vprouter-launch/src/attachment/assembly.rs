@@ -31,6 +31,17 @@ impl Native {
     }
 }
 impl Assembly {
+    pub(crate) fn inherited_wireguard_move(
+        &mut self,
+        creator: u32,
+    ) -> Result<&mut vprouter_network::VerifiedWireguardMove> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if n.creator != creator || n.failure.is_some() || !(n.complete && n.retired == 15) {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.input.inherited_wireguard_move(creator)
+    }
+
     pub(crate) fn bootstrap_initial(
         &mut self,
         scope: super::quarantine::Scope,

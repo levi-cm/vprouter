@@ -2,7 +2,7 @@
 //! no release endpoint; only launch's exact durable movement Birth releases it.
 use super::{VerifiedSocketPreparation, VerifiedWireguardQuery, end_instant, mapped};
 use crate::{DownLink, Error, Link, NativeNetwork, Result, Wireguard};
-use std::{cell::RefCell, os::fd::BorrowedFd};
+use std::{cell::RefCell, os::fd::BorrowedFd, time::Instant};
 use vprouter_native_role::{
     Birth, Completed, ConfinedWireguard, ForkOutcome, PreparedWireguard, ReapWitness,
     WireguardChild, WireguardChildGate, WireguardDescriptors, WireguardMoveTarget,
@@ -444,6 +444,35 @@ impl PendingWireguardMove {
     }
 }
 impl VerifiedWireguardMove {
+    /// Consume the fork child's copy of the acknowledged DATA move, after
+    /// reading the exact DOWN link through a fresh, namespace-bound network.
+    /// The caller binds `expected` to the active guard attempt and journal.
+    pub fn take_guard_link(
+        &mut self,
+        data: &mut NativeNetwork,
+        expected: ((u64, u64), u32),
+        end: Instant,
+    ) -> Result<DownLink> {
+        let n = self.inner.as_mut().ok_or(Error::Interrupted)?;
+        check_guard_history(n.creator, n.failed, n.accepted_at, n.end, end)?;
+        if !n.validated
+            || !n.preparation_bound
+            || n.completed.is_none()
+            || data.plan != n.target.plan
+        {
+            return Err(Error::Foreign);
+        }
+        let moved = n.moved.as_ref().ok_or(Error::Interrupted)?;
+        let report = n.report.as_ref().ok_or(Error::Interrupted)?;
+        if report.link != moved.link {
+            return Err(Error::Drifted);
+        }
+        data.plan
+            .check_public_wireguard(&report.wireguard, moved.index())?;
+        verify_guard_link(data, moved, expected, end)?;
+        n.moved.take().ok_or(Error::Interrupted)
+    }
+
     /// Read-only DATA receipt: the moved DOWN WireGuard link bound to the
     /// verified target namespace. Borrowed, so custody stays here (WP-K).
     pub fn down_link(&self) -> Result<&DownLink> {
@@ -475,6 +504,84 @@ impl VerifiedWireguardMove {
             .ok_or(Error::Interrupted)?
             .reap_witness()
             .map_err(mapped)
+    }
+}
+
+impl VerifiedSocketPreparation {
+    /// Take the fresh namespace-bound socket pair for an exact guard
+    /// selection, before it is loaned to a historical role operation.
+    pub fn take_guard_network(&mut self) -> Result<NativeNetwork> {
+        self.require_current()?;
+        self.retained_network_slot()?
+            .take()
+            .ok_or(Error::Interrupted)
+    }
+}
+
+pub(super) fn check_guard_history(
+    creator: u32,
+    failure: Option<Error>,
+    accepted_at: Option<f64>,
+    original_end: f64,
+    end: Instant,
+) -> Result<()> {
+    let parent = rustix::process::getppid().map(|pid| pid.as_raw_nonzero().get() as u32);
+    if creator == std::process::id()
+        || parent != Some(creator)
+        || !vprouter_core::secret_boundary::pristine()
+        || failure.is_some()
+        || !original_end.is_finite()
+        || accepted_at.is_none_or(|at| !at.is_finite() || at < 0. || at >= original_end)
+    {
+        return Err(Error::Foreign);
+    }
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    Ok(())
+}
+
+pub(super) fn verify_guard_link(
+    network: &mut NativeNetwork,
+    original: &DownLink,
+    expected: ((u64, u64), u32),
+    end: Instant,
+) -> Result<()> {
+    if expected.1 == 0 || (original.namespace, original.index()) != expected {
+        return Err(Error::Foreign);
+    }
+    network.owned_down(original, end)?;
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn guard_move_requires_fork_parent_and_accepted_history() {
+        let end = Instant::now() + Duration::from_secs(2);
+        let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32;
+        assert_eq!(check_guard_history(parent, None, Some(1.), 2., end), Ok(()));
+        for (creator, fault, accepted) in [
+            (std::process::id(), None, Some(1.)),
+            (parent, Some(Error::Interrupted), Some(1.)),
+            (parent, None, Some(2.)),
+            (parent, None, None),
+        ] {
+            assert_eq!(
+                check_guard_history(creator, fault, accepted, 2., end),
+                Err(Error::Foreign)
+            );
+        }
+        assert_eq!(
+            check_guard_history(parent, None, Some(1.), 2., Instant::now()),
+            Err(Error::Deadline)
+        );
     }
 }
 fn run(n: &Native, role: ConfinedWireguard) -> ! {

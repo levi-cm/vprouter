@@ -939,6 +939,20 @@ pub(super) fn children_reaped() -> bool {
 }
 
 impl QuarantinedPrimary {
+    pub(crate) fn inherited_wireguard_move(
+        &mut self,
+        creator: u32,
+    ) -> Result<&mut vprouter_network::VerifiedWireguardMove> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if n.creator != creator
+            || n.failure.is_some()
+            || !(matches!(n.step, Step::Complete) && n.previous.len() == 6)
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.input.inherited_wireguard_move(creator)
+    }
+
     #[cfg(test)]
     fn lab_bootstrap_result_charge(
         &mut self,

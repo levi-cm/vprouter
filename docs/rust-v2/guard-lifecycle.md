@@ -1,11 +1,10 @@
 # Guard lifecycle (WP-M, guard chain WP-Q)
 
-`guard_lifecycle::run(owner, link, GuardStart::new(deployment))` is the guard
-body. WP-L's fork closure calls it unchanged
-(`crates/vprouter-launch/src/guard_lifecycle.rs:59`). It creates a
-`product::Loaded` frame (the spec and reviewed bundle, loaded once and lent
-to every continuation) and runs the engine over `Product::new(owner, &loaded,
-deployment, exit_id)` (`guard_lifecycle.rs:62-64`).
+`guard_lifecycle::run(owner, link, start)` is the guard body. It creates a
+`product::Loaded` frame for the spec and reviewed bundle, then runs the
+engine over `Product::new(owner, &loaded, start)`. Under D11 the owner
+passes `GuardStart::with_custody(deployment, InheritedCustody::new(owner))`
+from the fork closure after completing the spine.
 
 ## Layout
 
@@ -14,8 +13,7 @@ deployment, exit_id)` (`guard_lifecycle.rs:62-64`).
 | `guard_lifecycle.rs` | `GuardStart`, `run`, `BootClock`, `Heart for GuardOwner` |
 | `guard_lifecycle/engine.rs` | product-independent engine: chain, parking (with `Driver::park`), request servicing, heartbeat, stop half, `Advance::Restart` |
 | `guard_lifecycle/product.rs` | the product `Driver` and the seams it is written against (`Owner`, `Chain`, `Ladder`, `Enrolling`) |
-| `guard_lifecycle/chain.rs` | `ProductChain`, the product `Chain` (W4-C) |
-| `guard_lifecycle/spine.rs` | the guard-side spine entry: configuration, protected profiles, allocation store lock (W4-C) |
+| `guard_lifecycle/chain.rs` | `ProductChain`, the D11 custody handoff |
 | `guard_lifecycle/tests.rs` | fake `OwnerLink`, fake clock, scripted driver, fake owner/chain/ladder/enrollment (28 unit tests) |
 | `guard_lifecycle/lab.rs`, `lab_main.rs` | privileged `operational_lab` (`harness = false`) |
 
@@ -57,7 +55,7 @@ There is one fixed reason per seam and no catch-all (`engine.rs:96`).
 | Seam | Reason | Where the product meets it |
 | --- | --- | --- |
 | Configuration | `guard_unavailable` | Container: `CONFIG` unreadable or not a protected public file |
-| OwnerCustody | `guard_unavailable` | Container: `launch_spec()` is `LaunchUnavailable`; Staging: no staging accessor; Bootstrap: no spine entry |
+| OwnerCustody | `guard_unavailable` | Container: `launch_spec()` is `LaunchUnavailable`; Staging: no staging accessor; Bootstrap: no usable inherited custody |
 | ImageVerification | `image_pin_mismatch` | (driver contract; the owner verifies the image under D1) |
 | ContainerAdoption | `ambiguous_resources` | (driver contract) |
 | HostAdmission | `host_firewall_legacy_unsupported` | (driver contract; the intended refusal on this host) |
@@ -83,7 +81,7 @@ is either real or a typed BLOCKED:
 | Seam | Product implementation | Line |
 | --- | --- | --- |
 | `Owner` | `GuardOwner`: `launch_spec`, `journal().binds`, `host_audit`; `staging` refuses `LaunchUnavailable` | `product.rs:214,225` |
-| `Chain<'g>` | `ProductChain` (W4-C, below). `OwnerChain` (Bootstrap -> `OwnerCustody`, Activation/Operation -> `Custody`, stop `Absent`) is kept for the unit tests and `operational_lab` | `chain.rs`, `product.rs:291,359` |
+| `Chain<'g>` | `ProductChain` (D11, below). `OwnerChain` (Bootstrap -> `OwnerCustody`, Activation/Operation -> `Custody`, stop `Absent`) is kept for the unit tests and `operational_lab` | `chain.rs`, `product.rs:291,359` |
 | `Ladder` | `Running<'g>` over `PendingOperation`/`OperationalExit` | `product.rs:300,373` |
 | `Enrolling` | `PendingEnrollment` | `product.rs:318,323` |
 
@@ -99,10 +97,10 @@ Per step:
   (`ImageMismatch`). The spec's `container_id` is the only container the stop
   half ever stops. **The guard creates nothing.**
 - **Staging** (`product.rs:584`). `owner.staging(spec)` then
-  `spec.bind_staging`. The product owner has no accessor, so this is
-  `Blocked{Staging, guard_unavailable}` today.
+  `spec.bind_staging`. A missing staged pair yields
+  `Blocked{Staging, guard_unavailable}`.
 - **Bootstrap / Activation**. `chain.bootstrap(spec, staging)` and
-  `chain.activation()`; see "The product chain (W4-C)" below.
+  `chain.activation()`; see "The D11 custody handoff" below.
 - **Operation** (`product.rs:602`). Builds the ladder once through
   `chain.operation(spec, bundle, owner.authority(spec)?)`, where
   `authority = AuditAuthority::Remote(owner.host_audit(spec)?)`
@@ -147,9 +145,9 @@ Per step:
   | Stage | Verb | What it does, and what reads back |
   | --- | --- | --- |
   | LocalApiWithdraw | `withdraw_localapi()` | Shuts down, closes and **latches** the one LocalAPI stream this parent offers (`UnenrolledDaemon::localapi`), so no enrollment context can be minted again. Readback: `LiveDaemon::localapi()` refuses, and `connect_localapi` refuses for the rest of the pin's life. A serving ladder never opened one: `Absent`. It does **not** PATCH `AdvertiseRoutes`: that conversation belongs to the worker (`vprouter_worker::localapi::withdraw`), a parent-side PATCH would be undone by the live monitor's re-advertise, and the stage that actually removes egress is the next one. |
-  | ScopesOffline | `enter_offline()` | With a `Handoff`, the one-shot quarantine (`Handoff::enter_offline`, Offline then executor stop) and then `operational_phase()`, which re-reads the three scopes through the retained namespace sockets and must map to `Blocked`. Before O1 there is no audit to map through, so it falls back to `Enforcement::offline`, whose `install_quarantine` re-inspects each scope's own table. **Never `Absent`**: the owner staged the scopes before the guard existed (D1), so a ladder that cannot prove Offline refuses. |
+  | ScopesOffline | `enter_offline()` | Install and read back Offline under one absolute deadline. The Handoff stop path leaves executor channels armed and publishes `Blocked` with reason `Stopping`. Before O1 the same deadline covers all scoped installation and readback using the activation enforcement. A ladder that cannot prove Offline refuses. |
   | MonitorStop | `stop_monitor()` | SIGTERM through the monitor child's retained pidfd, watched for 2 s, then SIGKILL and a bounded reap (`kernel::Child::terminate`). The reap is the readback. An unenrolled ladder parks before O4 and answers `Absent`. |
-  | DaemonStop | `stop_daemon()` | Measures `/state` FIRST through the pin's retained container root (that root is `/proc/<tailscaled>/root` and stops resolving once the daemon dies; the measurement retains an `O_PATH` dirfd that does not), SIGTERMs the pinned main process through its retained pidfd, stops and reaps the launch child, then reads back twice: the pinned process has exited, and `/state` still holds the same directory with the same `tailscaled.state` inode. A vanished state file is `MountState`, not a clean stop. |
+  | DaemonStop | `stop_daemon()` | Measures `/state` FIRST through the pin's retained container root (that root is `/proc/<tailscaled>/root` and stops resolving once the daemon dies; the measurement retains an `O_PATH` dirfd that does not), SIGTERMs the pinned main process through its retained pidfd, stops and reaps the launch child, then reads back twice: the pinned process has exited, and `/state` still holds the same directory with the same `tailscaled.state` inode. A vanished state file returns `MountState`. Either failed proof latches the stop error for subsequent calls. The pin is released only after both readbacks succeed. |
 
   Every verb is idempotent (a second call is `Absent`, or `Done` with no new
   effect), bounded, and gated on the creator pid. **A latched failure does not
@@ -164,19 +162,24 @@ Per step:
   | Stage | Bound | Made of |
   | --- | --- | --- |
   | LocalApiWithdraw | 1 s | one `shutdown` + close + one readback |
-  | ScopesOffline | 3 s | 1 s per scope re-inspection |
+  | ScopesOffline | 3 s | Shared across all three installations and their readbacks |
   | MonitorStop | 5 s | 2 s SIGTERM grace + `kernel`'s existing 3 s reap |
-  | DaemonStop | 7 s | 3 s daemon grace + 1 s launch-child grace + 3 s reap |
+  | DaemonStop | 7 s | Up to 3 s for daemon TERM. Launcher TERM gets at most 1 s from the remainder before the 3 s reap and readback reserve. |
   | **ladder total** | **16 s** | |
   | ContainerStop | 28 s | `docker_stop` (`product.rs:775`) runs the confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`. Docker's default 10 s grace would give 39 s and is refused before any fork. |
-  | **stop half** | **44 s** | `<= HEARTBEAT_CONTRACT = 45 s` |
+  | **verb windows** | **44 s** | 16 s ladder + 28 s Docker operation window |
 
-  Per stage the widest is `DaemonStop`: `7 + 15 <= 45`. No timing constant is
-  changed to make this hold, and nothing may be relaxed to keep it holding -
-  if a verb needs more, the stop half no longer fits and the owner would
-  declare the guard lost mid-stop.
-- **Enrollment custody**. `start_enrollment` (`product.rs:198`) registers the
-  key descriptor for exactly the duration of `PendingEnrollment::start`.
+  The 44 s sum covers the verb windows. The engine sends progress and
+  heartbeat exchanges outside those windows. A timed-out confined Docker
+  operation may also wait for up to 1,024 × 10 ms in
+  `kernel/docker_lifecycle.rs::Pending::finish`. The existing timeout path
+  therefore allows 54.24 s plus reporting and heartbeat exchanges. An
+  end-to-end 45 s stop bound needs Docker timeout finalization charged to
+  the same deadline and bounded reporting. Independently, executor health
+  expiry still runs during stop and may freeze a guard whose last lease
+  expires before the end of cleanup.
+- **Enrollment custody.** `start_enrollment` registers the key descriptor
+  for the duration of `PendingEnrollment::start`.
 
 ### Why the guard does not inspect Docker itself
 
@@ -196,114 +199,112 @@ guard as staging evidence (request P1).
   `GuardOwner::staging(&self, spec: &LaunchSpec) -> Result<StagingEvidence>`,
   the evidence the owner's confined inspection verified for the staged
   container. Product use: `Owner::staging` (`product.rs:232`).
-- **P2 (WP-P)**: a guard-side spine entry: a `PendingValidation`-equivalent
-  over the remote `JournalClient`, the `Rc<OwnerDomain>`, the validated
-  protected profiles and the allocation store lock, or a `GuardOwner`
-  accessor that returns the bootstrapped owner for the staged spec.
-  Product use: `Chain::bootstrap`.
-- **P3 (network crate / kernel)**: the `RetainedCustody::new` inputs: the
-  `VerifiedVethHostMove` and `VerifiedWireguardMove` (`kernel/host_link.rs:46`,
-  `kernel/wireguard_role.rs:43`), an `Enforcement`, and a `HostAuthority`
-  outside `host_admission`'s poll (refused on this host). Product use:
-  `Chain::activation`.
 - **R1 (WP-R, running.rs)**: `PendingOperation::enter_offline()`, and on
   `OperationalExit`/`PendingOperation` `withdraw_localapi()`,
   `stop_monitor()`, `stop_daemon()` (state kept), each with readback.
   Product use: `Running::stop`. **Closed by W4-D**: `running/stop.rs`, the
-  stop half reaches the container within 44 s ≤ 45 s (see "Stop budget").
+  stop-half verb windows add to 44 s (see "Stop budget" for the protocol and timeout paths).
 
-## The product chain (W4-C)
+## The D11 custody handoff
 
-`Product::new` builds `chain::ProductChain::new(owner, deployment, exit_id,
-CONFIG)` (`product.rs:512`; `chain.rs:29,66`). Under D8 it uses only `GuardOwner`'s public accessors
-(`Owner::binds` = `journal().binds`) plus what the guard opens itself.
+The owner takes the allocation lock and runs the spine to
+`BootstrappedOwner`. This changes P55 §2.2's placement of the attachment
+chain. The guard takes its `GuardStart` custody once at Bootstrap and
+retains the inert fork copy on refusal. It opens neither the allocation
+store nor protected profiles. Both processes remain single-threaded and
+pristine, with secret reads confined to role children.
 
-**Bootstrap = the guard-side spine** (`Spine::enter`, `spine.rs:185`).
-It is a `PendingValidation::initial`-equivalent. Each check below runs in
-order, and each refusal is typed:
+Bootstrap takes custody once. It matches the completed origin, staged
+spec and evidence, allocation, member, owner epoch and lifecycle. It
+re-measures the original HOST, TRANSPORT and DATA pins and binds their
+identities and link indices through the live owner's journal. An absent
+handoff or absent selected sockets parks at `OwnerCustody`. An invalid
+identity fails the step.
 
-1. `JournalClient::binds(spec)`, then `spec.bind_staging(staging)`.
-2. **Configuration** (`spine::configuration`, `spine.rs:73`). The protected
-   `CONFIG` is re-read by the guard (`storage::read(PublicFile)`; unreadable
-   -> `Unavailable(Configuration)`). `product::exit_facts` checks the digest
-   (`OwnershipMismatch`), then the exit (`AllocationMismatch`), then
-   `enabled` (`UnsupportedConfiguration`). Then the spec must name this exit
-   and its state dir, and `AllocationRecord::from_structure(config,
-   spec.generation)` must equal `spec.allocation` (`AllocationMismatch`).
-3. **Protected profiles** (`spine::profiles`, `spine.rs:98`). Every Mullvad
-   profile, disabled exits included, as `Inputs::pin` pins them. An absent
-   file is `Unavailable(Configuration)`, because absent is a missing input,
-   checked with `symlink_metadata` first since `pin_secret` maps NotFound to
-   `UnsafePath`. An unsafe file is `Failed(UnsafeInput)`. Nothing is read,
-   and the pinned descriptor is dropped at once. The owner stays pristine.
-4. **Allocation store** (`spine::lock`, `spine.rs:125`). This is P55's lock
-   decision: §2.3 gives `<exit.state_dir>` to the guard, so **the guard takes
-   the lock and keeps it** for the lifecycle, as `Journal::open_context`
-   would. The guard opens the owner's store
-   (`spec.allocation.exits.first().state_dir`, as `runtime::manager` does)
-   and never creates it, so an open failure is `Unavailable(OwnerCustody)`.
-   `LockBusy` -> `Failed(LockBusy)`, any other lock error ->
-   `Failed(OwnershipMismatch)`. The stored record must equal the spec's:
-   `None` -> `Unavailable(OwnerCustody)`, a different record ->
-   `Failed(AllocationMismatch)`.
-5. **Entry**: `Unavailable(OwnerCustody)` -> `Blocked{Bootstrap,
-   guard_unavailable}`, with the lock **held** (`Held`). The reason:
-   `PendingValidation::initial` (`secret.rs:338`) takes `Rc<OwnerDomain>`.
-   Only `OwnerDomain::capture` builds one, after `Domains::verify_owner`
-   (owner pid and cgroup), and the guard is `verify_guard`'s. Its
-   `preparation::Server::initial` also opens an `OwnerHost` journal origin.
-   See request G1.
+The guard reads both veth ends and the WireGuard device back DOWN using
+fresh namespace-bound route sockets. The move transfer checks the
+acknowledged history and fork parent before consuming each copied DOWN
+receipt once. The original receipt APIs still check their original
+creator and deadline. The guard reconstructs `HostAuthority` over the
+original baseline plus the one verified member and adopts Bootstrap
+through `Enforcement::adopt_bound`. That constructor binds the three
+actuators to the exact namespace identities, alias and endpoint before
+adoption can write emergency policy on failure. Before that call, the
+guard verifies the retained container process, matches the three initial
+policy digests and checks the live DATA policy producer against the
+journalled group and the owner's producer verification.
 
-A re-entry after a park re-checks nothing while the lock is held.
+After rebind, the four frozen `JournalClient` calls journal guard
+activation. A6 hands an `ActivatedOwner` to the ladder. O1 moves the same
+enforcement and public-structure continuation into `ActiveAudit`, and
+`Handoff::prepare_rebound` checks the pinned admission, producer and
+namespace custody over the remote transaction. Once the ladder has taken
+enforcement, it owns Offline recovery and stop.
 
-- **Activation** -> `Unavailable(Custody)`: no `BootstrappedOwner` exists
-  without G1. The `RetainedCustody` inputs exist (activation.md, "Guard
-  seam") but reach the guard only through G2/G3.
-- **Operation** -> `Unavailable(Custody)`: needs an `ActivatedOwner` and G4.
-- **enroll_image**: `reviewed_enroll_image(bundle, None)`, unchanged.
-- **stop(stage)**: before a ladder exists the chain holds only the store
-  lock. It is released at `DaemonStop`, the last chain stage before the
-  container. Every other stage is `Absent`: the chain created nothing.
+### W4-C requests under D11
 
-### W4-C requests
+- **G1** is superseded by D11. Owner-side promotion and service remain
+  W5-A work. The base preparation producer binding still requires
+  `Creating` without links or an attempt. `start_attempt` requires
+  `Bootstrap` with exact link identities.
+- **G2** has a guard-side transfer in the network and launch move receipts.
+  A full preparation-origin transfer remains to be exercised.
+- **G3** has the guard socket selection, namespace and link checks, member
+  admission, actuator adoption and frozen journal dispatch. Product input
+  construction and selection remain W5-A work.
+- **G4** has owned enforcement and a remote-bound O1 constructor. The
+  prepared producer projection remains open. A rebound daemon pin combines
+  the owner inspection token with a local pinned process for LocalAPI, DATA
+  and the stop readback. The combined daemon pin needs guest evidence.
 
-- **G1 (owner.rs `GuardInputs` / `GuardOwner`, and `owned/preparation.rs`
-  `Server::initial`; WP-P)**: the custody entry for the guard. One of two
-  options:
-  - (a) a guard-origin `Rc<OwnerDomain>`-equivalent and a guard
-    `JournalOrigin` accepted by `Journal::open_context`, so `ProductChain`
-    calls `PendingValidation::initial(&held.store, held.path,
-    held.record, member, primary, held.configuration, domain, domains)`
-    itself. `Held` already keeps every other argument.
-  - (b) a `GuardInputs` field handed over at fork, carrying the owner's
-    `Rc<OwnerDomain>` for the guard's lifetime (type `Rc<OwnerDomain>`,
-    authority: the owner's `verify_owner` capture, lifetime: one guard
-    lifecycle).
+### Requests to W5-A
 
-  Until then Bootstrap is BLOCKED at step 5. Lab path: none, because the
-  domain is the owner's process identity. Typed refusal:
-  `Unavailable(OwnerCustody)`.
-- **G2 (attachment/host_addition/operation.rs:196,200; attachment/movement.rs:86)**:
-  `pub(super)` accessors returning `&mut host_link::Verified` /
-  `&mut wireguard_role::Verified` from the attachment records, so the chain
-  can call `take_move()` (`kernel/host_link.rs:681`,
-  `kernel/wireguard_role.rs:807`) into `RetainedCustody::new`.
-- **G3 (owned/** and attachment/operational.rs)**: hand the A6 three-scope
-  actuators (or their namespaces and policies) to the guard, so it builds
-  `Enforcement::adopt(.., Stage::Bootstrap)` over its own sockets. Hand the
-  HOST `DownLink`, record and declared snapshot to it as well, for
-  `HostAuthority::admit_member`.
-- **G4 (running.rs, W4-D)**: `OperationalBundle` borrows `&'g mut
-  Enforcement` separately from the `ActivatedOwner` that owns the custody
-  (and the enforcement). `Loaded` has no `'g` slot for a `&mut`, and the
-  crate denies `unsafe_code`. A `PendingOperation::new` that takes the
-  enforcement from the activated custody would remove the split borrow.
-- **Disagreement (P55 §2.2 vs code)**: P55 places the spine in the guard, but
-  `PendingValidation::initial` binds it to the owner through `OwnerDomain`.
-  Also, the guard now holds the store lock for its lifecycle, so the owner's
-  own `staging::commit_allocation` during that lifecycle gets `LockBusy`
-  (shown live in `operational_lab` `spine_entry`). The owner must commit
-  before fork and never while a guard runs, or go through the guard.
+1. Add one field to `inventory::ProductGuardInputs` beside `attempt`:
+   `pub(super) custody: guard_lifecycle::GuardCustodyInputs`. Prepare a
+   fresh route/generic pair and a fresh main/emergency nft pair in each
+   original namespace, ordered HOST, TRANSPORT, DATA. From the completed
+   socket-only roles use `VerifiedSocketPreparation::take_guard_network`
+   and `VerifiedNetfilterSockets::take_guard_actuator`. Hand the 3
+   `NativeNetwork`s and 3 `Actuator`s to `GuardCustodyInputs::new`, which
+   registers the 12 open socket slots and the DATA policy's independent
+   producer group descriptor in a single retained registration.
+   The policy must be the exact installed scope policy, including the
+   prepared DATA producer binding.
+2. In `GuardInputs::product`, accept `bootstrapped: &BootstrappedOwner`
+   alongside the current arguments and return
+   `Result<(GuardInputs, GuardCustodyInputs)>`. Destructure
+   `ProductGuardInputs { attempt, custody }`. Bind `attempt`, then call
+   `custody.select_guard(bootstrapped, &mut selected)`.
+   This selects the scope and policy producer slots, the original namespace
+   registrations
+   and the original `Admission.process` registration as
+   `GuardAuthority::SelectedMember`. Validate the product set against
+   those exact registrations. Kernel fork adds the gate. The owner keeps
+   the allocation OFD, journal writer, protected profile pins and
+   historical role timers, gates and pidfds in owner-private custody.
+3. For O1, pass `Some(GuardOperationPins)` to `GuardCustodyInputs::new`.
+   Its fields are the inherited owner `Transaction`, the
+   `Rc<ProducerGroup>` over the original parent/group pins, the public
+   resolver, lifecycle health `Binding`, and
+   `Option<AuthorizedEnrollment>`. Select the read-only producer parent,
+   group and DATA socket-owner pins with their exact registrations. A
+   producer projection constructor and selector are needed in
+   `producer.rs` because `ProducerGroup::create` creates a group via an
+   owner mutation and `ProducerGroup::select_guard` also selects the
+   retirement lease. The DATA policy needs a separately pinned group via
+   `SocketProducer::from_owned_group`, which currently verifies the systemd
+   Docker path. For cgroupfs, the producer path and nft cgroup level must
+   agree across preparation and rebind before that layout can be exercised.
+   The projected producer must check the original
+   preparation history and journal group identities and carry no
+   retirement lease. With no enrollment the operation pins still carry
+   the resolver and health binding, and `enrollment` is `None`.
+4. Move the selected inputs into the fork closure using
+   `InheritedCustody::new(bootstrapped).with_inputs(custody)` inside
+   `GuardStart::with_custody`. The stage-7 attempt names the same
+   lifecycle, allocation, staged spec and journalled namespace and link
+   identities. The guard uses `fork_remote` on the inherited transaction
+   and `GuardOwner::journal()` for A1 and A6.
 
 ## A6 and the journal (activation.md)
 
@@ -333,7 +334,8 @@ Offline job is introduced.
 ## Tests
 
 ```sh
-nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle   # 37 passed (W4-C: +5 spine, +4 chain)
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib guard_lifecycle   # 30 passed
+nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib inherited_tests  # 2 passed
 nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --lib enrollment        # 16 passed
 nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test operational_lab --no-run
 sudo -n modprobe dummy numdummies=0
@@ -369,42 +371,27 @@ read by `LaunchSpec::load`:
   `Running{Container}`, `Running{Staging}`, `Blocked{Staging,
   guard_unavailable}`, `Enroll` at 1 s routed without unparking, `Stop` at
   2 s -> `Running{Stopping}`, `Ok(())`. The spec-named container is stopped
-  through the confined verb (3.25 s).
+  through the confined verb (3.61 s in the W5-B run).
 - `stop_fault`: the spec names a container removed under the guard ->
   `Failed{Stopping}`, `Err(ChildFailed)`. Six or more beats, none late.
-- `spine_entry` (W4-C, `lab.rs:655`): the product `ProductChain::bootstrap`
-  is called directly, because Staging is still owner-blocked. Its inputs are
-  lab-owned: a root `0644` configuration (`chain::lab_configuration`, the
-  `runtime::status` fixture re-rooted under the lab dir), two synthetic
-  root `0600` profiles (all-zero keys, TEST-NET-1 peer `192.0.2.1`, D9), and
-  the owner's root `0700` allocation store with the generation-1 record
-  committed first.
-  - Bootstrap -> `Unavailable(OwnerCustody)` with the lock held at the
-    primary state dir, and 2 profiles pinned (1033 us).
-  - The owner's own later `lock()` -> `LockBusy`, and a second lifecycle ->
-    `Failed(LockBusy)`.
-  - Re-entry keeps the lock.
-  - Stop: `DaemonStop` -> `Done`, every other stage `Absent`, and the owner
-    can lock again.
-  - With `a.conf` removed -> `Unavailable(Configuration)`.
+- `missing_custody`: the real `ProductChain::bootstrap` parks with the
+  allocation store held by the lab owner. The guard stop stages report
+  absent, the owner's competing lock is still busy, and dropping the
+  owner's original lock makes the store available again.
 
 Cleanup removes containers by ID and then sweeps by label. It removes the
-image by ID and the `/run/vprouter-v2-test-<nonce>` dir. Recorded 2026-11-27:
-5 scenarios passed; 0 labelled containers and 0 labelled images left; host
-`ip -br link` unchanged (`lo enp3s0 tailscale0 docker0`).
+image by ID and the `/run/vprouter-v2-test-<nonce>` dir. The W5-B run on
+2026-11-27 passed all five scenarios. The test label had zero containers
+and images, its run directory was gone, and the host link list remained
+`lo enp3s0 tailscale0 docker0`.
 
 ## NOT_TESTED
 
-- Lab spine custody entry -> `ActivatedOwner` with a real `RetainedCustody`
-  -> A6 -> `chain.operation()` -> first ladder poll. NOT exercised: the
-  guard-side spine runs live up to the entry (`spine_entry`), and the A1-A6
-  chain with the new inputs runs live in the network `activation_lab` /
-  launch `ladder_lab`. The joint path needs requests G1-G4. A6 journalling is
-  tested with a fake custody, and `RetainedCustody`'s policy binding is
-  unit-tested.
-- `Running` (the real `Ladder`) under the guard, and real `service_parked`.
-  The frozen stubs return `None`/`Ok`, and no `ActivatedOwner` reaches the
-  guard.
+- Full guard handoff from a real completed owner spine, guard A1–A6
+  against the live remote journal, and parked or serving O1–O5. The
+  ladder lab's owner double tests scope socket selection, Bootstrap
+  adoption and Offline readback in disposable namespaces. It supplies
+  no Docker admission or durable move histories.
 - Real enrollment through the product: the reviewed bundle has no
   `worker_enroll` image. The enrollment role itself is lab-tested in
   `enrollment_lab`.

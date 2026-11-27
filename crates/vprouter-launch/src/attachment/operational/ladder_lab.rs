@@ -201,11 +201,14 @@ impl StopTarget for LabPeer {
     fn ask_stop(&self) -> Result<()> {
         pidfd_send_signal(&self.pidfd, Signal::TERM).map_err(|_| Error::PlacementFailed)
     }
-    fn force(mut self) -> Result<()> {
+    fn force(mut self, end: Instant) -> Result<()> {
         // Exactly what `kernel::Child::terminate` does: SIGKILL through the
         // retained pidfd, then a reap bounded by the same three seconds.
         let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
-        if !ready(self.pidfd.as_fd(), REAP_BOUND)? {
+        if !ready(
+            self.pidfd.as_fd(),
+            REAP_BOUND.min(end.saturating_duration_since(Instant::now())),
+        )? {
             return Err(Error::Deadline);
         }
         use std::os::unix::process::ExitStatusExt;
@@ -293,8 +296,12 @@ fn stop_real_peers() -> LabResult<()> {
         let (ignored, caught) =
             await_sigterm_disposition(pid, !want_graceful).map_err(|e| format!("{name}: {e}"))?;
         let started = Instant::now();
-        let reaped = stop_and_reap(peer, grace.bound() - REAP_BOUND)
-            .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
+        let reaped = stop_and_reap(
+            peer,
+            grace.bound() - REAP_BOUND,
+            Instant::now() + grace.bound(),
+        )
+        .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
         let took = started.elapsed();
         let ended = status.get().ok_or(format!("{name}: no reap status"))?;
         if reaped.graceful != want_graceful {
@@ -370,8 +377,12 @@ fn stop_keeps_the_state_directory() -> LabResult<()> {
     ))?;
     await_sigterm_disposition(peer.pid, false).map_err(|e| format!("state peer: {e}"))?;
     let started = Instant::now();
-    let reaped = stop_and_reap(peer, StopVerb::Daemon.bound() - REAP_BOUND)
-        .map_err(|e| format!("state peer: {e}"))?;
+    let reaped = stop_and_reap(
+        peer,
+        StopVerb::Daemon.bound() - REAP_BOUND,
+        Instant::now() + StopVerb::Daemon.bound(),
+    )
+    .map_err(|e| format!("state peer: {e}"))?;
     let took = started.elapsed();
     if !reaped.graceful {
         return Err("the state peer had to be killed; its flush is unproven".into());
@@ -469,10 +480,10 @@ fn stop_budget() -> LabResult<()> {
         return Err(format!("{verbs}s + {container}s exceeds the contract"));
     }
     case(
-        "stop_half_fits_the_heartbeat_contract",
+        "stop_verb_windows_fit_the_heartbeat_contract",
         &format!(
             "withdraw {}s + offline {}s + monitor {}s + daemon {}s = {verbs}s, \
-             container stop {container}s, total {}s <= {}s contract",
+             container stop {container}s, verb windows total {}s <= {}s contract",
             StopVerb::Withdraw.bound().as_secs(),
             StopVerb::Offline.bound().as_secs(),
             StopVerb::Monitor.bound().as_secs(),
@@ -494,12 +505,157 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
     sorted[index]
 }
 
-pub(crate) fn run(tun: TunHook<'_>) -> LabResult<()> {
+/// Fresh sockets prepared by the lab owner inside one disposable namespace.
+pub(crate) struct LabScope {
+    pub(crate) identity: (u64, u64),
+    pub(crate) owner: vprouter_netfilter::Actuator,
+    pub(crate) guard: vprouter_netfilter::Actuator,
+    pub(crate) network: vprouter_network::NativeNetwork,
+}
+pub(crate) type CreateScope =
+    fn(vprouter_network::Plan, vprouter_netfilter::Policy, bool) -> LabResult<LabScope>;
+pub(crate) type ForkGuard = fn(&mut dyn FnMut() -> LabResult<()>) -> LabResult<()>;
+
+fn scope_handoff(create_scope: CreateScope, fork_guard: ForkGuard) -> LabResult<()> {
+    use super::super::super::{guard_lifecycle::GuardCustodyInputs, inventory::Registration};
+    use vprouter_netfilter::{Endpoint, Enforcement, Policy, Scope, Stage};
+    use vprouter_network::Plan;
+
+    let (record, profile): (_, vprouter_core::profile::PublicProfile) = serde_json::from_str(
+        include_str!("../../../../vprouter-network/src/guarded/activation/public_fixture.json"),
+    )
+    .map_err(|error| format!("public fixture: {error}"))?;
+    let record: vprouter_core::allocation::AllocationRecord = record;
+    let exit = record.exits.first().ok_or("scope fixture exit")?;
+    let plan = Plan::from_public(&record, &record.deployment_id, exit, &profile)
+        .map_err(|error| format!("scope plan: {error:?}"))?;
+    let policy = |scope| {
+        Policy::new(
+            &record,
+            &record.deployment_id,
+            exit,
+            Endpoint::new(plan.endpoint()).map_err(|error| format!("endpoint: {error:?}"))?,
+            scope,
+            "vrt-wan0",
+            "wireguard",
+        )
+        .map_err(|error| format!("policy: {error:?}"))
+    };
+    let host_policy = policy(Scope::Host)?;
+    let host_digest = host_policy
+        .initial_digest()
+        .map_err(|error| format!("host policy digest: {error:?}"))?;
+    let [host, transport, data] = [
+        create_scope(plan.clone(), host_policy, true)?,
+        create_scope(plan.clone(), policy(Scope::Transport)?, false)?,
+        create_scope(plan.clone(), policy(Scope::Data)?, false)?,
+    ];
+    let identities = [host.identity, transport.identity, data.identity];
+    let [h, t, d] = identities;
+    let mut original = Enforcement::quarantine(host.owner, transport.owner, data.owner)
+        .map_err(|error| format!("owner quarantine: {error:?}"))?;
+    let _original_registration = Registration::owned(&original.descriptors())
+        .map_err(|error| format!("owner registration: {error:?}"))?;
+    original
+        .bootstrap()
+        .map_err(|error| format!("owner Bootstrap: {error:?}"))?;
+    let mut inputs = Some(
+        GuardCustodyInputs::new(
+            [host.network, transport.network, data.network],
+            [host.guard, transport.guard, data.guard],
+            None,
+        )
+        .map_err(|error| format!("guard inputs: {error:?}"))?,
+    );
+    let mut boundary = Some(
+        inputs
+            .as_ref()
+            .ok_or("inputs")?
+            .lab_scope_boundary()
+            .map_err(|error| format!("boundary: {error:?}"))?,
+    );
+    fork_guard(&mut || {
+        boundary
+            .take()
+            .ok_or("second boundary")?
+            .enter()
+            .map_err(|error| format!("enter custody boundary: {error:?}"))?;
+        let (sockets, operation) = inputs
+            .take()
+            .ok_or("second custody")?
+            .into_guard()
+            .map_err(|error| format!("selected sockets: {error:?}"))?;
+        if operation.is_some() {
+            return Err("lab owner unexpectedly supplied O1 pins".into());
+        }
+        let [host, transport, data] = sockets.actuators;
+        if host.verify_guard_policy([0; 32], None) != Err(vprouter_netfilter::Error::Foreign)
+            || host.verify_guard_policy(host_digest, Some((1, 1)))
+                != Err(vprouter_netfilter::Error::Foreign)
+        {
+            return Err("guard admitted a foreign policy digest or group".into());
+        }
+        host.verify_guard_policy(host_digest, None)
+            .map_err(|error| format!("exact host policy: {error:?}"))?;
+        let mut adopted = Enforcement::adopt_bound(
+            host,
+            transport,
+            data,
+            plan.ownership_alias(),
+            plan.endpoint(),
+            identities,
+        )
+        .map_err(|error| format!("guard adopt: {error:?}"))?;
+        if adopted.offline_until(Instant::now()) != Err(vprouter_netfilter::Error::Deadline) {
+            return Err("expired Offline window admitted".into());
+        }
+        adopted
+            .verify(
+                plan.ownership_alias(),
+                plan.endpoint(),
+                h,
+                t,
+                d,
+                Stage::Bootstrap,
+            )
+            .map_err(|error| format!("expired Offline modified Bootstrap: {error:?}"))?;
+        let end = Instant::now() + StopVerb::Offline.bound();
+        adopted
+            .offline_until(end)
+            .map_err(|error| format!("guard stop Offline: {error:?}"))?;
+        adopted
+            .verify_offline_until(plan.ownership_alias(), plan.endpoint(), identities, end)
+            .map_err(|error| format!("guard stop Offline readback: {error:?}"))?;
+        Ok(())
+    })?;
+    original
+        .verify(
+            plan.ownership_alias(),
+            plan.endpoint(),
+            h,
+            t,
+            d,
+            Stage::Offline,
+        )
+        .map_err(|error| format!("owner readback: {error:?}"))?;
+    case(
+        "owner_double_scope_handoff",
+        "fork selects twelve scope sockets, rejects foreign policy and group, adopts Bootstrap and proves bounded Offline",
+    );
+    Ok(())
+}
+
+pub(crate) fn run(
+    tun: TunHook<'_>,
+    create_scope: CreateScope,
+    fork_guard: ForkGuard,
+) -> LabResult<()> {
     if !rustix::process::geteuid().is_root() {
         return Err("ladder_lab must run as uid 0 inside a disposable user+net namespace".into());
     }
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     println!("ladder_lab: loadavg before {}", load.trim());
+    scope_handoff(create_scope, fork_guard)?;
     let (evidence, pairs) = ladder_chain(tun)?;
     println!("ladder_lab: chain {evidence:?}");
     if pairs.len() != 2 {

@@ -330,6 +330,13 @@ pub(super) struct HostAddedPrimary {
     original: operation::HostLinkedAssembly,
 }
 impl HostAddedPrimary {
+    pub(super) fn inherited_moves(
+        &mut self,
+        creator: u32,
+    ) -> Result<super::operational::InheritedMoves<'_>> {
+        self.original.inherited_moves(creator)
+    }
+
     pub(super) fn bootstrap_previous(
         &mut self,
         scope: super::quarantine::Scope,

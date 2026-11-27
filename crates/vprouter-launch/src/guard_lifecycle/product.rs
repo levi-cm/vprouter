@@ -225,8 +225,10 @@ pub(crate) trait Owner {
     fn launch_spec(&self) -> Result<LaunchSpec>;
     /// `JournalClient::binds`: the spec names this guard's exit and allocation.
     fn binds(&self, spec: &LaunchSpec) -> Result<()>;
-    /// The owner-verified staging evidence for `spec`. No frozen accessor
-    /// exists: the product refuses with `LaunchUnavailable` (WP-P request).
+    /// The owner-verified staging evidence for `spec`: FROZEN
+    /// `GuardOwner::staging` (wave-4 D7). The caller binds it with
+    /// `LaunchSpec::bind_staging`; `LaunchUnavailable` maps to
+    /// `Seam::OwnerCustody`.
     fn staging(&self, spec: &LaunchSpec) -> Result<StagingEvidence>;
     /// `AuditAuthority::Remote(owner.host_audit(spec)?)`.
     fn authority(&self, spec: &LaunchSpec) -> Result<AuditAuthority>;
@@ -238,13 +240,11 @@ impl Owner for GuardOwner {
     fn binds(&self, spec: &LaunchSpec) -> Result<()> {
         self.journal().binds(spec)
     }
-    fn staging(&self, _spec: &LaunchSpec) -> Result<StagingEvidence> {
-        // Requested from WP-P (guard-lifecycle.md "WP-Q requests"): an
-        // accessor returning the evidence the owner's confined inspection
-        // verified for the staged container. `JournalClient::inspect` cannot
-        // stand in for it: before the spine the owner has no inspection
-        // policy, refuses, and the refusal kills the guard link.
-        Err(Error::LaunchUnavailable)
+    fn staging(&self, spec: &LaunchSpec) -> Result<StagingEvidence> {
+        // WP-Q request P1, frozen by the integrator (wave-4 D7). Not
+        // `JournalClient::inspect`: before the spine the owner has no
+        // inspection policy, refuses, and the refusal kills the guard link.
+        GuardOwner::staging(self, spec)
     }
     fn authority(&self, spec: &LaunchSpec) -> Result<AuditAuthority> {
         authority(self, spec)

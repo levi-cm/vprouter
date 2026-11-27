@@ -429,6 +429,19 @@ impl GuardOwner {
         self.journal().binds(&spec)?;
         Ok(spec)
     }
+    /// FROZEN wave-4 contract (integrator, WP-Q request P1, D7): the staging
+    /// evidence the owner's confined inspection verified for the container
+    /// it staged for this lifecycle (start step 6b). The caller
+    /// (`guard_lifecycle::product::Owner::staging`) binds it with
+    /// `LaunchSpec::bind_staging`.
+    ///
+    /// Body: W4-A (the owner-written `runtime::staging::evidence_path`;
+    /// NotFound is `LaunchUnavailable`, never `UnsafeInput`). Until W4-A
+    /// lands it refuses with `LaunchUnavailable`, which the guard reports as
+    /// `Seam::OwnerCustody`.
+    pub fn staging(&self, _spec: &super::LaunchSpec) -> Result<super::StagingEvidence> {
+        Err(Error::LaunchUnavailable)
+    }
     fn from_gate(channel: BorrowedFd<'_>, domains: super::supervision::Domains) -> Result<Self> {
         domains.verify_guard()?;
         let channel =

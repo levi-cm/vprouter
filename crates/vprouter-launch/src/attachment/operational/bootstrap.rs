@@ -589,6 +589,39 @@ impl PendingBootstrap {
 /// (P55 §1.3). They grant no new authority: the completed chain stays inside
 /// this one-pointer owner and is retained with it.
 impl BootstrappedOwner {
+    /// Read-only prefix of the D11 handoff. This reads the frozen staged
+    /// pair and checks namespace pins without re-homing any owner native.
+    pub(in super::super::super) fn verify_inherited_namespaces(
+        &self,
+        spec: &super::super::super::LaunchSpec,
+        staging: &super::super::super::StagingEvidence,
+        domains: &super::super::super::supervision::Domains,
+    ) -> Result<()> {
+        let n = self.native.as_deref().ok_or(Error::Interrupted)?;
+        if n.creator == std::process::id()
+            || n.failure.is_some()
+            || !matches!(n.step, Step::Complete)
+            || n.completed.len() != 3
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        spec.bind_staging(staging)?;
+        let bytes = |spec: &super::super::super::LaunchSpec,
+                     staging: &super::super::super::StagingEvidence| {
+            serde_json::to_vec(&(spec, staging)).map_err(|_| Error::InvalidSpec)
+        };
+        if bytes(spec, staging)? != bytes(&n.query.spec, &n.query.staging)? {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.binding
+            .verify_inherited_namespaces(n.creator, domains, spec)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { native: None }
+    }
+
     fn native(&self) -> Result<&Native> {
         let n = self.native.as_deref().ok_or(Error::Interrupted)?;
         if n.creator != std::process::id() {

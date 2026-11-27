@@ -1120,21 +1120,29 @@ fn product_staging_and_custody_steps_block_on_their_own_seams() {
         Err(StepError::Failed(_))
     ));
 
-    // The product chain (W4-C `ProductChain`): Bootstrap re-reads the
-    // protected CONFIG itself (absent here: `configured` feeds only the
-    // Product's read), Activation is blocked on custody, and its stop half
-    // holds nothing. Its spine refusals are in `chain.rs`/`spine.rs`.
+    // The staged pair reaches D11 Bootstrap, with no inherited custody.
     let owner = FakeOwner::default();
     let loaded = product::Loaded::default();
     let (bytes, deployment) = spec_config(None);
-    let mut p = product::Product::new(&owner, &loaded, deployment, "one")
-        .configured(bytes)
-        .stopping_with(fake_docker_stop);
+    let (spec, _) = spec_and_staging();
+    let domains = super::super::supervision::Domains::new(&spec, &"1".repeat(64)).unwrap();
+    let start = super::GuardStart::new(deployment);
+    let mut p = product::Product::with(
+        &owner,
+        &loaded,
+        deployment,
+        "one",
+        product::CONFIG.into(),
+        Box::new(super::chain::ProductChain::new(start, &domains)),
+        product::start_reviewed,
+    )
+    .configured(bytes)
+    .stopping_with(fake_docker_stop);
     assert_eq!(p.step(GuardStep::Container), Ok(Advance::Done));
     assert_eq!(p.step(GuardStep::Staging), Ok(Advance::Done));
     assert_eq!(
         p.step(GuardStep::Bootstrap),
-        unavailable(Seam::Configuration)
+        unavailable(Seam::OwnerCustody)
     );
     assert_eq!(p.step(GuardStep::Activation), unavailable(Seam::Custody));
     assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Custody));

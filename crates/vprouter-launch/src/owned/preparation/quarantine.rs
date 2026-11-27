@@ -18,6 +18,56 @@ pub(crate) struct Binding {
     domains: Domains,
 }
 impl Binding {
+    /// Compare the carried original namespace pins to the fork-time journal
+    /// snapshot. Only read-only custody checks may use this snapshot.
+    pub(crate) fn verify_inherited_namespaces(
+        &self,
+        creator: u32,
+        guard: &Domains,
+        spec: &LaunchSpec,
+    ) -> Result<()> {
+        verify_inherited_domains(&self.domains, guard)?;
+        let journal = self
+            .public
+            .shared
+            .journal
+            .try_borrow()
+            .map_err(|_| Error::LockBusy)?;
+        let record = &journal.record;
+        if creator == std::process::id()
+            || creator != self.public.creator
+            || creator != journal.owner_pid
+            || record.owner_epoch.as_ref() != Some(&self.public.owner)
+            || record.primary_exit_id != self.public.member
+            || spec.exit.exit_id != self.public.member
+            || !same_allocation(&record.allocation, &spec.allocation)?
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        let entry = record
+            .entries
+            .iter()
+            .find(|e| e.exit_id == self.public.member)
+            .ok_or(Error::OwnershipMismatch)?;
+        if entry.terminal.is_some()
+            || entry
+                .preparation
+                .as_ref()
+                .is_none_or(|p| p.bootstrap.len() != 3 || p.activation.is_some())
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        let transport = self.transport.request();
+        let data = self.data().request();
+        verify_inherited_namespace(record.owner_network, self.host, self.host_pin.as_fd())?;
+        verify_inherited_namespace(
+            entry.transport,
+            transport.source_identity(),
+            transport.source(),
+        )?;
+        verify_inherited_namespace(entry.data, data.source_identity(), data.source())
+    }
+
     pub(super) fn verify_owner_origin(
         &self,
         shared: &Rc<SharedJournal>,
@@ -154,6 +204,73 @@ impl Binding {
     }
     pub(crate) fn transport(&self) -> &Rc<kernel::fresh_transport_mount::Mounted> {
         &self.transport
+    }
+}
+
+fn verify_inherited_domains(original: &Domains, guard: &Domains) -> Result<()> {
+    if original.deployment() != guard.deployment()
+        || original.exit_id() != guard.exit_id()
+        || original.allocation() != guard.allocation()
+        || original.lifecycle() != guard.lifecycle()
+    {
+        return Err(Error::OwnershipMismatch);
+    }
+    Ok(())
+}
+
+fn verify_inherited_namespace(
+    journal: Option<Identity>,
+    original: Identity,
+    inherited: BorrowedFd<'_>,
+) -> Result<()> {
+    if journal != Some(original) || Identity::network(inherited)? != original {
+        return Err(Error::NamespaceMismatch);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod inherited_tests {
+    use super::*;
+
+    #[test]
+    fn inherited_domains_refuse_another_member_or_lifecycle() {
+        let configuration = super::super::super::super::runtime::status::tests::config()
+            .validate_structure()
+            .unwrap();
+        let allocation = AllocationRecord::from_structure(&configuration, 1).unwrap();
+        let lifecycle = "1".repeat(64);
+        let original = Domains::from_record(&allocation, "a", &lifecycle).unwrap();
+        let foreign = Domains::from_record(&allocation, "b", &lifecycle).unwrap();
+        let stale = Domains::from_record(&allocation, "a", &"2".repeat(64)).unwrap();
+        assert_eq!(verify_inherited_domains(&original, &original), Ok(()));
+        assert_eq!(
+            verify_inherited_domains(&original, &foreign),
+            Err(Error::OwnershipMismatch)
+        );
+        assert_eq!(
+            verify_inherited_domains(&original, &stale),
+            Err(Error::OwnershipMismatch)
+        );
+    }
+
+    #[test]
+    fn inherited_namespace_refuses_a_swapped_descriptor_or_missing_identity() {
+        let net = std::fs::File::open("/proc/self/ns/net").unwrap();
+        let other = std::fs::File::open("/proc/self/ns/mnt").unwrap();
+        let identity = Identity::network(&net).unwrap();
+        assert_eq!(
+            verify_inherited_namespace(Some(identity), identity, net.as_fd()),
+            Ok(())
+        );
+        assert_eq!(
+            verify_inherited_namespace(Some(identity), identity, other.as_fd()),
+            Err(Error::NamespaceMismatch)
+        );
+        assert_eq!(
+            verify_inherited_namespace(None, identity, net.as_fd()),
+            Err(Error::NamespaceMismatch)
+        );
     }
 }
 

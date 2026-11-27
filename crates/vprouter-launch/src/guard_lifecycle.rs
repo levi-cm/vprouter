@@ -18,7 +18,6 @@ pub(crate) mod engine;
 #[cfg(test)]
 pub(crate) mod lab;
 pub(crate) mod product;
-pub(crate) mod spine;
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +63,6 @@ impl GuardStart {
 /// (W5-A) only calls [`InheritedCustody::new`]. Dropping it unrebound retains
 /// every resource (`BootstrappedOwner`'s own `Drop`), it never deletes one.
 pub(crate) struct InheritedCustody {
-    #[allow(dead_code)] // W5-B: consumed by the guard-side rebind.
     owner: super::attachment::operational::bootstrap::BootstrappedOwner,
 }
 impl InheritedCustody {
@@ -100,16 +98,9 @@ impl engine::Clock for BootClock {
 /// A BLOCKED step parks the guard (heartbeat and requests still serviced)
 /// until `Stop`, or until `Enroll` resolves an `enrollment_required` park.
 pub(crate) fn run(owner: &GuardOwner, link: &dyn OwnerLink, start: GuardStart) -> Result<()> {
-    // D12: until W5-B lands the rebind, any inherited custody is held unused
-    // for the whole lifecycle and retained on drop; `ProductChain` still ends
-    // `Unavailable(OwnerCustody)`.
-    let GuardStart {
-        deployment,
-        custody: _held,
-    } = start;
     // Loaded once per lifecycle and lent to every continuation the driver
     // starts; it outlives the driver, so no handle borrows the driver itself.
     let loaded = product::Loaded::default();
-    let mut driver = product::Product::new(owner, &loaded, deployment, owner.domains().exit_id());
+    let mut driver = product::Product::new(owner, &loaded, start);
     engine::Engine::new(link, owner, &BootClock).run(&mut driver)
 }

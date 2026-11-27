@@ -18,10 +18,8 @@
 //!   (`vprouter_linux::docker` marks ingress), after which no confined role
 //!   can be forked: they are the owner's confined inspection's job.
 //! * **Bootstrap / Activation**: the custody chain, through a [`Chain`]. The
-//!   product chain is `chain::ProductChain` (W4-C): Bootstrap runs the
-//!   guard-side spine and holds the store lock, then is BLOCKED on the owner
-//!   inputs guard-lifecycle.md lists ("W4-C requests"). [`OwnerChain`] stays
-//!   for the unit tests and the lab.
+//!   product chain is `chain::ProductChain`: Bootstrap takes the D11
+//!   handoff. [`OwnerChain`] stays for the unit tests and the lab.
 //! * **Operation**: [`Chain::operation`] builds the `OperationalBundle` with
 //!   `authority = AuditAuthority::Remote(owner.host_audit(spec)?)` and returns
 //!   the O-ladder as a [`Ladder`]; each tick polls it. While it is parked at
@@ -289,7 +287,7 @@ pub(crate) fn reviewed_enroll_image(
 /// poll) and owns the continuation handles it creates; their `Drop`s retain
 /// custody.
 pub(crate) trait Chain<'g> {
-    /// Bootstrap: spine entry → `PendingBootstrap` → `BootstrappedOwner`.
+    /// Bootstrap: verify and rebind the owner's completed custody.
     fn bootstrap(&mut self, spec: &'g LaunchSpec, staging: &StagingEvidence) -> Step<Advance>;
     /// Activation: `PendingActivation::new(slot, RetainedCustody)` polled
     /// through A6 (the fresh three-scope Bootstrap, under the journal cap).
@@ -347,15 +345,7 @@ pub(crate) fn start_reviewed<'g>(
     Ok(Box::new(start_enrollment(key, exit, context)?))
 }
 
-/// The WP-Q custody chain, kept for the unit tests and the lab (the product
-/// uses `chain::ProductChain`). Bootstrap and Activation cannot be built from
-/// the frozen guard inputs (`GuardOwner::{launch_spec, journal, host_audit,
-/// domains}` + inherited `GuardInputs`): the spine entry
-/// (`PendingValidation::initial`) needs the owner's `AllocationStore` lock,
-/// `Rc<OwnerDomain>`, validated protected profiles and an owner-host journal
-/// origin, and `RetainedCustody::new` needs the verified moves, an
-/// `Enforcement` and a `HostAuthority` the spine does not retain. Each
-/// refusal names its seam; guard-lifecycle.md lists the exact requests.
+/// A missing-custody chain for the unit tests and the lab.
 pub(crate) struct OwnerChain;
 impl<'g> Chain<'g> for OwnerChain {
     fn bootstrap(&mut self, _spec: &'g LaunchSpec, _staging: &StagingEvidence) -> Step<Advance> {
@@ -522,24 +512,14 @@ pub(crate) struct Product<'g> {
     stopper: fn(&ContainerId) -> Step<()>,
 }
 impl<'g> Product<'g> {
-    pub(crate) fn new(
-        owner: &'g dyn Owner,
-        loaded: &'g Loaded,
-        deployment: [u8; 32],
-        exit_id: &str,
-    ) -> Self {
+    pub(crate) fn new(owner: &'g GuardOwner, loaded: &'g Loaded, start: super::GuardStart) -> Self {
         Self::with(
             owner,
             loaded,
-            deployment,
-            exit_id,
+            *start.deployment(),
+            owner.domains().exit_id(),
             PathBuf::from(CONFIG),
-            Box::new(super::chain::ProductChain::new(
-                owner,
-                deployment,
-                exit_id,
-                PathBuf::from(CONFIG),
-            )),
+            Box::new(super::chain::ProductChain::new(start, owner.domains())),
             start_reviewed,
         )
     }

@@ -6,10 +6,10 @@
 
 | Step | What | Where | Product state |
 | --- | --- | --- | --- |
-| A1 | journal `ActivationIntent{lifecycle, namespace identities, link indices}` (durable before any change) | `owned/preparation/activation.rs` | wired to the journal service |
+| A1 | journal `ActivationIntent{lifecycle, namespace identities, link indices}` (durable before any change) | `owned/preparation/activation.rs` | wired to the owner-local preparation service |
 | A2 | three-scope Offline + readback | `kernel/activation.rs::enter_offline` over `Parts::offline` | real: `restore_offline` then `verify_offline(Baseline)`; product witness is `vprouter_network::EnforcementOffline` |
 | A3 | read-only forwarding/IPv6 admission | `kernel/activation.rs::admit_forwarding` | real: host `ip_forward == 1`, DATA `ip_forward == 1`, DATA IPv6 disabled; never writes a sysctl |
-| A4 | `NativeNetwork::activate_bound` over chain receipts | `kernel/activation.rs::bind_links` | real: receipts must equal the journalled A1 identities, else `Refused` |
+| A4 | `NativeNetwork::activate_bound` over chain receipts | `kernel/activation.rs::bind_links` | real: the A1 reply must match the chain namespace and link identities before A2 |
 | A5 | secret-free public audit | `kernel/activation.rs::audit_public` | real: `ObservedData` (adopted on first audit) + `BoundLinks::audit_public`, `pristine()` asserted before and after |
 | A6 | fresh three-scope Bootstrap, then journal `ActivationResult` | `Custody::fresh_bootstrap` -> `Outcome::fresh` | wired (WP-M): `RetainedCustody` installs and reads back Bootstrap; the three `FreshScope{policy, completed_at}` are journalled inside `ActivationResult` (the `bootstrap` cap stays 3) |
 
@@ -18,9 +18,8 @@ The producers borrow everything through `Custody::parts()`
 (`BoundReceipts::from_moves`), the three scope networks, DATA's namespace fd,
 the Offline witness and the `HostAuthority`. `RetainedCustody`
 (`attachment/operational/custody.rs`, WP-M) is the owning implementation; its
-witness `OwnedOffline` is `EnforcementOffline`'s identical check over an owned
-`Enforcement` (see `guard-lifecycle.md`). The guard does not yet receive a
-chain, so the product reports `Blocked{Activation, activation_pending}`.
+witness `OwnedOffline` performs the same check over an owned `Enforcement`.
+The product guard parks at Bootstrap while the D11 rebind is incomplete.
 
 ## Invariants
 
@@ -67,42 +66,26 @@ chain, so the product reports `Blocked{Activation, activation_pending}`.
   netfilter readbacks), `a5_public_audit` (2 bounded samples),
   `a5_drift_detected`, `a6_bootstrap`, `cleanup`.
 
-## Guard seam (WP-Q, W4-C)
+## Guard seam (D11)
 
-The product guard reaches activation through `Chain::activation`. The product
-chain is now `guard_lifecycle::chain::ProductChain` (W4-C;
-guard-lifecycle.md, "The product chain").
+The owner runs the preparation spine and keeps the journal writer. The
+guard takes the completed custody, matches the staged pair and verifies
+the inherited namespace identities against the fork-time journal snapshot.
+The remaining transfer requires guard-local DOWN receipts, verified
+actuators and member admission before A2. The native receipts still bind
+the owner PID and the original role deadlines. See G2–G3 in
+`guard-lifecycle.md`.
 
-Its Bootstrap runs the guard-side spine and stops at the custody entry with
-the store lock held, `Blocked{Bootstrap, guard_unavailable}`. Activation
-therefore still answers `Unavailable(Custody)`, which reports as
-`Blocked{Activation, activation_pending}`, because no `BootstrappedOwner`
-reaches the guard.
-
-The three `RetainedCustody::new` inputs that were missing now exist. None has
-a product caller yet:
-
-- `Verified::take_move` on `kernel::host_link` and `kernel::wireguard_role`
-  hands over the `VerifiedVethHostMove` / `VerifiedWireguardMove` exactly once,
-  after acknowledgement. Both moves still retain the resource on their own
-  `Drop`. The Verified records are held in `attachment/host_addition` and
-  `attachment/movement`, which W4-C does not own (request G2).
-- `vprouter_netfilter::Enforcement::adopt` (netfilter.md, "Restart and
-  adoption").
-- `HostAuthority::admit_member` (network.md, "Guard custody inputs").
-
-The network `activation_lab` drives A1-A6 with `admit_member` and adopts the
-Bootstrap stage afterwards. When the spine entry (request G1) and the move
-handover (G2/G3) land, `Chain::activation` builds
-`PendingActivation::new(slot, RetainedCustody)` and polls it to A6.
+The guard's eventual A1 and A6 journal calls use the four frozen
+`JournalClient` methods. The owner-local activation driver continues using
+the preparation server. A1 refuses a reply with different namespace or
+link identities before A2. A failed or unavailable re-audit restores
+Offline and latches the activation handle.
 
 ## NOT_TESTED
 
-- `RetainedCustody` against a live chain. It exists (WP-M), and its three
-  inputs now have constructors (W4-C), but no product path hands them to the
-  guard (requests G1-G3 in guard-lifecycle.md), so the launch producers have
-  never run against a live chain. The lab drives the
-  same network calls directly.
+- A complete guard rebind, guard activation against a live preparation
+  writer and `RetainedCustody` constructed from the inherited spine.
 - The launch `admit_forwarding` producer in a live namespace. Its verdict
   mapping is unit-tested; the lab's A3 is an equivalent read-only procfs
   readback in the network crate (refused at 0, admitted at 1).
@@ -113,8 +96,6 @@ handover (G2/G3) land, `Chain::activation` builds
 - A dedicated netfilter Offline job (`netfilter_role` `Pending::Offline`).
   Deliberately not introduced: `OwnedOffline` re-installs and reads back
   through `Enforcement` directly, as `EnforcementOffline` does.
-- `start/poll_activation_{intent,result}` against a live journal writer. Only
-  the history schema and validation are unit-tested.
 - A veth born in TRANSPORT. The tests create it in HOST via
   `create_veth_pair_down`. WireGuard is created in TRANSPORT and moved to DATA,
   as in the chain.

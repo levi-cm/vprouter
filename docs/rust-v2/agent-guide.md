@@ -223,10 +223,36 @@ systemd gets one template unit:
 /etc/systemd/system/vprouter-v2-owner@.service    0644 root:root
 ```
 
+plus the directory its stdio goes to:
+
+```text
+/var/log/vprouter-v2-<d>/                         0700 root:root
+```
+
 It carries no `[Install]` section, so `systemctl enable` has nothing to link and
-nothing starts at boot. The instance is the digest, so the owner's control group
-is `/system.slice/vprouter-v2-owner@<d>.service` — exactly what
-`verify_owner_service` demands, and why the unit sets no `Slice=`. The unit also
+nothing starts at boot. The instance is the digest, and the owner's control group
+must be `/system.slice/vprouter-v2-owner@<d>.service` exactly — what
+`verify_owner_service` demands. Two directives are load-bearing for that, both
+measured on live R2 (Debian 13 trixie, systemd 257.13-1~deb13u1, kernel
+6.12.113+deb13-cloud-amd64):
+
+- **`Slice=system.slice`.** systemd derives a template instance's default slice
+  from the template prefix, not from `system.slice`. With no `Slice=` line the
+  owner landed in `/system.slice/system-vprouter\x2dv2\x2downer.slice/<unit>`
+  and exited 1 at `detect: UnsupportedPlatform` before publishing anything.
+- **`StandardOutput=`/`StandardError=append:/var/log/vprouter-v2-<d>/owner.log`.**
+  `inventory::verify` (`crates/vprouter-launch/src/inventory.rs:610-622`) refuses
+  any descriptor ≤ 2 whose mode is `S_IFSOCK` (`rejected_stdio_fd`), and
+  `systemd::manager` (`supervision/systemd.rs:247-249`) runs that check before
+  its first D-Bus call. systemd's default `journal` stdio is a journald AF_UNIX
+  socket on fd 2 (measured: `/proc/self/fd/2=socket`), so the owner exited 1 at
+  `detect: DescriptorPolicy`. `append:` gives a regular file, which is admitted.
+  `LogsDirectory=` is deliberately not used to create that directory: an exec
+  directory may be backed by a mount namespace, and `Domains::verify_owner`
+  compares the owner's mnt/net/user/pid namespace identity against PID 1. The
+  directory is an ownership-manifest entry instead, exactly as on the runit side.
+
+The unit also
 sets no `NoNewPrivileges=`, no empty `CapabilityBoundingSet=`, no seccomp-implying
 directive and no `ProtectSystem=`/`ProtectHome=`/`PrivateTmp=`/`UMask=`: the
 owner's `HostRole::Setup` credentials require `NoNewPrivs: 0`, `Seccomp: 0`, one
@@ -260,7 +286,7 @@ link alone starts nothing.
 | restart | `Restart=on-failure`, `RestartSec=5` | runsv re-runs `run`; `finish` sleeps 5 s after a nonzero exit |
 | stop | `systemctl stop …`, SIGTERM then `TimeoutStopSec=30` then SIGKILL | `sv down vprouter-v2-owner-<d>` |
 | stop verification | `ExecStopPost=vprouter-owner finish --manager systemd --deployment %i` | `./finish` → `vprouter-owner finish --manager runit --deployment <d> "$1" "$2"` |
-| logs | journald, `journalctl -u vprouter-v2-owner@<d>` | `svlogd -tt`, so `/var/log/vprouter-v2-<d>/current` plus its rotated `@…` files |
+| logs | `/var/log/vprouter-v2-<d>/owner.log` (`append:`; **not** journald — see the stdio rule above). `journalctl -u vprouter-v2-owner@<d>` still carries systemd's own messages about the unit | `svlogd -tt`, so `/var/log/vprouter-v2-<d>/current` plus its rotated `@…` files |
 
 runsv calls `./finish` with exactly two arguments, the exit code (or `-1`) and
 the wait-status low byte; `parse_finish_args` refuses any other arity. Stopping

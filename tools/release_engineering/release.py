@@ -105,6 +105,7 @@ def services(manager, deployment, release):
     require(manager in ('systemd', 'runit'))
     d = owner_digest(deployment)
     owner = '/opt/vprouter/releases/' + release + '/vprouter-owner'
+    log = '/var/log/vprouter-v2-' + d
     files = []
 
     def add(path, content='', mode=0o644, kind='file'):
@@ -147,6 +148,27 @@ def services(manager, deployment, release):
         # `KillSignal=SIGKILL` belongs to the transient role scopes
         # (P55 §3.3, docs/rust-v2/plans/runtime-plan-opus55.md:172-173,210),
         # not to the owner unit.
+        #
+        # Stdio goes to a file, not to the journal, and that is a product
+        # requirement rather than a preference: `inventory::verify`
+        # (crates/vprouter-launch/src/inventory.rs:610-622) refuses any
+        # descriptor <= 2 whose mode is `S_IFSOCK` (`rejected_stdio_fd`), and
+        # `systemd::manager` (supervision/systemd.rs:247-249) runs that check
+        # before its first D-Bus call, i.e. on the `verify_owner_service` leg
+        # of `Domains::verify_owner`. systemd's default `StandardError=journal`
+        # hands the service a journald AF_UNIX socket on fd 2: measured inside
+        # live R2 (Debian 13, systemd 257), `journal` stdio gave
+        # `/proc/self/fd/2=socket` and the owner exited 1 at
+        # `detect: DescriptorPolicy` before publishing anything, while
+        # `append:` gave a regular file (WP-T). `append:` also keeps the
+        # diagnostics readable, which `journal` would otherwise have provided.
+        #
+        # `LogsDirectory=` is deliberately NOT used to create that directory:
+        # systemd may back an exec directory with a mount namespace, and
+        # `Domains::verify_owner` (supervision.rs:500-515) compares the owner's
+        # mnt/net/user/pid namespace identity against PID 1 and refuses a
+        # mismatch. The directory is a manifest entry instead, exactly as on
+        # the runit side.
         unit = ('# vprouter v2 deployment owner. UNRELEASED: native readiness and\n'
                 '# watchdog acceptance is still OPEN. This deployment instantiates\n'
                 '# vprouter-v2-owner@' + d + '.service.\n'
@@ -161,7 +183,9 @@ def services(manager, deployment, release):
                 'TimeoutStartSec=' + str(OWNER_START_TIMEOUT_SECONDS) +
                 '\nTimeoutStopSec=' + str(OWNER_STOP_TIMEOUT_SECONDS) +
                 '\nKillMode=control-group\n'
-                'CPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n')
+                'CPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n'
+                'StandardOutput=append:' + log + '/owner.log\n'
+                'StandardError=append:' + log + '/owner.log\n')
         # Bounded startup and shutdown, and no `[Install]`: `systemctl enable`
         # must have nothing to link (P55 §3.4, and the docstring above).
         require(all(type(n) is int and 1 <= n <= 900 for n in
@@ -170,14 +194,17 @@ def services(manager, deployment, release):
         require('[Install]' not in unit, 'owner unit must not be enableable')
         require('\nSlice=system.slice\n' in unit,
                 'owner unit must pin the slice the product verifies')
+        require('\nStandardOutput=append:' in unit and '\nStandardError=append:' in unit,
+                'owner stdio must be files: a socket on fd <= 2 is refused')
+        require('journal' not in unit, 'owner stdio must not be a journald socket')
         add('/etc/systemd/system/vprouter-v2-owner@.service', unit)
+        add(log, mode=0o700, kind='directory')
     else:
         # `RunitPaths::product` (crates/vprouter-launch/src/supervision/runit.rs:61-65)
         # fixes the service directory, the run directory and the cgroup subtree
         # for this digest; the owner refuses a parent runsv that supervises any
         # other directory, so this name is load-bearing.
         service = '/etc/sv/vprouter-v2-owner-' + d
-        log = '/var/log/vprouter-v2-' + d
         add(service, mode=0o755, kind='directory')
         # Without `down`, runsv starts the service the moment the directory is
         # linked into /var/service.

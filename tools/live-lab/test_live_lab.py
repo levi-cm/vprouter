@@ -1725,6 +1725,16 @@ class DeployCollectionTests(unittest.TestCase):
         self.assertIn("systemctl status",
                       ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1"))
 
+    def test_the_collector_reads_the_owner_log_the_unit_writes(self):
+        # The systemd owner unit sends stdio to
+        # /var/log/vprouter-v2-<d>/owner.log, not to the journal, because
+        # `inventory::verify` refuses a socket on fd <= 2
+        # (crates/vprouter-launch/src/inventory.rs:610-622). Without this
+        # section a systemd run would collect no owner diagnostics at all.
+        script = ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1")
+        self.assertIn(f"/var/log/vprouter-v2-{DEPLOY_DIGEST}/owner.log", script)
+        self.assertIn("owner-log", script)
+
     def test_the_collector_only_reads(self):
         for manager in ("runit", "systemd"):
             script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")

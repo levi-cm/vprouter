@@ -708,6 +708,11 @@ def collect_script(manager, digest, release_name):
                                    "-p WatchdogUSec -p ControlGroup -p TimeoutStartUSec "
                                    f"{shlex.quote(unit)} 2>&1"),
             ("manager-log", f"journalctl --no-pager -n 60 -u {shlex.quote(unit)} 2>&1"),
+            # The unit sends stdio to a file, not to the journal, because
+            # `inventory::verify` refuses a socket on fd <= 2
+            # (crates/vprouter-launch/src/inventory.rs:610-622), so the
+            # owner's own diagnostics are here rather than in journalctl.
+            ("owner-log", f"tail -n 60 /var/log/vprouter-v2-{digest}/owner.log 2>&1"),
             # WP-O request 4's observable consequence: no enable symlink for
             # the retired v1 unit, and the v2 template is not enableable.
             ("v1-enable-links", "ls -1 /etc/systemd/system/multi-user.target.wants 2>&1; "

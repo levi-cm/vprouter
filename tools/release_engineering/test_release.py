@@ -45,7 +45,9 @@ GOLDEN_UNIT = (
     'KillMode=control-group\n'
     'CPUAccounting=yes\n'
     'MemoryAccounting=yes\n'
-    'TasksAccounting=yes\n')
+    'TasksAccounting=yes\n'
+    'StandardOutput=append:/var/log/vprouter-v2-' + DIGEST + '/owner.log\n'
+    'StandardError=append:/var/log/vprouter-v2-' + DIGEST + '/owner.log\n')
 # Golden runit service directory /etc/sv/vprouter-v2-owner-<digest>/.
 SV = '/etc/sv/vprouter-v2-owner-' + DIGEST
 LOG = '/var/log/vprouter-v2-' + DIGEST
@@ -95,10 +97,16 @@ class Services(unittest.TestCase):
 
     def test_systemd_generates_exactly_the_golden_owner_template(self):
         files = self.generated('systemd')
-        self.assertEqual(list(files), ['/etc/systemd/system/vprouter-v2-owner@.service'])
+        self.assertEqual(sorted(files), ['/etc/systemd/system/vprouter-v2-owner@.service',
+                                         LOG])
         unit = files['/etc/systemd/system/vprouter-v2-owner@.service']
         self.assertEqual((unit['kind'], unit['mode']), ('file', 0o644))
         self.assertEqual(unit['content'], GOLDEN_UNIT)
+        # The stdio target directory is a manifest entry, created by the
+        # installer, because `LogsDirectory=` may be backed by a mount
+        # namespace and `Domains::verify_owner` compares namespace identity
+        # against PID 1. Same path and mode as the runit log directory.
+        self.assertEqual((files[LOG]['kind'], files[LOG]['mode']), ('directory', 0o700))
 
     def test_systemd_owner_unit_cannot_activate_itself_or_contradict_setup_credentials(self):
         text = self.generated('systemd')['/etc/systemd/system/vprouter-v2-owner@.service']['content']
@@ -150,6 +158,18 @@ class Services(unittest.TestCase):
         # `Domains::verify_owner` refuses it as UnsupportedPlatform (measured
         # on Debian 13 / systemd 257, live R2).
         self.assertIn('\nSlice=system.slice\n', text)
+        # Stdio must be a file, not the journal: `inventory::verify`
+        # (crates/vprouter-launch/src/inventory.rs:610-622) refuses any
+        # descriptor <= 2 whose mode is S_IFSOCK, and `systemd::manager`
+        # (supervision/systemd.rs:247-249) runs that check before its first
+        # D-Bus call. Measured on live R2: the default `StandardError=journal`
+        # gave `/proc/self/fd/2=socket` and the owner exited 1 at
+        # `detect: DescriptorPolicy` before it published anything.
+        self.assertIn('\nStandardOutput=append:' + LOG + '/owner.log\n', text)
+        self.assertIn('\nStandardError=append:' + LOG + '/owner.log\n', text)
+        for absent in ('journal', 'StandardInput=', 'LogsDirectory=', 'syslog', 'kmsg'):
+            with self.subTest(absent=absent):
+                self.assertNotIn(absent, text)
 
     def test_runit_generates_exactly_the_golden_owner_service_directory(self):
         files = self.generated('runit')

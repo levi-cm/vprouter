@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import lab  # noqa: E402
 import ll_common  # noqa: E402
+import ll_deploy  # noqa: E402
 import ll_faults  # noqa: E402
 import ll_guard  # noqa: E402
 import ll_images  # noqa: E402
@@ -825,3 +826,651 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ deploy
+
+
+DEPLOY_DIGEST = ll_deploy.deployment_digest()
+PINNED_IMAGE = "vprouter-gateway-lab@sha256:" + "ab" * 32
+
+
+def _elf(size: int = 4096) -> bytes:
+    """A static ET_EXEC x86-64 image that passes release.static_elf/role_image.
+
+    The deploy path hashes whatever the bundle holds, so the fixture only has
+    to be a plausible file; `release.static_elf` is exercised by the release
+    suite, not re-tested here.
+    """
+    return b"\x7fELF" + b"\x00" * (size - 4)
+
+
+def _status_document(phase: str, reason, invocation: str, written_at: float,
+                     supervised: bool = False, manager: str = "runit") -> dict:
+    return {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": invocation,
+            "boot_id": "b" * 32, "manager": manager, "written_at": written_at,
+            "expires_at": written_at + 90, "boot_seconds": 12, "phase": phase,
+            "reason": reason, "supervised": supervised, "exits": []}
+
+
+def _transcript(samples: list, t0: float = 1000.0, views: list = ()) -> str:
+    lines = [f"T0 {t0:.3f}"]
+    for at, document in samples:
+        body = "-" if document is None else json.dumps(document)
+        lines.append(f"S {t0 + at:.3f} {body}")
+    for at, text in views:
+        lines.append(f"M {t0 + at:.3f} {text}")
+    lines.append(f"END {t0 + 100:.3f}")
+    return "\n".join(lines) + "\n"
+
+
+#: One owner lifecycle as today's product actually behaves on runit: a settled
+#: admission that is `blocked` on the unlanded host-quarantine seam, re-published
+#: every 15 s, then exit 1 at READINESS_BOUND and a runsv restart.
+BLOCKED_RUN = _transcript(
+    [(0.1, None), (0.4, None),
+     (1.0, _status_document("starting", None, "inv-1", 1001.0)),
+     (2.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1002.0)),
+     (17.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1017.0)),
+     (32.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1032.0)),
+     (47.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1047.0)),
+     (62.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1062.0)),
+     (70.0, _status_document("starting", None, "inv-2", 1070.0)),
+     (72.0, _status_document("blocked", "host_quarantine_unavailable", "inv-2", 1072.0))],
+    views=[(2.0, "run: vprouter-v2-owner: (pid 900) 2s")])
+
+
+class FakeGuest:
+    """A guest that answers the deploy scripts. Records every script it ran."""
+
+    def __init__(self, manager: str = "runit", release_name: str = "lab-1",
+                 transcript: str = BLOCKED_RUN):
+        self.manager, self.release_name = manager, release_name
+        self.transcript = transcript
+        self.scripts, self.commands, self.put = {}, [], []
+        self.hashes = {name: hashlib.sha256(_elf()).hexdigest() for name in ll_deploy.release.BINARIES}
+        self.config_sha256 = None
+        self.install_complete = True
+
+    # -- the GuestShell interface ------------------------------------------
+    def sh(self, command, timeout=120.0):
+        self.commands.append(command)
+        if "uname" in command:
+            return 0, ("Linux 6.12.0 x86_64\nVoid Linux\n0.1 0.1 0.1 1/200 900\n2\n"
+                       "cgroup2fs\n29.8.1\niptables v1.8.11 (nf_tables)\nnftables v1.1.1\n0\n"), ""
+        if "docker load" in command:
+            return 0, ("Loaded image: vprouter-gateway-lab:wpt\nsha256:" + "ab" * 32
+                       + " linux/amd64 " + "c" * 64 + "\n"), ""
+        return 0, "", ""
+
+    def script(self, body, name, timeout=300.0):
+        self.scripts[name] = body
+        if name == "install":
+            return (0, "install-complete\n", "") if self.install_complete else (2, "", "boom")
+        if name == "verify":
+            return 0, self._listing(), ""
+        if name == "start-observe":
+            return 0, self.transcript, ""
+        if name == "collect":
+            return 0, self._collected(), ""
+        if name == "crash":
+            return 0, ("before_pid=900\nbefore_invocation=inv-1\nkilled_at=1100.0\n"
+                       "restarted_at=1106.2\nafter_pid=931\nafter_invocation=inv-2\n"), ""
+        if name == "stop":
+            return 0, ("stop_begin=1200.0\nstop_code=0\nstop_end=1201.4\nafter=down\n"
+                       "status_after=none\ncheck_code=0\ncheck_out=\n"
+                       "finish_code=1\nfinish_out=vprouter-owner: stop verifier unavailable\n"
+                       "status_final=none\n"), ""
+        if name == "cleanup":
+            return 0, "cleanup-complete\n", ""
+        raise AssertionError(f"unexpected script {name}")
+
+    def put_file(self, source, dest, timeout=600.0):
+        self.put.append((pathlib.Path(source).name, dest))
+
+    # -- fixtures ----------------------------------------------------------
+    def _listing(self) -> str:
+        manifest = ll_deploy.install_plan(self.manager, self.release_name, self.hashes)
+        lines = []
+        for entry in manifest["files"]:
+            if entry["kind"] == "directory":
+                lines.append(f"{entry['path']} {entry['mode']:o} root:root dir -")
+            else:
+                lines.append(f"{entry['path']} {entry['mode']:o} root:root file {entry['sha256']}")
+        lines.append(f"{ll_deploy.CONFIG_PATH} 644 root:root file {self.config_sha256}")
+        lines.append(f"{ll_deploy.STATE_DIR} 700 root:root dir -")
+        return "\n".join(lines) + "\n"
+
+    def _collected(self) -> str:
+        return ("===== status-json\n{\"phase\": \"blocked\"}\n"
+                "===== supervision-json\n{\"schema\": 1}\n"
+                "===== cli-status\n{\"phase\": \"blocked\"}\n"
+                "===== cgroup-leaves\n# vprouter-v2/x/owner\n900\n")
+
+
+class DeployContractTests(unittest.TestCase):
+    """The constants the deploy path shares with the product."""
+
+    def test_managers_are_the_two_router_guests(self):
+        self.assertEqual(ll_deploy.MANAGERS, {"r1": "runit", "r2": "systemd"})
+        for guest in ll_deploy.MANAGERS:
+            self.assertIn(guest, lab.GUESTS)
+
+    def test_deployment_digest_is_the_product_domain(self):
+        expected = hashlib.sha256(
+            b"vprouter-v2-deployment-owner-v1:" + ll_deploy.DEPLOYMENT_ID.encode()).hexdigest()
+        self.assertEqual(DEPLOY_DIGEST, expected)
+        self.assertEqual(DEPLOY_DIGEST, ll_deploy.release.owner_digest(ll_deploy.DEPLOYMENT_ID))
+
+    def test_runtime_paths_and_names_match_the_product(self):
+        paths = ll_deploy.runtime_paths(DEPLOY_DIGEST)
+        self.assertEqual(paths["status"], f"/run/vprouter-v2/{DEPLOY_DIGEST}/status.json")
+        self.assertEqual(paths["control"], f"/run/vprouter-v2/{DEPLOY_DIGEST}/control.sock")
+        self.assertEqual(ll_deploy.service_name("runit", DEPLOY_DIGEST),
+                         f"vprouter-v2-owner-{DEPLOY_DIGEST}")
+        self.assertEqual(ll_deploy.service_name("systemd", DEPLOY_DIGEST),
+                         f"vprouter-v2-owner@{DEPLOY_DIGEST}.service")
+        self.assertEqual(ll_deploy.cgroup_leaves("runit", DEPLOY_DIGEST)[1:],
+                         [f"vprouter-v2/{DEPLOY_DIGEST}/owner",
+                          f"vprouter-v2/{DEPLOY_DIGEST}/watchdog"])
+        self.assertEqual(ll_deploy.cgroup_leaves("systemd", DEPLOY_DIGEST),
+                         [f"system.slice/vprouter-v2-owner@{DEPLOY_DIGEST}.service"])
+        self.assertEqual(ll_deploy.CONFIG_PATH, "/etc/vprouter/v2/config.json")
+
+    def test_timing_constants_are_the_product_ones(self):
+        self.assertEqual((ll_deploy.WATCHDOG_SECONDS, ll_deploy.HEARTBEAT_SECONDS,
+                          ll_deploy.FEED_SECONDS, ll_deploy.READINESS_BOUND_SECONDS),
+                         (90, 45, 15, 60))
+        self.assertEqual(ll_deploy.START_TIMEOUT_SECONDS,
+                         ll_deploy.release.OWNER_START_TIMEOUT_SECONDS)
+
+    def test_unknown_manager_or_guest_is_refused(self):
+        for call in (lambda: ll_deploy.service_name("sysvinit", DEPLOY_DIGEST),
+                     lambda: ll_deploy.install_plan("sysvinit", "lab-1", {})):
+            with self.assertRaises(LabError):
+                call()
+
+
+class DeployArgvTests(unittest.TestCase):
+    """`lab.py deploy` argv."""
+
+    def test_deploy_requires_bundle_image_and_pin(self):
+        parser = lab.build_parser()
+        args = parser.parse_args(["deploy", "r2", "--bundle", "/b", "--image", "/i.tar",
+                                  "--pin", "/p.json"])
+        self.assertEqual((args.cmd, args.guest, args.release, args.keep), ("deploy", "r2", None, False))
+        self.assertEqual(args.observe, ll_deploy.OBSERVE_SECONDS)
+        for missing in (["deploy", "r1"],
+                        ["deploy", "r1", "--bundle", "/b"],
+                        ["deploy", "r1", "--bundle", "/b", "--image", "/i.tar"]):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(missing)
+
+    def test_deploy_only_targets_router_guests(self):
+        parser = lab.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["deploy", "c1", "--bundle", "/b", "--image", "/i", "--pin", "/p"])
+
+    def test_deploy_accepts_observe_release_and_keep(self):
+        args = lab.build_parser().parse_args(
+            ["deploy", "r1", "--bundle", "/b", "--image", "/i", "--pin", "/p",
+             "--release", "lab-7", "--observe", "130", "--keep"])
+        self.assertEqual((args.release, args.observe, args.keep), ("lab-7", 130, True))
+
+    def test_gateway_reference_prefers_a_repo_digest(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = pathlib.Path(work) / "pin.json"
+            path.write_text(json.dumps({"record": {
+                "image_id": "sha256:" + "cd" * 32,
+                "repo_digests": ["vprouter-gateway-lab@sha256:" + "ab" * 32]}}))
+            self.assertEqual(lab._gateway_reference(path), PINNED_IMAGE)
+            path.write_text(json.dumps({"image_id": "sha256:" + "cd" * 32, "repo_digests": []}))
+            self.assertEqual(lab._gateway_reference(path), "sha256:" + "cd" * 32)
+            path.write_text(json.dumps({"image_id": "latest", "repo_digests": ["x:tag"]}))
+            with self.assertRaises(LabError):
+                lab._gateway_reference(path)
+
+
+class DeployConfigurationTests(unittest.TestCase):
+    """Configuration rendering: schema 2, one direct exit, no credential."""
+
+    def test_rendered_configuration_is_schema_2_and_direct(self):
+        document = ll_deploy.configuration(PINNED_IMAGE)
+        self.assertEqual(document["schema_version"], 2)
+        self.assertEqual(document["deployment_id"], ll_deploy.DEPLOYMENT_ID)
+        self.assertEqual(document["gateway_image"], PINNED_IMAGE)
+        self.assertEqual(document["dependency_adapters"], [])
+        self.assertEqual(document["client_policies"], [])
+        self.assertEqual(len(document["exits"]), 1)
+        exit_entry = document["exits"][0]
+        self.assertEqual(exit_entry["mode"], {"kind": "direct"})
+        self.assertTrue(exit_entry["enabled"])
+        self.assertTrue(exit_entry["state_dir"].startswith("/var/lib/vprouter/"))
+
+    def test_configuration_names_no_credential_of_any_kind(self):
+        document = ll_deploy.configuration(PINNED_IMAGE)
+        text = json.dumps(document)
+        for forbidden in ("enrollment_key_file", "profile", "mullvad", "key", "secret",
+                          "token", "password"):
+            self.assertNotIn(forbidden, text.lower(), forbidden)
+        self.assertEqual(ll_deploy.secret_free(document), [])
+        self.assertEqual(ll_deploy.secret_free(ll_deploy.configuration_bytes(document)), [])
+
+    def test_configuration_bytes_round_trip_and_end_in_a_newline(self):
+        document = ll_deploy.configuration(PINNED_IMAGE)
+        body = ll_deploy.configuration_bytes(document)
+        self.assertTrue(body.endswith(b"\n"))
+        self.assertEqual(json.loads(body), document)
+
+    def test_configuration_refuses_an_unpinned_image_or_a_bad_name(self):
+        for bad in ("vprouter-gateway-lab:wpt", "sha256:" + "ab" * 31, "", None,
+                    "sha256:" + "AB" * 32):
+            with self.subTest(image=bad), self.assertRaises(LabError):
+                ll_deploy.configuration(bad)
+        for kwargs in ({"site": "Lab"}, {"site": "-lab"}, {"exit_id": "a_b"},
+                       {"state_dir": "relative/path"}, {"state_dir": "/var/../etc"}):
+            with self.subTest(**kwargs), self.assertRaises(LabError):
+                ll_deploy.configuration(PINNED_IMAGE, **kwargs)
+        with self.assertRaises(ValueError):
+            ll_deploy.configuration(PINNED_IMAGE, deployment="Not An Id")
+
+    def test_secret_shapes_are_detected_wherever_they_appear(self):
+        for text in ("-----BEGIN PRIVATE KEY-----", "tskey-auth-abcdefgh",
+                     "PrivateKey = aaa", "PresharedKey = bbb", "authkey: x",
+                     "mullvad account", "profile = home", "enrollment_key_file"):
+            with self.subTest(text=text):
+                self.assertTrue(ll_deploy.secret_free(text), text)
+        self.assertEqual(ll_deploy.secret_free("phase=blocked reason=host_quarantine"), [])
+
+    def test_installer_refuses_a_configuration_that_is_not_secret_free(self):
+        with self.assertRaises(LabError):
+            ll_deploy.install_script("runit", "lab-1", {}, b'{"enrollment_key_file": "/k"}')
+
+
+class DeployInstallerTests(unittest.TestCase):
+    """The installer is the release ownership manifest and nothing else."""
+
+    def setUp(self):
+        self.hashes = {name: hashlib.sha256(name.encode()).hexdigest()
+                       for name in ll_deploy.release.BINARIES}
+        self.config = ll_deploy.configuration_bytes(ll_deploy.configuration(PINNED_IMAGE))
+
+    def test_install_plan_is_the_release_manifest_verbatim(self):
+        for manager in ("runit", "systemd"):
+            with self.subTest(manager=manager):
+                self.assertEqual(
+                    ll_deploy.install_plan(manager, "lab-1", self.hashes),
+                    ll_deploy.release.ownership_manifest(manager, ll_deploy.DEPLOYMENT_ID,
+                                                         "lab-1", "v2", self.hashes))
+
+    def test_every_generated_product_path_still_passes_the_retired_path_guard(self):
+        for manager in ("runit", "systemd"):
+            files = ll_deploy.install_plan(manager, "lab-1", self.hashes)["files"]
+            self.assertIs(ll_deploy.release.require_product_path(files), files)
+            for entry in files:
+                for marker in ll_deploy.release.RETIRED_PRODUCT_MARKERS:
+                    with self.subTest(manager=manager, path=entry["path"], marker=marker):
+                        self.assertNotIn(marker, entry["path"])
+                        self.assertNotIn(marker, entry["content"] or "")
+
+    def test_installer_writes_every_manifest_path_with_its_mode(self):
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.install_script(manager, "lab-1", self.hashes, self.config)
+            manifest = ll_deploy.install_plan(manager, "lab-1", self.hashes)
+            for entry in manifest["files"]:
+                with self.subTest(manager=manager, path=entry["path"]):
+                    self.assertIn(shlex.quote(entry["path"]), script)
+                    self.assertIn(f"chmod {entry['mode']:04o} {shlex.quote(entry['path'])}", script)
+                    self.assertIn(f"chown root:root {shlex.quote(entry['path'])}", script)
+                    if entry["content"]:
+                        self.assertIn(entry["content"].rstrip("\n"), script)
+
+    def test_installer_copies_binaries_from_the_staging_directory_only(self):
+        script = ll_deploy.install_script("runit", "lab-1", self.hashes, self.config)
+        for name in ll_deploy.release.BINARIES:
+            self.assertIn(f"cp -f {ll_deploy.STAGE}/bin/{name} ", script)
+        self.assertNotIn("curl", script)
+        self.assertNotIn("wget", script)
+        self.assertNotIn("apt-get", script)
+        self.assertNotIn("xbps-install", script)
+
+    def test_installer_installs_the_configuration_and_the_state_directory(self):
+        script = ll_deploy.install_script("runit", "lab-1", self.hashes, self.config)
+        self.assertIn(f"cat > {ll_deploy.CONFIG_PATH} <<", script)
+        self.assertIn(self.config.decode().strip(), script)
+        self.assertIn(f"chmod 0644 {ll_deploy.CONFIG_PATH}", script)
+        self.assertIn(f"chmod 0700 {ll_deploy.STATE_DIR}", script)
+
+    def test_installer_links_runit_and_reloads_systemd_but_starts_nothing(self):
+        runit = ll_deploy.install_script("runit", "lab-1", self.hashes, self.config)
+        self.assertIn("/var/service", runit)
+        self.assertIn(f"ln -sfn /etc/sv/vprouter-v2-owner-{DEPLOY_DIGEST}", runit)
+        systemd = ll_deploy.install_script("systemd", "lab-1", self.hashes, self.config)
+        self.assertIn("systemctl daemon-reload", systemd)
+        for script in (runit, systemd):
+            self.assertNotIn("systemctl enable", script)
+            self.assertNotIn("systemctl start", script)
+            self.assertNotIn("sv up", script)
+
+    def test_heredoc_delimiter_cannot_collide_with_the_content(self):
+        script = ll_deploy._heredoc("/tmp/x", "VPRLAB_EOF\nbody\n", 0o644)
+        self.assertIn("<<'VPRLAB_EOFX'", script)
+        self.assertIn("VPRLAB_EOF\nbody\n", script)
+
+    def test_generated_scripts_are_valid_shell(self):
+        import subprocess
+        scripts = {
+            "install-runit": ll_deploy.install_script("runit", "lab-1", self.hashes, self.config),
+            "install-systemd": ll_deploy.install_script("systemd", "lab-1", self.hashes, self.config),
+            "verify": ll_deploy.verify_script("runit", "lab-1", self.hashes),
+            "observe-runit": ll_deploy.start_and_sample_script("runit", DEPLOY_DIGEST, 10),
+            "observe-systemd": ll_deploy.start_and_sample_script("systemd", DEPLOY_DIGEST, 10),
+            "collect-runit": ll_deploy.collect_script("runit", DEPLOY_DIGEST, "lab-1"),
+            "collect-systemd": ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1"),
+            "crash-runit": ll_deploy.crash_script("runit", DEPLOY_DIGEST),
+            "crash-systemd": ll_deploy.crash_script("systemd", DEPLOY_DIGEST),
+            "stop-runit": ll_deploy.stop_script("runit", DEPLOY_DIGEST, "lab-1"),
+            "stop-systemd": ll_deploy.stop_script("systemd", DEPLOY_DIGEST, "lab-1"),
+            "cleanup-runit": ll_deploy.cleanup_script("runit", "lab-1", DEPLOY_DIGEST),
+            "cleanup-systemd": ll_deploy.cleanup_script("systemd", "lab-1", DEPLOY_DIGEST),
+        }
+        for name, body in scripts.items():
+            with self.subTest(script=name):
+                done = subprocess.run(["sh", "-n"], input=body, text=True,
+                                      capture_output=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{name}: {done.stderr}")
+                self.assertEqual(ll_deploy.secret_free(body), [])
+
+    def test_crash_and_stop_scripts_only_touch_this_deployment(self):
+        for manager in ("runit", "systemd"):
+            crash = ll_deploy.crash_script(manager, DEPLOY_DIGEST)
+            self.assertIn("kill -9", crash)
+            self.assertNotIn("pkill", crash)
+            self.assertNotIn("killall", crash)
+            self.assertNotIn("kill -9 -1", crash)
+            stop = ll_deploy.stop_script(manager, DEPLOY_DIGEST, "lab-1")
+            self.assertIn(f"check --manager {manager} --deployment {DEPLOY_DIGEST}", stop)
+            self.assertIn(f"finish --manager {manager} --deployment {DEPLOY_DIGEST}", stop)
+            if manager == "runit":
+                self.assertIn(f"--deployment {DEPLOY_DIGEST} 0 0", stop)
+                self.assertIn("sv -w 40 down", stop)
+            else:
+                self.assertIn("systemctl stop", stop)
+
+    def test_cleanup_removes_only_this_deployment_and_never_wildcards(self):
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.cleanup_script(manager, "lab-1", DEPLOY_DIGEST)
+            removals = [line for line in script.splitlines() if line.startswith("rm -rf")]
+            self.assertTrue(removals)
+            for line in removals:
+                target = line.split("-- ", 1)[1]
+                self.assertNotIn("*", target)
+                self.assertNotEqual(target.strip("'"), "/")
+                self.assertTrue(any(target.strip("'").startswith(prefix) for prefix in
+                                    ("/opt/vprouter/releases/lab-1", "/etc/sv/vprouter-v2-owner-",
+                                     "/etc/systemd/system/vprouter-v2-owner@",
+                                     "/etc/vprouter", "/run/vprouter-v2/", "/run/vprlab-deploy",
+                                     "/var/log/vprouter-v2-", "/var/lib/vprouter/")), target)
+
+
+class DeployVerificationTests(unittest.TestCase):
+    """The host decides whether the installation is correct, not the guest."""
+
+    def setUp(self):
+        self.hashes = {name: hashlib.sha256(name.encode()).hexdigest()
+                       for name in ll_deploy.release.BINARIES}
+        self.config = ll_deploy.configuration_bytes(ll_deploy.configuration(PINNED_IMAGE))
+        self.config_sha256 = hashlib.sha256(self.config).hexdigest()
+        self.guest = FakeGuest()
+        self.guest.hashes = self.hashes
+        self.guest.config_sha256 = self.config_sha256
+
+    def check(self, listing):
+        return ll_deploy.verify_installed("runit", "lab-1", self.hashes, listing,
+                                          self.config_sha256)
+
+    def test_a_correct_installation_verifies(self):
+        result = self.check(self.guest._listing())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["unexpected"], [])
+        self.assertGreater(result["paths"], 10)
+
+    def test_a_wrong_mode_owner_digest_or_missing_path_is_caught(self):
+        good = self.guest._listing()
+        for mutate, needle in (
+            (lambda t: t.replace(" 555 root:root file", " 755 root:root file", 1), "mode"),
+            (lambda t: t.replace("root:root", "nobody:nogroup", 1), "owner"),
+            (lambda t: t.replace(self.hashes["vprouter-owner"], "0" * 64), "sha256"),
+            (lambda t: "\n".join(line for line in t.splitlines()
+                                 if ll_deploy.CONFIG_PATH not in line), "missing"),
+        ):
+            with self.subTest(needle=needle):
+                result = self.check(mutate(good))
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(needle in p for p in result["problems"]), result["problems"])
+
+    def test_an_unexpected_installed_path_is_reported(self):
+        result = self.check(self.guest._listing() + "/opt/vprouter/extra 755 root:root dir -\n")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["unexpected"], ["/opt/vprouter/extra"])
+
+    def test_verify_script_reads_and_never_writes(self):
+        script = ll_deploy.verify_script("systemd", "lab-1", self.hashes)
+        for word in ("rm ", "chmod", "chown", "mkdir", "systemctl", "sv ", "kill"):
+            self.assertNotIn(word, script, word)
+        self.assertIn("sha256sum", script)
+
+
+class DeployTimelineTests(unittest.TestCase):
+    """What the sampled transcript proves about the owner."""
+
+    def test_blocked_run_is_parsed_into_the_two_measured_numbers(self):
+        timeline = ll_deploy.parse_samples(BLOCKED_RUN)
+        self.assertEqual(timeline["first_status_s"], 1.0)
+        self.assertEqual(timeline["admission_result_s"], 2.0)
+        self.assertIsNone(timeline["supervised_s"])
+        self.assertEqual(timeline["phases"], ["blocked", "starting"])
+        self.assertEqual(timeline["reasons"], ["host_quarantine_unavailable"])
+        self.assertEqual(timeline["unparsable"], 0)
+        self.assertEqual(timeline["window_s"], 100.0)
+
+    def test_a_new_invocation_counts_as_a_restart(self):
+        timeline = ll_deploy.parse_samples(BLOCKED_RUN)
+        self.assertEqual(timeline["invocations"], ["inv-1", "inv-2"])
+        self.assertEqual(timeline["restarts_observed"], 1)
+        self.assertEqual([t["phase"] for t in timeline["transitions"]],
+                         [None, "starting", "blocked", "starting", "blocked"])
+
+    def test_republication_cadence_is_measured_against_the_product_bounds(self):
+        cadence = ll_deploy.parse_samples(BLOCKED_RUN)["republish"]
+        self.assertEqual(cadence["publications"], 8)
+        self.assertEqual(cadence["max_s"], 15.0)
+        self.assertEqual(cadence["feed_interval_s"], 15)
+        self.assertTrue(cadence["within_heartbeat"])
+        self.assertTrue(cadence["within_watchdog"])
+
+    def test_a_stalled_publisher_fails_the_heartbeat_bound(self):
+        stalled = _transcript([
+            (1.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1001.0)),
+            (60.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1060.0))])
+        cadence = ll_deploy.parse_samples(stalled)["republish"]
+        self.assertEqual(cadence["max_s"], 59.0)
+        self.assertFalse(cadence["within_heartbeat"])
+        self.assertTrue(cadence["within_watchdog"])
+
+    def test_a_supervised_run_is_recognised_and_timed(self):
+        timeline = ll_deploy.parse_samples(_transcript([
+            (1.0, _status_document("starting", None, "inv-1", 1001.0)),
+            (4.0, _status_document("supervised", None, "inv-1", 1004.0, supervised=True))]))
+        self.assertEqual(timeline["admission_result_s"], 4.0)
+        self.assertEqual(timeline["supervised_s"], 4.0)
+
+    def test_an_unparsable_sample_is_counted_not_swallowed(self):
+        timeline = ll_deploy.parse_samples("T0 1000.0\nS 1001.0 {broken\nEND 1002.0\n")
+        self.assertEqual(timeline["unparsable"], 1)
+        self.assertIsNone(timeline["admission_result_s"])
+        with self.assertRaises(LabError):
+            ll_deploy.parse_samples("S 1.0 {}\n")
+
+    def test_manager_views_keep_their_offsets(self):
+        views = ll_deploy.parse_samples(BLOCKED_RUN)["manager_views"]
+        self.assertEqual(len(views), 1)
+        self.assertEqual(views[0]["at_s"], 2.0)
+        self.assertIn("pid 900", views[0]["view"])
+
+    def test_sampler_window_is_bounded(self):
+        for seconds in (0, -1, 901):
+            with self.subTest(seconds=seconds), self.assertRaises(LabError):
+                ll_deploy.start_and_sample_script("runit", DEPLOY_DIGEST, seconds)
+
+    def test_systemd_sampler_starts_without_blocking_on_the_start_job(self):
+        script = ll_deploy.start_and_sample_script("systemd", DEPLOY_DIGEST, 10)
+        self.assertIn("systemctl start --no-block", script)
+        self.assertIn("WatchdogTimestampMonotonic", script)
+
+
+class DeployVerdictTests(unittest.TestCase):
+    """A typed BLOCKED from an unlanded seam is today's pass."""
+
+    def verdict(self, transcript, install_ok=True):
+        return ll_deploy.verdict({"install": {"ok": install_ok, "problems": []},
+                                  "timeline": ll_deploy.parse_samples(transcript),
+                                  "problems": []})
+
+    def test_blocked_on_the_unlanded_seam_is_the_expected_result(self):
+        result = self.verdict(BLOCKED_RUN)
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["admission_result_s"], 2.0)
+        self.assertIsNone(result["supervised_s"])
+
+    def test_supervised_outranks_blocked(self):
+        result = self.verdict(_transcript([
+            (1.0, _status_document("blocked", "host_quarantine_unavailable", "i", 1001.0)),
+            (4.0, _status_document("supervised", None, "i", 1004.0, supervised=True))]))
+        self.assertEqual(result["verdict"], "SUPERVISED")
+
+    def test_a_refused_admission_is_named_not_hidden(self):
+        result = self.verdict(_transcript([
+            (1.0, _status_document("blocked", "host_firewall_legacy_unsupported", "i", 1001.0))]))
+        self.assertEqual(result["verdict"], "ADMISSION_REFUSED")
+        self.assertIn("host_firewall_legacy_unsupported", result["reasons"])
+
+    def test_no_admission_result_and_a_failed_install_are_distinct(self):
+        self.assertEqual(self.verdict(_transcript([
+            (1.0, _status_document("starting", None, "i", 1001.0))]))["verdict"],
+            "NO_ADMISSION_RESULT")
+        self.assertEqual(self.verdict(BLOCKED_RUN, install_ok=False)["verdict"], "INSTALL_FAILED")
+
+    def test_a_stalled_publisher_is_a_problem_even_when_blocked(self):
+        result = self.verdict(_transcript([
+            (1.0, _status_document("blocked", "host_quarantine_unavailable", "i", 1001.0)),
+            (60.0, _status_document("blocked", "host_quarantine_unavailable", "i", 1060.0))]))
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertTrue(any("heartbeat" in p for p in result["problems"]), result["problems"])
+
+
+class DeployDriveTests(unittest.TestCase):
+    """One whole deploy against a fake guest."""
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        root = pathlib.Path(self.work.name)
+        self.run_dir = root / "run"
+        self.run_dir.mkdir()
+        self.bundle = root / "bundle"
+        self.bundle.mkdir()
+        for name in ll_deploy.release.BINARIES:
+            (self.bundle / name).write_bytes(_elf())
+        self.image = root / "gateway.tar"
+        self.image.write_bytes(b"\0" * 1024)
+        self.guest = FakeGuest()
+        self.guest.config_sha256 = hashlib.sha256(ll_deploy.configuration_bytes(
+            ll_deploy.configuration(PINNED_IMAGE))).hexdigest()
+        self.guest.hashes = {name: hashlib.sha256(_elf()).hexdigest()
+                             for name in ll_deploy.release.BINARIES}
+
+    def run_deploy(self, **kwargs):
+        shell = self.guest
+        shell.put = []
+        shell.put_file = shell.put_file  # the GuestShell interface
+        class Shell:
+            sh = staticmethod(self.guest.sh)
+            script = staticmethod(self.guest.script)
+            put = staticmethod(self.guest.put_file)
+        return ll_deploy.deploy(Shell(), self.run_dir, "r1", self.bundle, self.image,
+                                PINNED_IMAGE, self.guest.release_name, **kwargs)
+
+    def test_a_whole_run_installs_observes_crashes_stops_and_cleans_up(self):
+        record = self.run_deploy()
+        self.assertTrue(record["install"]["ok"], record["install"])
+        self.assertEqual(record["verdict"]["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertEqual(record["manager"], "runit")
+        self.assertEqual(sorted(self.guest.scripts),
+                         ["cleanup", "collect", "crash", "install", "start-observe", "stop",
+                          "verify"])
+        self.assertTrue(record["crash"]["restarted"])
+        self.assertEqual(record["stop"]["finish_code"], "1")
+        self.assertEqual(record["stop"]["check_code"], "0")
+        self.assertTrue(record["cleanup"]["complete"])
+        self.assertEqual(record["problems"], [])
+
+    def test_the_run_record_and_artefacts_are_written_and_secret_free(self):
+        record = self.run_deploy()
+        document = json.loads((self.run_dir / "r1-deploy.json").read_text())
+        self.assertEqual(document["digest"], DEPLOY_DIGEST)
+        self.assertEqual(document["configuration"]["exits"][0]["mode"], {"kind": "direct"})
+        for path in (self.run_dir / "r1-deploy.json", self.run_dir / "r1-deploy-samples.txt",
+                     self.run_dir / "events.jsonl"):
+            with self.subTest(path=path.name):
+                self.assertTrue(path.exists())
+                self.assertEqual(ll_deploy.secret_free(path.read_text()), [])
+        phases = [json.loads(line)["phase"] for line in
+                  (self.run_dir / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(phases, ["facts", "install", "image", "observe", "collect", "crash",
+                                  "stop", "cleanup", "verdict"])
+
+    def test_the_bundle_and_image_are_staged_before_anything_is_installed(self):
+        self.run_deploy()
+        staged = [name for name, _ in self.guest.put]
+        self.assertEqual(sorted(staged),
+                         sorted(list(ll_deploy.release.BINARIES) + ["gateway.tar"]))
+        for _, dest in self.guest.put:
+            self.assertTrue(dest.startswith(ll_deploy.STAGE + "/"), dest)
+
+    def test_keep_leaves_the_deployment_installed(self):
+        record = self.run_deploy(keep=True)
+        self.assertEqual(record["cleanup"], {"kept": True})
+        self.assertNotIn("cleanup", self.guest.scripts)
+
+    def test_a_failed_installer_stops_the_run_before_the_owner_is_started(self):
+        self.guest.install_complete = False
+        record = self.run_deploy()
+        self.assertFalse(record["install"]["ok"])
+        self.assertNotIn("start-observe", self.guest.scripts)
+        self.assertEqual(ll_deploy.verdict(record)["verdict"], "INSTALL_FAILED")
+
+    def test_a_missing_bundle_binary_is_refused_before_touching_the_guest(self):
+        (self.bundle / "vprouter-owner").unlink()
+        with self.assertRaises(LabError):
+            self.run_deploy()
+        self.assertEqual(self.guest.scripts, {})
+
+    def test_deploy_refuses_a_guest_that_is_not_a_router(self):
+        with self.assertRaises(LabError):
+            ll_deploy.deploy(self.guest, self.run_dir, "c1", self.bundle, self.image,
+                             PINNED_IMAGE, "lab-1")
+
+    def test_a_retired_v1_enable_link_in_the_guest_is_reported(self):
+        guest = self.guest
+        original = guest.sh
+
+        def shell(command, timeout=120.0):
+            code, out, err = original(command, timeout)
+            if "uname" in command:
+                out = out[:-2] + "1\n"
+            return code, out, err
+        guest.sh = shell
+        record = self.run_deploy()
+        self.assertIn("a retired v1 enable symlink exists in the guest", record["problems"])

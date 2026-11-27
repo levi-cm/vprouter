@@ -924,7 +924,7 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
         !start.lab_read_back().executors && !start.lab_guard(),
         "no executors read back, no guard handed to the loop",
     )?;
-    require(!start.attest_and_notify(), "step 8 never notifies")?;
+    require(start.attest_and_notify().is_err(), "step 8 never notifies")?;
     // A spec without its evidence is a torn pair: ambiguous, fail-closed.
     let evidence_path =
         super::staging::evidence_path(start.lab_digest(), exit).map_err(|e| format!("{e:?}"))?;

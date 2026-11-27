@@ -8,14 +8,20 @@
 //! 5. host quarantine install + readback;
 //! 6. journal replay, then [`super::reconcile`];
 //! 7. `PendingOwner` + three expiry executors;
-//! 8. `SupervisedContained::attest`, then `READY=1` / runit supervised stamp;
-//! 9. the lifecycle ([`super::lifecycle`]).
+//! 8. `SupervisedContained::attest`, a fresh read-only host-quarantine
+//!    readback, then `READY=1` / runit supervised stamp.
 //!
-//! Steps 4–9 are the pure [`advance`] over a [`Start`] implementation, so the
+//! There is no owner step 9 (D11): the guard forked at step 7 continues the
+//! lifecycle past READY (activation intent A1 through result A6 over the
+//! owner-served journal), and from the next tick its `GuardProgress` is the
+//! published condition. Until it reports, a successful step 8 settles as
+//! supervised with activation pending, never as active.
+//!
+//! Steps 4–8 are the pure [`advance`] over a [`Start`] implementation, so the
 //! ordering rules are unit-tested: an admission refusal stops before any
 //! host-netns write (step 5), and readiness is only ever sent after attest,
-//! which itself is only reached after quarantine read back. Product steps 5–7
-//! have no product producer today and report `Unavailable`, so the product
+//! which itself is only reached after quarantine read back. Product step 7
+//! has no fork producer today and reports `Unavailable`, so the product
 //! owner publishes BLOCKED (`guard_unavailable`), stays up, keeps feeding its
 //! watchdog and re-probes admission on [`super::admission::Backoff`].
 //!
@@ -44,7 +50,6 @@ use super::argv::{Argv, FinishArgs};
 use super::control::{self, Listener, PeerPolicy};
 use super::dir::RuntimeDir;
 use super::guard::{self, Slot};
-use super::lifecycle;
 use super::reconcile::{self, Outcome};
 use super::status::{self, Blocked, Clock, Condition, Identity};
 use super::stop;
@@ -105,11 +110,20 @@ pub(crate) trait Start {
     fn container(&mut self, outcome: Outcome) -> std::result::Result<(), Blocked>;
     /// Step 7: journal + attempt from the staged spec, guard, executors.
     fn executors(&mut self) -> std::result::Result<(), Blocked>;
-    /// Step 8: attest and send `READY=1` / the supervised stamp. `false` if
-    /// attestation failed (nothing was sent).
-    fn attest_and_notify(&mut self) -> bool;
-    /// Step 9.
-    fn lifecycle(&mut self) -> lifecycle::Outcome;
+    /// Step 8: attest, re-read the host quarantine, then send `READY=1` /
+    /// the supervised stamp ([`attest_gate`]). On `Err` nothing was sent.
+    fn attest_and_notify(&mut self) -> std::result::Result<(), NotReady>;
+}
+
+/// Why step 8 sent nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotReady {
+    /// Steps 5 and 7 did not both read back, a leaf or `attest` refused, or
+    /// the send itself failed.
+    Unproven,
+    /// The fresh read-only quarantine readback right before READY was not
+    /// `Matching`: the containment step 5 read back is no longer proven.
+    QuarantineLost,
 }
 
 /// Where the start sequence settled.
@@ -119,9 +133,10 @@ pub(crate) enum Settled {
     Blocked(Blocked),
     /// Reconciliation is waiting for old scopes; retry soon.
     Waiting,
-    /// Attested and notified; `None` only once the lifecycle activated.
+    /// Attested and notified. `advance` settles activation-pending; only the
+    /// guard's progress (D11) ever makes it `None`.
     Supervised(Option<Blocked>),
-    /// Quarantine was lost after being read back.
+    /// Quarantine was lost after being read back (step 8's fresh readback).
     Failed,
 }
 impl Settled {
@@ -135,7 +150,7 @@ impl Settled {
     }
 }
 
-/// Steps 4 (verdict already known) to 9.
+/// Steps 4 (verdict already known) to 8.
 pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     match verdict {
         Verdict::Admitted => {}
@@ -161,15 +176,13 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     if let Err(b) = start.executors() {
         return Settled::Blocked(b);
     }
-    if !start.attest_and_notify() {
-        return Settled::Blocked(Blocked::Seam(Seam::GuardExecutors));
-    }
-    match start.lifecycle() {
-        lifecycle::Outcome::Activated => Settled::Supervised(None),
-        lifecycle::Outcome::Blocked { seam, .. } => {
-            Settled::Supervised(Some(Unavailable(seam).blocked()))
-        }
-        lifecycle::Outcome::Failed { .. } => Settled::Failed,
+    match start.attest_and_notify() {
+        // D11: READY is the end of the owner's start. The guard continues
+        // (A1 is served only to an attested owner, see `owner.rs`), and its
+        // progress replaces this condition from the next tick.
+        Ok(()) => Settled::Supervised(Some(Unavailable(Seam::Activation).blocked())),
+        Err(NotReady::Unproven) => Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
+        Err(NotReady::QuarantineLost) => Settled::Failed,
     }
 }
 
@@ -181,7 +194,9 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
 /// refusal never leaves a stale `true` behind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ReadBack {
-    /// Step 5: the host quarantine was installed and read back.
+    /// Step 5: the host quarantine was installed and read back. Only a gate:
+    /// step 8 never trusts it as current and reads the tables back again
+    /// right before READY (`attest_gate`'s `contained`).
     pub(crate) quarantine: bool,
     /// Step 7: the guard was forked and the three expiry executors are
     /// installed on its owner.
@@ -229,26 +244,30 @@ pub(super) const fn leaves(kind: ManagerKind) -> &'static [Leaf] {
 }
 
 /// Step 8 as a pure order: nothing is verified before steps 5 and 7 read
-/// back, `attest` is reached only after every leaf of `kind` verified, and
-/// `ready` (READY=1 / the runit `supervised` stamp) only with its proof.
-/// `true` only once `ready` succeeded.
+/// back, `attest` is reached only after every leaf of `kind` verified,
+/// `contained` (a fresh read-only host-quarantine readback, never step 5's
+/// stale bit) runs after `attest`, immediately before `ready`, and `ready`
+/// (READY=1 / the runit `supervised` stamp) is sent only with both proofs.
+/// `Ok` only once `ready` succeeded.
 pub(super) fn attest_gate(
     kind: ManagerKind,
     read_back: ReadBack,
     mut verify: impl FnMut(Leaf) -> Result<()>,
     attest: impl FnOnce() -> Result<SupervisedContained>,
+    contained: impl FnOnce() -> bool,
     ready: impl FnOnce(&SupervisedContained) -> Result<()>,
-) -> bool {
+) -> std::result::Result<(), NotReady> {
     if !read_back.complete() {
-        return false;
+        return Err(NotReady::Unproven);
     }
     if leaves(kind).iter().any(|leaf| verify(*leaf).is_err()) {
-        return false;
+        return Err(NotReady::Unproven);
     }
-    match attest() {
-        Ok(proof) => ready(&proof).is_ok(),
-        Err(_) => false,
+    let proof = attest().map_err(|_| NotReady::Unproven)?;
+    if !contained() {
+        return Err(NotReady::QuarantineLost);
     }
+    ready(&proof).map_err(|_| NotReady::Unproven)
 }
 
 /// What step 8 needs from `run`: the owner domain captured at step 3, the
@@ -450,23 +469,29 @@ impl Start for ProductStart {
         // executors exist, so step 8 stays unreachable: typed, never faked.
         Err(Unavailable(Seam::GuardExecutors).blocked())
     }
-    fn attest_and_notify(&mut self) -> bool {
+    fn attest_and_notify(&mut self) -> std::result::Result<(), NotReady> {
         let Some(ready) = self.ready.as_ref() else {
-            return false;
+            return Err(NotReady::Unproven);
         };
         let guard = self.guard.as_deref();
+        let record = self.record.as_ref();
         attest_gate(
             ready.kind,
             self.read_back,
             |leaf| ready.verify(leaf, guard),
             || SupervisedContained::attest(&ready.domains, &ready.owner),
+            // Read-only (`Mode::Verify`), in a confined child bounded by
+            // `quarantine::BOUND`; anything but `Matching` is a loss.
+            || {
+                record.is_some_and(|record| {
+                    matches!(
+                        quarantine::run(quarantine::Mode::Verify, record),
+                        Ok(quarantine::Readback::Matching)
+                    )
+                })
+            },
             |proof| ready.notify.borrow_mut().send(Notification::Ready(proof)),
         )
-    }
-    fn lifecycle(&mut self) -> lifecycle::Outcome {
-        lifecycle::drive(&mut lifecycle::Product {
-            quarantine: || false,
-        })
     }
 }
 
@@ -1025,7 +1050,7 @@ pub(super) fn lab_product_start() -> Result<ProductStart> {
         &d.domains,
     ))
 }
-/// Lab only: steps 5-9 of the product start after a lab verdict.
+/// Lab only: steps 5-8 of the product start after a lab verdict.
 #[cfg(test)]
 pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
     match lab_product_start() {
@@ -1246,8 +1271,7 @@ mod tests {
         inputs: Option<Inputs>,
         container: Option<Blocked>,
         executors: Option<Blocked>,
-        attest: bool,
-        lifecycle: Option<lifecycle::Outcome>,
+        attest: Option<NotReady>,
     }
     const FRESH: Inputs = Inputs {
         journal: Journal::None,
@@ -1273,22 +1297,14 @@ mod tests {
             self.calls.push("executors");
             self.executors.map_or(Ok(()), Err)
         }
-        fn attest_and_notify(&mut self) -> bool {
+        fn attest_and_notify(&mut self) -> std::result::Result<(), NotReady> {
             self.calls.push("attest");
-            self.attest
-        }
-        fn lifecycle(&mut self) -> lifecycle::Outcome {
-            self.calls.push("lifecycle");
-            self.lifecycle.unwrap_or(lifecycle::Outcome::Blocked {
-                at: lifecycle::Step::Activation,
-                seam: Seam::Activation,
-            })
+            self.attest.map_or(Ok(()), Err)
         }
     }
     fn happy() -> Fake {
         Fake {
             inputs: Some(FRESH),
-            attest: true,
             ..Fake::default()
         }
     }
@@ -1383,55 +1399,29 @@ mod tests {
             ),
             (
                 Fake {
-                    attest: false,
+                    attest: Some(NotReady::Unproven),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
                 &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
-            (
-                happy(),
-                Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
-            ),
+            // Step 8's fresh readback lost the quarantine: Failed (the stop
+            // path), never READY and never a retry over a lost table.
             (
                 Fake {
-                    lifecycle: Some(lifecycle::Outcome::Activated),
-                    ..happy()
-                },
-                Settled::Supervised(None),
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
-            ),
-            (
-                Fake {
-                    lifecycle: Some(lifecycle::Outcome::Failed {
-                        at: lifecycle::Step::Staging,
-                    }),
+                    attest: Some(NotReady::QuarantineLost),
                     ..happy()
                 },
                 Settled::Failed,
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
+                &["quarantine", "replay", "container", "executors", "attest"][..],
+            ),
+            // D11: READY ends the owner's start. No owner step 9 runs; the
+            // guard's progress drives the condition from the next tick, so
+            // the owner itself never settles active.
+            (
+                happy(),
+                Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
+                &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
         ] {
             let mut fake = fake;
@@ -1485,7 +1475,16 @@ mod tests {
         read_back: ReadBack,
         fail: Option<Leaf>,
         attest_ok: bool,
-    ) -> (bool, Vec<String>) {
+    ) -> (std::result::Result<(), NotReady>, Vec<String>) {
+        gate_contained(kind, read_back, fail, attest_ok, true)
+    }
+    fn gate_contained(
+        kind: ManagerKind,
+        read_back: ReadBack,
+        fail: Option<Leaf>,
+        attest_ok: bool,
+        contained: bool,
+    ) -> (std::result::Result<(), NotReady>, Vec<String>) {
         let calls = RefCell::new(Vec::new());
         let ok = attest_gate(
             kind,
@@ -1505,6 +1504,10 @@ mod tests {
                 } else {
                     Err(Error::CgroupMismatch)
                 }
+            },
+            || {
+                calls.borrow_mut().push("quarantine".into());
+                contained
             },
             |_| {
                 calls.borrow_mut().push("ready".into());
@@ -1544,25 +1547,35 @@ mod tests {
                     executors: true,
                 },
             ] {
-                assert_eq!(gate(kind, read_back, None, true), (false, vec![]));
+                assert_eq!(
+                    gate(kind, read_back, None, true),
+                    (Err(NotReady::Unproven), vec![])
+                );
             }
-            // Every leaf, then attest, then READY / the stamp.
+            // Every leaf, then attest, then the fresh quarantine readback,
+            // then READY / the stamp.
             let (ok, calls) = gate(kind, READ_BACK, None, true);
             let mut full = expect.clone();
-            full.extend(["attest".into(), "ready".into()]);
-            assert!(ok);
+            full.extend(["attest".into(), "quarantine".into(), "ready".into()]);
+            assert_eq!(ok, Ok(()));
             assert_eq!(calls, full);
             // A leaf that fails stops before attest; nothing is sent.
             for (i, leaf) in leaves(kind).iter().enumerate() {
                 let (ok, calls) = gate(kind, READ_BACK, Some(*leaf), true);
-                assert!(!ok);
+                assert_eq!(ok, Err(NotReady::Unproven));
                 assert_eq!(calls, expect[..=i]);
             }
-            // A failed attest sends nothing.
+            // A failed attest sends nothing and reads nothing back.
             let (ok, calls) = gate(kind, READ_BACK, None, false);
             let mut attested = expect.clone();
             attested.push("attest".into());
-            assert!(!ok);
+            assert_eq!(ok, Err(NotReady::Unproven));
+            assert_eq!(calls, attested);
+            // Step 5's bit is never trusted as current: a fresh readback that
+            // is not `Matching` sends nothing, after a successful attest.
+            let (ok, calls) = gate_contained(kind, READ_BACK, None, true, false);
+            attested.push("quarantine".into());
+            assert_eq!(ok, Err(NotReady::QuarantineLost));
             assert_eq!(calls, attested);
         }
         assert!(!leaves(ManagerKind::Systemd).contains(&Leaf::Watchdog));
@@ -1638,7 +1651,7 @@ mod tests {
         .unwrap();
         let sd = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes())).unwrap();
         let notify = RefCell::new(Notify::systemd(sd));
-        let send = |read_back, fail| {
+        let send = |read_back, fail, contained| {
             attest_gate(
                 ManagerKind::Systemd,
                 read_back,
@@ -1650,8 +1663,10 @@ mod tests {
                     }
                 },
                 || Ok(SupervisedContained::for_test()),
+                || contained,
                 |proof| notify.borrow_mut().send(Notification::Ready(proof)),
             )
+            .is_ok()
         };
         let recv = || {
             let mut buf = [0u8; 64];
@@ -1659,10 +1674,15 @@ mod tests {
                 .ok()
                 .map(|(n, _)| String::from_utf8(buf[..n].to_vec()).unwrap())
         };
-        assert!(!send(ReadBack::default(), None));
-        assert!(!send(READ_BACK, Some(Leaf::Role(Role::ExpiryData))));
-        assert_eq!(recv(), None, "no READY without read-back and every leaf");
-        assert!(send(READ_BACK, None));
+        assert!(!send(ReadBack::default(), None, true));
+        assert!(!send(READ_BACK, Some(Leaf::Role(Role::ExpiryData)), true));
+        assert!(!send(READ_BACK, None, false));
+        assert_eq!(
+            recv(),
+            None,
+            "no READY without read-back, every leaf and a fresh quarantine readback"
+        );
+        assert!(send(READ_BACK, None, true));
         assert_eq!(recv().as_deref(), Some("READY=1"));
         assert_eq!(recv(), None);
     }
@@ -1710,9 +1730,13 @@ mod tests {
         assert!(!start.read_back.executors);
         assert!(start.take_guard().is_none());
         // Without step 5's read-back or a ready context nothing is sent.
-        assert!(!start.attest_and_notify());
+        assert_eq!(start.attest_and_notify(), Err(NotReady::Unproven));
         start.read_back = READ_BACK;
-        assert!(!start.attest_and_notify(), "no ReadyContext in labs");
+        assert_eq!(
+            start.attest_and_notify(),
+            Err(NotReady::Unproven),
+            "no ReadyContext in labs"
+        );
     }
 
     #[test]

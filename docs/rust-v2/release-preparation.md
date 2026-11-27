@@ -99,7 +99,7 @@ The full transition and durability matrices are in
 The systemd template is the owner's real unit, not an inert `/usr/bin/false`
 draft: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=90`,
 `Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=3` over
-`StartLimitIntervalSec=60`, `KillMode=control-group`, CPU/memory/tasks
+`StartLimitIntervalSec=1366`, `KillMode=control-group`, CPU/memory/tasks
 accounting, `User=root`/`Group=root`, `Wants=`/`After=network-online.target`,
 `ExecStart=<release>/vprouter-owner run --manager systemd --deployment %i` and
 `ExecStopPost=<release>/vprouter-owner finish --manager systemd --deployment %i`.
@@ -108,18 +108,14 @@ Stopping is reported by `ExecStopPost`, never by an `ExecStop=` command. A
 live host remains OPEN, and the existing worker heartbeat limit45s is a separate
 guard obligation.
 
-`TimeoutStartSec` and `TimeoutStopSec` are the named constants
-`OWNER_START_TIMEOUT_SECONDS` and `OWNER_STOP_TIMEOUT_SECONDS` (both 30 s) and
-must stay finite. P55 §3.4: the owner notifies `READY=1` only once it is
-supervised AND contained, never at exit READY, so startup is a bounded
-transaction; with `TimeoutStartSec=infinity` an owner that never becomes
-contained would hang the boot job forever instead of failing closed, the
-opposite of the fail-closed contract. The 30 s value is a placeholder bound, not
-a measured budget: WP-L measures the real time-to-SUPERVISED and the integrator
-sets the final value. `Services.test_owner_start_timeout_stays_a_bounded_named_
-constant` pins both directives to those constants, requires each to appear
-exactly once, and refuses `infinity`, `0`, a non-integer and anything outside
-1..=900 s.
+The unit gives startup 93 s and owner stop 177 s. The runit readiness
+client waits 93 s, the stop client waits 213 s, and the finish verifier gets
+34 s plus a 1 s termination grace. The native verifier receives the original
+runsv exit pair. systemd records the last native status text in the owner log
+before invoking its stop verifier. An operator can read the last admission
+refusal even after the verifier publishes a terminal document. The budget
+table, the Rust inputs checked by the release tests, and the different
+outcomes of a refused start are in [service-managers.md](service-managers.md).
 
 The unit carries no privilege-dropping, seccomp, namespace or UMask directive,
 and that is deliberate. `role_credentials` for `HostRole::Setup`

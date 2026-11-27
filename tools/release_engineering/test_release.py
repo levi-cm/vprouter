@@ -1,6 +1,7 @@
 """Offline behaviour tests; all filesystem mutations stay in TemporaryDirectory."""
 import importlib.util
 from pathlib import Path
+import re
 import unittest
 
 SPEC = importlib.util.spec_from_file_location('release', Path(__file__).with_name('release.py'))
@@ -27,21 +28,22 @@ GOLDEN_UNIT = (
     'Description=vprouter v2 deployment owner %i\n'
     'Wants=network-online.target\n'
     'After=network-online.target\n'
-    'StartLimitIntervalSec=60\n'
+    f'StartLimitIntervalSec={r.OWNER_START_LIMIT_SECONDS}\n'
     'StartLimitBurst=3\n'
     '[Service]\n'
     'Type=notify\n'
     'NotifyAccess=main\n'
     'WatchdogSec=90\n'
     'ExecStart=' + OWNER + ' run --manager systemd --deployment %i\n'
+    'ExecStopPost=-/usr/bin/timeout -k 1 2 /usr/bin/systemctl show --property=StatusText %n\n'
     'ExecStopPost=' + OWNER + ' finish --manager systemd --deployment %i\n'
     'User=root\n'
     'Group=root\n'
     'Slice=system.slice\n'
     'Restart=on-failure\n'
     'RestartSec=5\n'
-    'TimeoutStartSec=30\n'
-    'TimeoutStopSec=30\n'
+    f'TimeoutStartSec={r.OWNER_START_TIMEOUT_SECONDS}\n'
+    f'TimeoutStopSec={r.OWNER_STOP_TIMEOUT_SECONDS}\n'
     'KillMode=control-group\n'
     'CPUAccounting=yes\n'
     'MemoryAccounting=yes\n'
@@ -54,9 +56,13 @@ LOG = '/var/log/vprouter-v2-' + DIGEST
 GOLDEN_RUNIT = {
     SV: ('directory', 0o755, None),
     SV + '/down': ('file', 0o644, ''),
-    SV + '/run': ('file', 0o755, '#!/bin/sh\nexec 2>&1\nexec ' + OWNER +
+    SV + '/run': ('file', 0o755, '#!/bin/sh\n'
+                  f'# Wait for containment: sv -w {r.OWNER_START_TIMEOUT_SECONDS} start {SV}\n'
+                  f'# Wait for shutdown: sv -w {r.RUNIT_STOP_WAIT_SECONDS} stop {SV}\n'
+                  'exec 2>&1\nexec ' + OWNER +
                   ' run --manager runit --deployment ' + DIGEST + '\n'),
-    SV + '/finish': ('file', 0o755, '#!/bin/sh\nexec ' + OWNER +
+    SV + '/finish': ('file', 0o755, '#!/bin/sh\nexec timeout --foreground -k 1 ' +
+                     str(r.RUNIT_FINISH_TIMEOUT_SECONDS) + ' ' + OWNER +
                      ' finish --manager runit --deployment ' + DIGEST + ' "$1" "$2"\n'),
     SV + '/check': ('file', 0o755, '#!/bin/sh\nexec ' + OWNER +
                     ' check --manager runit --deployment ' + DIGEST + '\n'),
@@ -114,7 +120,7 @@ class Services(unittest.TestCase):
         # control-group kill mode `verify_owner_service` requires, and the
         # owner's own run/finish verbs for this instance.
         for present in ('Type=notify', 'NotifyAccess=main', 'WatchdogSec=90',
-                        'Restart=on-failure', 'RestartSec=5', 'TimeoutStopSec=30',
+                        'Restart=on-failure', 'RestartSec=5', f'TimeoutStopSec={r.OWNER_STOP_TIMEOUT_SECONDS}',
                         'KillMode=control-group', 'After=network-online.target',
                         'ExecStart=' + OWNER + ' run --manager systemd --deployment %i',
                         'ExecStopPost=' + OWNER + ' finish --manager systemd --deployment %i'):
@@ -250,6 +256,63 @@ class Services(unittest.TestCase):
         # The control: the real constant still generates the golden bytes.
         self.assertEqual(self.generated('systemd')[
             '/etc/systemd/system/vprouter-v2-owner@.service']['content'], GOLDEN_UNIT)
+
+    def test_manager_budgets_track_the_runtime(self):
+        src = Path(__file__).resolve().parents[2] / 'crates/vprouter-launch/src'
+
+        def number(file, pattern):
+            match = re.search(pattern, (src / file).read_text())
+            self.assertIsNotNone(match, (file, pattern))
+            return int(match[1].replace('_', ''))
+
+        def seconds(file, name):
+            return number(file, rf'const {name}: (?:std::time::)?Duration = '
+                                rf'(?:std::time::)?Duration::from_secs\(([\d_]+)\);')
+
+        manager = 'runtime/manager.rs'
+        runit = 'supervision/runit.rs'
+        ladder = 'attachment/operational/running/stop.rs'
+        docker = 'kernel/docker_lifecycle.rs'
+        feed = seconds('runtime/watchdog.rs', 'FEED_INTERVAL')
+        watchdog = seconds('runtime/watchdog.rs', 'WATCHDOG')
+        heartbeat = seconds('runtime/watchdog.rs', 'HEARTBEAT')
+        self.assertEqual((feed, watchdog), (r.OWNER_FEED_SECONDS, r.OWNER_WATCHDOG_SECONDS))
+        self.assertEqual((feed, heartbeat, watchdog),
+                         tuple(seconds(runit, n) for n in ('FEED_INTERVAL', 'HEARTBEAT', 'WATCHDOG')))
+        self.assertLess(feed, heartbeat)
+        self.assertLess(heartbeat, watchdog)
+
+        readiness = seconds(manager, 'READINESS_BOUND')
+        drain = seconds('supervision/cgroup.rs', 'DRAIN')
+        admission = seconds('runtime/admission.rs', 'BOUND')
+        dbus = number('supervision/systemd.rs', r'let end = .*? \+ Duration::from_secs\((\d+)\);')
+        self.assertEqual(r.OWNER_START_TIMEOUT_SECONDS, 3 * dbus + drain + admission + readiness + feed)
+        stage = seconds(docker, 'STAGE')
+        stages = number(docker, r'const STAGES: u32 = (\d+);')
+        quarantine = seconds('runtime/quarantine.rs', 'BOUND')
+        # Use the Rust regression assertion on WORST_CASE as a cross-check
+        # against the two inspected objects and three lifecycle verbs.
+        slack = number('runtime/container.rs', r'const SLACK: Duration = Duration::from_millis\((\d+)\);')
+        worst = number('runtime/container.rs', r'assert_eq!\(WORST_CASE, Duration::from_millis\(([\d_]+)\)')
+        self.assertEqual(worst, 2 * (1000 * seconds('kernel/docker_inspect.rs', 'BUDGET') + slack)
+                         + 3 * (1000 * stage * stages + slack))
+        self.assertLess(quarantine + worst / 1000, readiness)
+
+        product = 'guard_lifecycle/product.rs'
+        grace = number(product, r'const STOP_GRACE: u8 = (\d+);')
+        container = stages * (stage + grace)
+        guard = (sum(seconds(ladder, n) for n in ('WITHDRAW_BOUND', 'OFFLINE_BOUND', 'MONITOR_GRACE',
+                                                  'DAEMON_GRACE', 'LAUNCHER_GRACE'))
+                 + 2 * seconds(ladder, 'REAP_BOUND') + container + seconds(product, 'STOP_SLACK'))
+        self.assertLessEqual(guard, heartbeat)
+        wait = seconds('runtime/guard.rs', 'STOP_WAIT')
+        self.assertEqual(r.OWNER_STOP_TIMEOUT_SECONDS,
+                         readiness + 2 * wait + guard + container + seconds(manager, 'STOP_SLACK') + feed)
+        restart = seconds(runit, 'RESTART_DELAY')
+        self.assertEqual(r.RUNIT_FINISH_TIMEOUT_SECONDS, 2 * drain + quarantine + restart + feed)
+        self.assertEqual(r.RUNIT_STOP_WAIT_SECONDS, r.OWNER_STOP_TIMEOUT_SECONDS + r.RUNIT_FINISH_TIMEOUT_SECONDS + 2)
+        self.assertGreater(r.OWNER_START_LIMIT_SECONDS,
+                           3 * (r.OWNER_START_TIMEOUT_SECONDS + 2 * r.OWNER_STOP_TIMEOUT_SECONDS + dbus + 1 + restart))
 
     def test_no_generated_file_revives_the_retired_python_product_path(self):
         # The v1 product was a Python orchestrator started by

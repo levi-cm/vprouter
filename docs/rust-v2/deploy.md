@@ -8,13 +8,28 @@ host on 2026-11-27 with run ids and artefact paths, or it is marked
 
 W4-E added the synthetic Mullvad exit (integrator decision D9), the host
 quarantine readback, and `lab.py measure`. WP-T's measurements are kept below
-as the direct-exit baseline; the sections headed **W4-E** are the current tree.
+as the direct-exit baseline. W5-C uses the merged step-6b runtime.
 
 Related: [`live-lab.md`](live-lab.md) (the lab itself),
 [`release-preparation.md`](release-preparation.md) (what the bundle and the
 manager files are), [`gateway-image.md`](gateway-image.md) (the image and its
 pin), [`service-managers.md`](service-managers.md) (runit vs systemd),
 [`agent-guide.md`](agent-guide.md) (install layout and operator view).
+
+## Deployment prerequisites
+
+Run these checks on the deployment host (R1 or R2 in the lab).
+
+| Requirement | How to check | Failure visible to the operator |
+|---|---|---|
+| AppArmor with the Docker default profile enforcing | `cat /sys/kernel/security/lsm` includes `apparmor`; `grep -Fx 'docker-default (enforce)' /sys/kernel/security/apparmor/profiles`; `docker info --format '{{json .SecurityOptions}}'` names AppArmor. The gateway process must itself read `docker-default (enforce)` in `/proc/self/attr/current`. | There is no dedicated AppArmor status reason. The gateway init can exit; a start/inspection refusal can surface as `guard_unavailable` or `image_pin_mismatch`. The three platform readbacks locate this prerequisite independently. |
+| Containerd image store for manifest-pinned deployments (provisional, pending wave 6) | Read `docker info --format '{{json .DriverStatus}}'` for `["driver-type","io.containerd.snapshotter.v1"]`. Run `docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$loaded_tag"` and inspect the pinned digest separately. Verify that the configured manifest digest resolves to the required image ID. | Step 6b expects the configured `@sha256:` suffix to equal Docker's image ID. R2's classic store returned the config digest and no repo digests after load. This independently prevents the check from passing. An earlier inventory failure also publishes `image_pin_mismatch`. |
+| Docker using nftables-backed iptables, with host IPv4 forwarding enabled | `iptables --version` says `(nf_tables)`, `nft list chain ip filter FORWARD` shows Docker's compatible FORWARD path, `cat /proc/sys/net/ipv4/ip_forward` returns 1. | An active legacy firewall yields BLOCKED `host_firewall_legacy_unsupported`; Docker's unsupported native nft backend or an unknown firewall yields `unsupported_platform`; disabled forwarding yields `host_ipv4_forwarding_disabled`. |
+| Unified cgroup v2 and supported Docker driver | `stat -fc %T /sys/fs/cgroup` returns `cgroup2fs`; `docker info --format '{{.CgroupVersion}} {{.CgroupDriver}}'` shows v2 and cgroupfs on runit, systemd or cgroupfs on systemd. The owner must be able to perform its private leaf removal/readback probe. | Manager detection or removal can exit before the first document (see the owner log, e.g. `probe_removal: UnsupportedPlatform`). There is no guaranteed published reason for a failure before the runtime directory exists. |
+| Manager deadlines and readiness gate | On systemd read `systemctl show "$unit" -p TimeoutStartUSec -p TimeoutStopUSec -p WatchdogUSec` (93, provisionally 191, and 90 s). On runit inspect the generated run/finish/check scripts, use `sv -w 93 start "$service"` and `sv -w 227 stop "$service"`. | A short systemd limit produces PID 1's `Result=timeout` and may pre-empt the owner's diagnostic. An admitted owner that reaches its own 60 s deadline logs `not supervised 60s after admission` and exits 1. runit client expiry returns nonzero; its live owner continues to publish. |
+
+See [service-managers.md](service-managers.md) for the arithmetic and the
+two managers' treatment of a continuously refused host.
 
 ## One command
 
@@ -141,7 +156,7 @@ remaining objection is `public_ipv4()`. What the exit mode needs for
 
 ### Reading the host quarantine back
 
-Start steps 5, 6, 6b and 7 all publish the same `guard_unavailable` reason
+On the W4-E binary, start steps 5, 6, 6b and 7 all published the same `guard_unavailable` reason
 (`Blocked::reason()` maps `HostQuarantine | JournalReplay | GuardExecutors |
 Lifecycle` to `StatusReason::GuardUnavailable`), so the published document
 cannot say how far the start got. The side effects can:
@@ -192,7 +207,138 @@ the sampler already reads `supervised: true` out of the published document.
 rerunning `deploy` on a merged tree prints time-to-SUPERVISED without a second
 command.
 
-## W4-E measured: four runs on today's tree, both managers
+## W5-C live results on bf185f3
+
+The seven programs came from this worktree. The owner SHA-256 was
+`395ed4da9124b6901e227f5e307fa2f09001d00d96cccb35d744fad9b20fbb99`
+in both guests. The offline build used Rust 1.99 and static glibc on
+x86_64. The new lab-only gateway image uses a scratch base, omits tailscaled
+and the CA bundle, and carries unreviewed program bytes. This run used D9’s
+synthetic Mullvad peer. The reviewed program digests were untouched.
+
+The evidence root on the shared host is `/var/lib/vprlab-live/w5-c/runs/`.
+`run-w5c` contains both initial deploys and separate admission and inventory
+controls. Each `*-deploy.json` contains the guest samples, owner and manager
+readbacks, the loaded image identity, quarantine and staging evidence, and
+the crash and stop results. The extracted `*-status.json` files contain the
+verbatim owner documents.
+
+Run these commands from the worktree to reproduce the deployments and read the measurements.
+
+```sh
+lab() { python3 -I -B tools/live-lab/lab.py --lab-root /var/lib/vprlab-live/w5-c "$@"; }
+deploy() (
+    run=$1
+    guest=$2
+    shift 2
+    lab --run "$run" deploy "$guest" --bundle target/x86_64-unknown-linux-gnu/release \
+        --image target/w5c/gateway.tar --pin target/w5c/pin.json --release lab-w5c "$@"
+)
+# Each guest was booted and powered off separately. --keep leaves the stopped
+# installation for the guest-only control, whose cleanup removes it.
+lab --run run-w5c up r1
+deploy run-w5c r1 --keep
+lab --run run-w5c down r1
+lab --run run-w5c up r2
+deploy run-w5c r2 --keep
+lab --run run-w5c down all
+lab --run run-w5c-r1-final up r1
+deploy run-w5c-r1-final r1
+lab --run run-w5c-r1-final down all
+lab measure run-w5c --guest r1
+lab measure run-w5c --guest r2
+lab measure run-w5c-r1-final --guest r1
+```
+
+| Guest and run | First status / first settled BLOCKED from sampler T0 | Quarantine | SUPERVISED |
+|---|---|---|---|
+| R1 Void/runit, `run-w5c` | 0.11 / 0.74 s, `image_pin_mismatch` | ≤0.74 s | NOT REACHED in 100.42 s |
+| R2 Debian/systemd, `run-w5c` | 0.62 / 0.98 s, `image_pin_mismatch` | ≤0.98 s | NOT REACHED in 100.96 s |
+| R1 fresh repeat, `run-w5c-r1-final` | 0.10 / 0.69 s, `image_pin_mismatch` | ≤0.69 s | NOT REACHED in 100.55 s |
+
+The unchanged `measure` command labels the first settled publication
+“admitted”. It cannot timestamp the Rust admission verdict directly. On both
+guests the allocation was committed and both host-quarantine tables were
+read back. The owner reached the image inspection in step 6b. Neither
+staging file appeared. The first container write, step 7 guard fork, step 8
+attestation, activation and operation were NOT REACHED. All three deploys returned
+1 (`START_BLOCKED`). At stop the quarantine verifier reported
+`host_quarantine=Retained unverified (StopVerifier)` and returned 1.
+The host 1/5/15-minute loads at launch were 16.24/14.35/15.66 for R2
+and 17.34/19.32/18.07 for the final R1 run.
+
+**Review claim.** Both `run-w5c/*-inspect-check.txt` transcripts record a
+separate start with the installed binary under its native manager. An
+isolated, guest-only trace recorded the return from `inventory::verify` at
+`kernel/docker_inspect.rs:360`. It returned 40 on each guest. The release
+call site branches on any value other than 255 before entering the success
+path. Neither the success site nor the subsequent fork site fired. The
+instructions and load offsets are in `run-w5c/r1-inspect-instructions.txt`.
+This locates the first failure in the owner, before the child could send a
+Docker request. Neither release owner log names an unexpected descriptor.
+The mismatch and missing-registration printouts at `inventory.rs:678`
+and `:696` are test-only. The trace does not identify which fd failed.
+
+**Docker identity.** The configured digest for both guests was
+`sha256:60c30a0878642c1e9d516e8a701e0ad344d2f4806775c5fae0885a006a2acca9`.
+R1's raw `DriverStatus` was `[["driver-type","io.containerd.snapshotter.v1"]]`.
+It resolved the manifest to that same image ID with the named repo digest. R2's
+classic store reported
+`sha256:878e8e2fb2811bff1d0a72d194c4c0881003d08296e2b9b974e72ae20aa4941a []`.
+The manifest lookup returned 1. Even after repairing inventory, this R2
+identity cannot satisfy the current manifest-as-content-ID contract in
+`runtime/container.rs:93` and `:253`. No reviewed local pin was issued.
+The unmodified driver and inspect outputs are in
+`run-w5c-r1-final/r1-image-store.txt` and `run-w5c/r2-image-store.txt`.
+
+Both LSM lists included AppArmor. Docker advertised
+`name=apparmor,profile=default` on R1 and `name=apparmor` on R2. Each
+kernel listed `docker-default (enforce)`. R1 booted kernel 6.18.64_1 with
+`apparmor=1 security=apparmor`, AppArmor 4.1.8_1 and the Void stage-1
+profile loader. R2 booted 6.12.113+deb13-cloud-amd64. Each raw observation
+is in `run-w5c/<guest>-apparmor.txt`. These are kernel and daemon checks;
+the product did not reach a running gateway for process-label readback.
+
+**Native readiness controls.** R1's owner PID 2636 and watchdog child 2642
+occupied their separate native leaves. Its live stamp was `starting`,
+status `blocked image_pin_mismatch`. The live check returned 1,
+`Some(NotSupervised)`. With forwarding disabled separately in the disposable
+guest, `sv -w 93 start` returned 1 after 93.53 s. PID 3690 and invocation
+`0cdbfe62327a574168736c5872c26c69` persisted, publishing
+`host_ipv4_forwarding_disabled`. A subsequent intentional SIGKILL produced
+a verified replacement owner in 5.622 s and a fresh invocation in 5.682 s.
+The initial R1 deploy's 0.052 s “replacement pid” was the `timeout`
+process running finish. The corrected collector checks the new process name
+before recording the timestamp. The final fresh R1 deploy observed a verified
+owner replacement in 5.190 s and a new invocation in 5.270 s. The original
+samples are preserved.
+R2's primary deploy read back `TimeoutStartUSec=1min 33s`,
+`TimeoutStopUSec=3min 11s` and `WatchdogUSec=1min 30s`. Its owner logged
+`vprouter-owner: not supervised 60s after admission: blocked image_pin_mismatch`.
+The status log retained `StatusText=blocked image_pin_mismatch`.
+It took 6.437 s to a verified replacement owner and 6.518 s to a fresh
+invocation after SIGKILL.
+
+With R2 guest forwarding disabled, the three start jobs expired at 93.127,
+93.223 and 93.204 s. At 296.879 s from the first start, PID 1 logged
+`Start request repeated too quickly.`. The service was failed/failed,
+`NRestarts=3`, `Result=timeout`. Each post-stop log retained
+`StatusText=blocked host_ipv4_forwarding_disabled`. The supplemental
+control expected the literal `Result=start-limit-hit` and exited 1. The
+three journal start/expiry pairs, refused fourth start, final properties and
+three preserved log records were then checked directly. See
+`run-w5c/r2-admission.txt`, `r2-admission-journal.txt` and
+`r2-admission-validation.txt`. Both controls restored guest forwarding
+and removed their installations.
+
+The final R1 deployment also removed its installed files. `down all` left
+no QEMU process under the lab account. The two run logs contain 28 host
+guard records and zero violations. Host link names after teardown were
+`lo enp3s0 tailscale0 docker0`. The temporary lab image tag was removed
+after verifying its exact content ID. The raw combined timing transcript
+is `run-w5c/measure.stdout.txt`.
+
+## W4-E measurements on the earlier runtime, both managers
 
 Bundle: the seven `release.BINARIES` built from this worktree with
 `build_recipe()`'s environment (`CARGO_BUILD_JOBS=4` lowered to 2 on this host,
@@ -540,7 +686,7 @@ Both halves of WP-O request 4 are closed on this tree; nothing was deleted.
   as a clean run's stop point; the run artefacts now say `# this run only:
   bytes after N`.
 
-## NOT_TESTED
+## WP-T and W4-E limitations
 
 * **SUPERVISED, on either manager.** No run has reached it, in WP-T or in
   W4-E: both managers are blocked on the guard seam (`Seam::Lifecycle`, start
@@ -608,13 +754,67 @@ evidence asks for, with the file and line, and nothing was changed here.
    manager-specific. If the runtime dir is meant to be the stable interface,
    the systemd path should write the same two files.
 
-A fifth, for the integrator rather than a runtime WP:
-`release.OWNER_START_TIMEOUT_SECONDS = 30`
-(`tools/release_engineering/release.py:67`, already commented as a placeholder)
-is shorter than the product's 60 s `READINESS_BOUND`, so on systemd the owner is
-killed by its unit before it can reach its own bound. Whatever the final value
-is, it has to be **greater** than `READINESS_BOUND`, or the owner's own typed
-give-up is unobservable under systemd.
+   **W5-C disposition of request 4.** The public document already carries
+   `invocation` on both managers. Packaging uses that interface and each
+   manager's native readiness proof. No systemd copies of runit-private files
+   are required.
+
+5. **W5-C resolved the 30 s systemd timeout packaging request.** The generated
+   93 s start covers immediate admission and the 60 s runtime bound. A late
+   transition out of refused admission needs the one-shot extension below.
+
+### W5-C runtime requests on bf185f3
+
+- At `attachment/operational/running/stop.rs:111` and `:123`, W5-B
+  owns the checked guard stop totals. At `runtime/stop.rs:141`, W5-F
+  should expose the total from entering owner teardown to returning its
+  report. Specify whether that total includes the terminal executor wait,
+  fallback Docker stop and terminal journal. At `runtime/manager.rs:1083`
+  report any change to the separate finish verifier. On integration, use
+  the named aggregate(s) in the release budget test and retire the interim
+  14 s reserve. This base has no Rust aggregate for the full owner teardown.
+
+- Preserve the strict inventory check at `kernel/docker_inspect.rs:360`.
+  In the owner path, lifetime-register and drop its long-lived descriptors
+  with their exact identities, including resources created at
+  `runtime/manager.rs:628`, `:665`, `:692` and the allocation store in
+  `vprouter-core/src/allocation.rs:297`. Re-run the pinned R1 case to
+  establish which registrations are missing, and distinguish a descriptor
+  refusal from a digest mismatch at `runtime/container.rs:252`. A typed,
+  value-free reason would keep descriptor contents out of release logs.
+  The R1 trace in the W5-C results localizes the refusal to inventory before the fork.
+
+- At `runtime/manager.rs:804` (first admitted verdict before synchronous
+  `advance`), give a late successful systemd admission one fresh readiness
+  window, using a typed main-PID `EXTEND_TIMEOUT_USEC` in
+  `supervision/notify.rs:64`. Send it before the existing manager deadline;
+  give the clock 60 s plus one 15 s dispatch allowance. Send it once per
+  initial start transaction. Continuous refusals and later admitted retries
+  must never renew it. Keep READY gated on step 8.
+- At `runtime/manager.rs:717` and `:806`, apply the same absolute
+  admission deadline to retries and to attestation itself. A synchronous
+  retry entering just before expiry can occupy another 10 + 35.5 s before
+  the loop checks its clock. Split/poll long steps or refuse when insufficient
+  budget remains. `runtime/replay.rs:71` always supplies
+  `deadline_passed: false`; the 90 s old-scope wait in
+  `runtime/reconcile.rs:31` also cannot elapse in one admitted 60 s window.
+  Carry recovery time across invocations or handle it before starting the
+  admitted clock.
+- At `runtime/guard.rs:146`, distinguish acknowledgement from a terminal,
+  verified stop. `guard_lifecycle/engine.rs:299` reports Stopping *before*
+  the five verbs. `runtime/guard.rs:188` then gives executor completion only
+  15 s, while review found up to about 58 s in the guard on this base. Service the guard through
+  terminal evidence before starting the executor wait. At
+  `runtime/manager.rs:914` keep polling and feeding the independent runit
+  watchdog on verified progress during this sequence. Journal terminal at
+  `runtime/stop.rs:161` still needs a bounded producer. Exercise the whole
+  stop on both managers without increasing a runtime deadline.
+
+### Operator guide
+
+Update `agent-guide.md:283` to give the 93 s systemd start job and
+`sv -w 93 start`. At `agent-guide.md:287` give 191 s for systemd owner stop
+and `sv -w 227 stop` for the runit caller.
 
 ## W4-E item 5: a reproducibility **candidate** for `worker_enroll`
 

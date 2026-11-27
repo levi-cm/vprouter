@@ -49,6 +49,58 @@ pinned `cgroup.events`/`cgroup.procs`/parent descriptors, the `/proc/self/fd`
 target spelling, and the `RemovedOriginal` proof. Only the parent directory
 differs (`Domains::scope_parent`).
 
+## Manager start, stop and admission refusal
+
+The generated unit and runit scripts use the budgets below. Times are in seconds.
+The Rust deadlines govern individual operations. The packaging reserves one
+feed interval for dispatch, local I/O and publication. A blocked filesystem,
+kernel reap or unscheduled process has no proven wall-clock bound.
+
+| Operation | Calculation from the Rust start/stop paths | Manager setting |
+|---|---|---|
+| First start | systemd calls in detect, capture and invocation: 3 × 2 (`supervision/systemd.rs::manager`), removal-probe `cgroup::DRAIN` 2, first `admission::BOUND` 10, `manager::READINESS_BOUND` 60, dispatch allowance 15 | `TimeoutStartSec=93`; runit client `sv -w 93 start <service>` |
+| Inside readiness | `quarantine::BOUND` 10 + `container::WORST_CASE` 35.5 = 45.5. Two inspections at 3.5 and three zero-grace verbs at 9.5 include the failed-start cleanup. Steps that follow have at most 14.5 on this accounting. | Counted once within 60. The clock starts at the admitted verdict. |
+| Liveness | `runtime/watchdog.rs` and `supervision/runit.rs` agree on feed 15, heartbeat freshness <45 and watchdog 90. | `WatchdogSec=90` after READY; runit's independent ManagerWatchdog is armed at startup. |
+| Guard stop (provisional) | On bf185f3, `STOP_VERB_BUDGET` = 16 and `CONTAINER_STOP` = 28. The review found 9 s for DaemonStop versus its declared 7, and about 15 s for pre-O1 Offline versus its declared 3. Packaging reserves 44 + 2 + 12 = 58. | The declared 44 s and the 45 s heartbeat contract do not bound those paths. W5-B owns the corrected guard total and its proof. |
+| Owner stop (provisional) | Reserve an in-flight start turn 60, stop acknowledgement 15, guard 58, executor `finish_terminal` wait 15, fallback Docker stop 28 and 15 for local work including journal/notify. | `TimeoutStopSec=191`. PID 1 times its post-stop verifier separately. Replace the provisional owner arithmetic with W5-F's stop-path total on integration. |
+| runit finish (provisional) | Two leaf drains (2 × 2) + quarantine Verify 10 + abnormal restart delay 5 + dispatch 15 = 34. | `./finish` passes both runsv arguments through `timeout --foreground -k 1 34`. On this base the verifier only drains and verifies. Recheck this bound against W5-F’s finish path. |
+| runit stop client | Owner 191 + finish 34 + kill grace 1 + client polling margin 1. | `sv -w 227 stop <service>`. Timeout returns a nonzero client status. |
+
+**An admission refusal leaves protected consumers waiting.** The owner
+publishes the host reason in `status.json` and re-probes with a 5–60 s backoff.
+Only step 8's attestation can send READY or produce a passing runit stamp.
+
+- **systemd** gives each invocation a finite start job. A persistent refusal
+  times out at 93 s, followed by the ordinary stop verifier and a 5 s restart
+  delay. Three failed starts exhaust the limit. The 1450 s interval covers
+  three complete attempts including TERM, the bounded status query and
+  ExecStopPost. The unit logs PID 1's last `StatusText` before the finish
+  verifier writes the terminal document. After correcting the host, use
+  `systemctl reset-failed <unit>` and start it. A dependent requiring and
+  ordered after this unit fails its start job on timeout.
+  Debian R2 retained `Result=timeout` when the fourth request hit the
+  limit. The manager journal and `NRestarts=3` distinguish that final
+  state from the earlier restarting invocations.
+- **runit** keeps the owner and its independently fed watchdog up while the
+  host is refused. `sv -w 93 start <service>` times out for the caller. A
+  later successful probe can advance the same invocation. Boot consumers
+  must test the command's exit code before launching. A plain `sv up`
+  requests a start and provides no containment evidence. The native
+  `./check` requires the same invocation and boot, a supervised stamp less
+  than 45 s old, and a live owner in its leaf.
+
+Neither template enables the service at installation. Extending every refused
+probe forever would leave systemd jobs ordered behind a permanently unsuitable
+host pending indefinitely. The packaging instead caps persistent refusals.
+One extension **at first successful admission** is needed if a previously
+refused host becomes suitable late in a systemd start window. See the
+owner request in `deploy.md`. Healthy watchdog feeds alone carry no readiness
+or start-extension authority.
+
+The portable operator interface is `status.json` (including `invocation`)
+and `control.sock`. The runit stamp also proves native leaf membership for
+`./check`. PID 1 owns the systemd invocation and readiness transaction.
+
 ## runit specifics
 
 **Provenance** (`runit::provenance`). The checks are:
@@ -141,8 +193,12 @@ the owner unit must allow cgroupfs writes there (no `ProtectControlGroups=`).
   `RemovalRefusal`, finish arguments, feed protocol, notify env/encoding).
 - Privileged tests run only under `/sys/fs/cgroup/vprouter-v2-test-<nonce>/`
   and one throwaway runit service `/etc/sv/vprouter-v2-test-<nonce>`.
-- **NOT_TESTED:** live systemd (transient scopes, `READY=1`/`WATCHDOG=1`
-  against a real PID1, and the probe under the owner unit). WP-J R2 covers
-  these. Step 8 over a real product guard and executors on either manager
-  is NOT exercised: the product fork does not exist yet
-  (`owner-runtime.md`, step 7).
+- In W5-C, R2's owner passed the removal probe in its real systemd unit.
+  PID 1 reported the generated deadlines and retained the blocked status.
+  R1's owner and independent watchdog occupied their native leaves. A held
+  admission refusal outlived the 93 s readiness client in the same PID and
+  invocation. The raw documents and commands are in [deploy.md](deploy.md).
+- **NOT_TESTED on bf185f3.** Step 8, positive typed readiness and the guard
+  and executor leaves on either manager, a live systemd READY and subsequent
+  watchdog cycle, and native runit watchdog expiry after lost feeds. The R1
+  check returned `Some(NotSupervised)`. The runit release remains blocked.

@@ -57,15 +57,32 @@ def digest(data):
 RETIRED_PRODUCT_MARKERS = ('orchestrate.py', 'python3', '/etc/vprouter/',
                            'vprouter@', 'docker-compose')
 
-# P55 §3.4: the owner notifies `READY=1` only once it is supervised AND
-# contained — never at exit READY — so startup is a bounded transaction. With
-# `TimeoutStartSec=infinity` an owner that never becomes contained would hang
-# the boot job forever instead of failing closed, which is the opposite of the
-# fail-closed contract, so this value must stay a finite number of seconds.
-# It is a placeholder bound, not a measured budget: WP-L measures the real
-# time-to-SUPERVISED and the integrator sets the final value.
-OWNER_START_TIMEOUT_SECONDS = 30
-OWNER_STOP_TIMEOUT_SECONDS = 30
+# Packaging stays usable without a Rust source tree. test_release checks these
+# budgets against the runtime. One feed interval reserves dispatch, local I/O
+# and status publication; it is a packaging allowance, not a Rust deadline.
+OWNER_FEED_SECONDS = 15
+OWNER_WATCHDOG_SECONDS = 90
+READINESS_SECONDS = 60
+# Three systemd manager calls (detect, capture, invocation), removal-probe
+# drain, first admission child, then READINESS_BOUND (includes 10s quarantine
+# and 35.5s step 6b). runit's readiness client uses the same outer window.
+OWNER_START_TIMEOUT_SECONDS = 3 * 2 + 2 + 10 + READINESS_SECONDS + OWNER_FEED_SECONDS
+# TERM may arrive during a synchronous start turn. Allow that turn, stop
+# acknowledgement, the whole guard ladder, executor finish_terminal, owner
+# fallback Docker stop (3 * (3 + STOP_GRACE) + STOP_SLACK), and publication.
+# bf185f3 declares 44 s. Review found another 2 s in DaemonStop and up to
+# 12 s in pre-O1 Offline. Reserve those paths until W5-B/F supply their totals.
+REVIEWED_STOP_RESERVE_SECONDS = 2 + 12
+OWNER_STOP_TIMEOUT_SECONDS = (READINESS_SECONDS + 15 + 44 + REVIEWED_STOP_RESERVE_SECONDS
+                              + 15 + 28 + OWNER_FEED_SECONDS)
+# Two leaf drains, quarantine Verify, abnormal restart delay, local I/O.
+RUNIT_FINISH_TIMEOUT_SECONDS = 2 * 2 + 10 + 5 + OWNER_FEED_SECONDS
+# timeout's final kill grace and one second for sv's observation of down.
+RUNIT_STOP_WAIT_SECONDS = OWNER_STOP_TIMEOUT_SECONDS + RUNIT_FINISH_TIMEOUT_SECONDS + 2
+# A main process that cannot refresh its start transaction gets three attempts.
+# PID 1 times TERM and ExecStopPost separately; even full-length failures and
+# their RestartSec sleeps must fall inside one rate-limit window.
+OWNER_START_LIMIT_SECONDS = 3 * (OWNER_START_TIMEOUT_SECONDS + 2 * OWNER_STOP_TIMEOUT_SECONDS + 3 + 5) + 1
 
 
 def require_product_path(files):
@@ -174,9 +191,13 @@ def services(manager, deployment, release):
                 '# vprouter-v2-owner@' + d + '.service.\n'
                 '[Unit]\nDescription=vprouter v2 deployment owner %i\n'
                 'Wants=network-online.target\nAfter=network-online.target\n'
-                'StartLimitIntervalSec=60\nStartLimitBurst=3\n'
-                '[Service]\nType=notify\nNotifyAccess=main\nWatchdogSec=90\n'
+                f'StartLimitIntervalSec={OWNER_START_LIMIT_SECONDS}\nStartLimitBurst=3\n'
+                '[Service]\nType=notify\nNotifyAccess=main\n'
+                f'WatchdogSec={OWNER_WATCHDOG_SECONDS}\n'
                 'ExecStart=' + owner + ' run --manager systemd --deployment %i\n'
+                # The verifier publishes the stop result. Preserve the last
+                # native STATUS= (including a refused admission) in owner.log.
+                'ExecStopPost=-/usr/bin/timeout -k 1 2 /usr/bin/systemctl show --property=StatusText %n\n'
                 'ExecStopPost=' + owner + ' finish --manager systemd --deployment %i\n'
                 'User=root\nGroup=root\nSlice=system.slice\n'
                 'Restart=on-failure\nRestartSec=5\n'
@@ -209,12 +230,16 @@ def services(manager, deployment, release):
         # Without `down`, runsv starts the service the moment the directory is
         # linked into /var/service.
         add(service + '/down')
-        add(service + '/run', '#!/bin/sh\nexec 2>&1\nexec ' + owner +
+        add(service + '/run', '#!/bin/sh\n'
+            f'# Wait for containment: sv -w {OWNER_START_TIMEOUT_SECONDS} start {service}\n'
+            f'# Wait for shutdown: sv -w {RUNIT_STOP_WAIT_SECONDS} stop {service}\n'
+            'exec 2>&1\nexec ' + owner +
             ' run --manager runit --deployment ' + d + '\n', 0o755)
         # runsv calls ./finish with exactly two arguments, the exit code (or
         # -1) and the wait status low byte; `parse_finish_args`
         # (supervision/runit.rs:551) accepts no other arity.
-        add(service + '/finish', '#!/bin/sh\nexec ' + owner +
+        add(service + '/finish', '#!/bin/sh\nexec timeout --foreground -k 1 ' +
+            str(RUNIT_FINISH_TIMEOUT_SECONDS) + ' ' + owner +
             ' finish --manager runit --deployment ' + d + ' "$1" "$2"\n', 0o755)
         # runit has no readiness protocol: `sv check` asks the owner, which
         # answers from its own supervision.json stamp.

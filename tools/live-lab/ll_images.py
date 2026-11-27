@@ -137,7 +137,9 @@ DOCKER_DAEMON = {"exec-opts": ["native.cgroupdriver=cgroupfs"], "log-driver": "j
                  "iptables": True, "ip6tables": True}
 
 R1_SERVICES = ("sshd", "docker")
-R1_APPEND = "console=ttyS0 root=/dev/vda rw rootfstype=ext4 net.ifnames=0 panic=10 quiet"
+# runit-void-apparmor loads /etc/apparmor.d in stage 1, before dockerd.
+R1_APPEND = ("console=ttyS0 root=/dev/vda rw rootfstype=ext4 net.ifnames=0 panic=10 quiet "
+             "apparmor=1 security=apparmor")
 
 
 def ensure_keys(lab: pathlib.Path, runner: Runner = run) -> dict:

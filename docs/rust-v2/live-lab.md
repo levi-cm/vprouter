@@ -39,7 +39,7 @@ Code lives in `tools/live-lab/`, stdlib Python only, always run as `python3 -I -
 | `ll_faults.py` | validated guest-side fault templates: kill-process, drop-wg, block-handshake, reboot |
 | `ll_deploy.py` | installs one built bundle + gateway image into a guest, starts, observes, crashes, stops and verifies it |
 | `ll_report.py` | redacted JSON + Markdown run report |
-| `manifest.json`, `void-lock.json` | pins: packages, sha256 of every one of the 142 `.xbps` files, guest specs |
+| `manifest.json`, `void-lock.json` | pins: packages, sha256 of all 171 `.xbps` files, guest specs |
 | `test_live_lab.py` | unit tests (no root, no QEMU, no network) |
 
 ## Commands
@@ -209,6 +209,23 @@ Exact sequence: `tools/live-lab/dod-dry-run.sh`. Every step ran under the guard,
 | faults on R1 (run-dod-2) | block-handshake in netns `vprlab-t`: apply → table present → revert → none left; reboot back after 50.8 s; kill-process dry-run |
 | `down all` | both powered off from inside the guest (17 s total); no `vprlab-qemu` process left |
 
+## Router guest AppArmor (W5-C)
+
+R1 boots the locked Void kernel with `apparmor=1 security=apparmor`. The
+`apparmor` dependency `runit-void-apparmor` installs
+`/etc/runit/core-services/09-apparmor.sh`. Stage 1 mounts securityfs and
+runs the profile loader before stage 2 starts Docker. The lock adds 29 signed
+package downloads to the original 142 without changing an existing package
+digest. Rebuild R1 after updating the lock; an older raw image carries its
+old boot command line in `build.json`.
+
+Both deploy collectors retain the raw LSM list, the kernel's
+`docker-default (enforce)` line and Docker's JSON SecurityOptions. They also
+save DriverStatus and inspect the image loaded by tag for its ID and repo digests. The
+command requires all three before returning a successful deploy verdict.
+These readbacks are independent of how far the product owner advanced.
+The step-6b runs and their raw records are in [deploy.md](deploy.md).
+
 ## Product deployment (2026-11-27, WP-T)
 
 Full detail, with every measurement and its provenance, is in
@@ -244,8 +261,10 @@ because every Rust crate is read-only to this WP.
 - **The gateway image pin is store-specific.** R1 (containerd image store)
   resolves the pinned manifest digest; R2 (classic store) knows the loaded
   image only by its config digest and has no repo digest, so the pinned
-  reference does not exist there and `deploy` records a run problem. A pin
-  record has to be produced by the daemon that will run the image.
+  reference does not exist there and `deploy` records a run problem.
+  Step 6b on bf185f3 derives the content ID from the configured manifest digest.
+  The provisional platform requirement and the independent pre-fork inventory
+  refusal on both stores are documented in [deploy.md](deploy.md).
 - **`systemctl reset-failed` before the measured start**, so an earlier
   burst-limited failure is not recorded as this run's startup behaviour. The
   limit itself is untouched.

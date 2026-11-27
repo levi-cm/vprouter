@@ -9,7 +9,7 @@
       "base-minimal", "runit-void", "eudev", "linux6.18", "dracut", "kmod", "iproute2",
       "iputils", "openssh", "bash", "curl", "nftables", "iptables-nft", "docker",
       "wireguard-tools", "tcpdump", "e2fsprogs", "ca-certificates", "procps-ng",
-      "util-linux", "shadow", "coreutils"
+      "util-linux", "shadow", "coreutils", "apparmor"
     ]
   },
   "debian": {

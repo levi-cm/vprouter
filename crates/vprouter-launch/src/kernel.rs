@@ -3762,6 +3762,12 @@ impl Survivor {
     pub fn reap_exited(&self) -> Result<bool> {
         Ok(self.reap_status()?.is_some())
     }
+    /// The reaped raw wait status (`WIFEXITED`/`WIFSIGNALED` only), `None`
+    /// while the child lives. Read-only; used by the owner to classify a
+    /// guard's end (D3).
+    pub(super) fn wait_status(&self) -> Result<Option<i32>> {
+        self.reap_status()
+    }
     pub fn pid(&self) -> u32 {
         self.pid
     }

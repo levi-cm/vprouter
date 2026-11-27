@@ -28,8 +28,12 @@
 //! Once step 7 produced a guard ([`super::guard::Slot`]), every tick services
 //! it, folds its `GuardProgress` into the published condition
 //! ([`status::guard_condition`]), gates the watchdog feed on it, forwards
-//! `control.sock` enrollments to it unread, and a guard `Failed` report or
-//! death takes the P55 §2.4 guard-death path (FAILED, stop, exit 1).
+//! `control.sock` enrollments to it unread. A terminal guard is classified
+//! by [`guard::classify`] (integrator decision D3): exit 0 without an owner
+//! stop starts a new lifecycle at once; a failed report, nonzero exit,
+//! signal or lost heartbeat takes the guard-death path (executors proven,
+//! new lifecycle after backoff). Unproven executors stop the owner, exit 1.
+//! A lifecycle is never resumed.
 use super::super::supervision::{
     Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain, RunitPaths, runit,
 };
@@ -502,6 +506,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
     let mut lifecycle_started = false;
     let mut readiness = Readiness::default();
     let mut guard_failed = false;
+    let mut terminal: Option<guard::Next> = None;
     loop {
         let now = Instant::now();
         // Runit: the watchdog's death is fatal.
@@ -537,17 +542,49 @@ pub(super) fn run(argv: &Argv) -> i32 {
                     status::guard_condition(p, owner.attested)
                 }),
             };
+            if matches!(condition, Condition::Failed(_)) {
+                terminal = Some(guard::classify(
+                    slot.ended(),
+                    slot.progress(),
+                    signals.stop_requested().unwrap_or(true),
+                ));
+            }
             if condition != owner.condition {
                 let _ = notify.send(Notification::Status(&status_line(condition)));
                 if let Err(e) = owner.publish(condition) {
                     return fail("publish", e);
                 }
             }
-            if matches!(condition, Condition::Failed(_)) {
-                // P55 §2.4 guard death: the executors already fired inside
-                // the slot; terminalize through the stop sequence, exit 1.
-                guard_failed = true;
-                break;
+        }
+        // D3: a terminal guard never resumes. The executors already fired
+        // inside the slot; prove them, drop the lifecycle and start a new one
+        // through admission + host quarantine readback (the fresh host audit).
+        match terminal.take() {
+            None => {}
+            Some(guard::Next::Stop) => break,
+            Some(next) => {
+                let executors = owner
+                    .guard
+                    .as_mut()
+                    .map_or(stop::StepStatus::NotStarted, |g| g.finish_terminal());
+                if executors == stop::StepStatus::Failed {
+                    // Containment is unproven: the guard-death stop path,
+                    // exit 1, and the manager restarts the owner.
+                    guard_failed = true;
+                    break;
+                }
+                owner.guard = None;
+                owner.attested = false;
+                readiness = Readiness::default();
+                next_probe = match next {
+                    guard::Next::NewLifecycleNow => now,
+                    _ => now + backoff.next_delay(),
+                };
+                eprintln!("vprouter-owner: guard ended ({next:?}); new lifecycle");
+                let _ = notify.send(Notification::Status(&status_line(Condition::Starting)));
+                if let Err(e) = owner.publish(Condition::Starting) {
+                    return fail("publish", e);
+                }
             }
         }
         // Step 4 and onwards: one admission probe at a time.

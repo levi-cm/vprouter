@@ -207,6 +207,9 @@ impl Slot for LabSlot {
         // No expiry executors exist in this lab.
         super::stop::StepStatus::NotTested(super::Seam::Executors)
     }
+    fn ended(&self) -> Option<super::guard::GuardEnd> {
+        self.ended
+    }
 }
 
 fn until(what: &str, bound: Duration, mut done: impl FnMut() -> bool) -> Result<(), String> {

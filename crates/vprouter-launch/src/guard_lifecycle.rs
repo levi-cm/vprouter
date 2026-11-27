@@ -17,6 +17,7 @@ pub(crate) mod engine;
 #[cfg(test)]
 pub(crate) mod lab;
 pub(crate) mod product;
+pub(crate) mod spine;
 #[cfg(test)]
 mod tests;
 

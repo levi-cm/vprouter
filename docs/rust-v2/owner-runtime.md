@@ -260,27 +260,120 @@ admission with a fresh guard. No new `guard_link` variant was added.
   with the same gating. The feeds are monotonic 16-byte frames, the WP-A
   wire format. `status.json` is re-published at every feed.
 
-## Reconciliation (`reconcile.rs`, pure)
+## Crash and reboot reconciliation
 
-| journal       | boot     | scopes        | container        | outcome                                      |
-|---------------|----------|---------------|------------------|----------------------------------------------|
-| ambiguous     | *        | *             | *                | Blocked (`ambiguous_resources`)              |
-| *             | *        | unreadable    | *                | Blocked                                      |
-| *             | *        | *             | foreign          | Blocked                                      |
-| none          | *        | populated     | *                | Blocked                                      |
-| none          | *        | absent/quiet  | *                | Fresh                                        |
-| terminal/live | previous | populated     | *                | Blocked (contradiction)                      |
-| terminal/live | previous | absent/quiet  | *                | TerminalByReboot                             |
-| terminal      | same     | populated     | *                | WaitOldScopes{kill at deadline}              |
-| live          | same     | populated     | *                | WaitOldScopes{no kill}; Blocked at deadline  |
-| terminal/live | same     | absent/quiet  | stopped/running  | RestartContainer (fresh guard, same id)      |
-| terminal/live | same     | absent/quiet  | absent           | Fresh                                        |
+Step 6 reads the primary exit’s root-owned, single-link, mode-0600
+`namespaces.json` under its private state directory after host quarantine
+readback. Replay checks the allocation, primary/member names, owner epoch,
+attempt scope names and terminal binding. It compares complete boot UUIDs
+across exits. Two different previous boots are ambiguous.
 
-`WaitOldScopes` is bounded by 90 s. Once the deadline has passed, the same
-inputs resolve to a terminal decision. No outcome hands a previous
-generation's process to this owner. Exhaustive tests cover every input
-combination: they check the documented rows and the no-adopt and bounded-wait
-invariants.
+| Journal and observed resources | Decision |
+|---|---|
+| Torn, malformed, foreign, mixed boots, unreadable scope or unrecorded allocation scope | BLOCKED `ambiguous_resources` |
+| No journal and no attributable scopes | Fresh |
+| Validated previous boot, no surviving scope population | TerminalByReboot |
+| Previous boot with a populated scope | BLOCKED `ambiguous_resources` |
+| Same boot, old scopes populated | WaitOldScopes |
+| Old scopes still populated at the deadline without an authorized stop and verified drain | BLOCKED `ambiguous_resources` |
+| Validated quiet same-boot history and no container | Fresh |
+| Validated quiet same-boot history and a staged container | RestartContainer decision, currently blocked at the lifecycle seam |
+
+The first wait atomically records `CLOCK_BOOTTIME` and a digest of the boot
+and sorted lifecycle scope names in the deployment’s private
+`/run/vprouter-v2/<digest>/old-scopes-wait.json`. A poll returns to the
+manager loop immediately. The loop services TERM, control requests and the
+15 s watchdog feed, and schedules another probe after 5 s. It logs
+`phase=starting reason=waiting_for_old_scopes`. The published status document
+currently carries STARTING with no reason. The first poll at or beyond 90 s
+refuses further waiting. The 60 s admitted-to-supervised limit still ends
+an invocation. A manager restart on the same boot reads the original start
+time. A failed admission, busy allocation lock or stopped manager can prevent
+a poll from running at the deadline.
+
+**Kill rule.** Live journals never authorize a kill. The writer persists
+`BeginTerminal` before executor birth. A populated leaf can defer startup,
+and a current-boot guard’s recorded device/inode must match the open cgroup
+and its name at readback. Missing original placements, empty leaves without
+an original identity and same-name replacements are ambiguous. A stop needs
+verified terminal quarantine for all three scopes of the same generation,
+a fresh kernel identity check for every target, and readback on the original
+objects. The available replay type carries scope names and a boot ID.
+Original-owner retirement also requires native reap proofs. Recovery
+therefore issues no kill on this base. Histories that require the private
+custody validator cannot authorize restart on the strength of a quiet scope
+snapshot.
+
+**Container handoff.** With a validated previous boot and no staged container,
+step 6b receives TerminalByReboot and can create fresh. With a staged
+container, step 6b calls Docker start and accepts HTTP 304 for a running
+init. That leaves the original DATA namespace and WG link alive. Product
+replay refuses this handoff with the lifecycle seam until 6b can verify the
+stop/start. An existing allocation lease held by a surviving executor can
+also stop step 5 before replay. Quarantine remains installed on refusal.
+
+### Fault matrix
+
+`fault_matrix_lab` is a single-threaded `harness = false` target. Run it as
+`sudo -n <fault_matrix_lab> --ignored < /dev/null` on the brief’s host. The
+component runner forks a fresh network namespace per case, uses the product
+quarantine child and records the time from signal injection through recovery
+readback. Each case verifies worker reaps, anonymous netns disposal, the
+test cgroup and runtime path removal, and the original host link inventory.
+
+| Checkpoint and signal | Observed readback | Signal through resolution on the bare host |
+|---|---|---:|
+| After host quarantine, SIGKILL | New process reads the committed allocation, matching quarantine and Fresh | 99 ms |
+| After replay, SIGKILL | Original and replacement both read Fresh. Malformed, truncated and foreign journals block with Matching quarantine | 179 ms |
+| During WaitOldScopes, SIGKILL | New process reads the original deadline, live holder survives, voluntary drain reads empty, same-name replacement blocks | 93 ms |
+| During WaitOldScopes, SIGKILL with the holder still live at 90 s | Persisted deadline expires, Blocked, holder remains live until lab release | 90,089 ms |
+| During WaitOldScopes, TERM | Owner signal latch, matching quarantine, original holder still live until explicit lab release | 135 ms |
+| Simulated reboot after SIGKILL | New process runs product replay on an offline journal with a lab-only historical boot ID, TerminalByReboot, original child reaped | 76 ms |
+
+The wait fixture supplies a historical guard identity and compares it to a
+real populated lab cgroup. The reboot fixture supplies historical namespace
+identities. These component cases exercise the checkpoints independently of
+product admission and service-manager startup. All six cleanup readbacks passed.
+The host retained exactly `lo enp3s0 tailscale0 docker0`.
+
+### R1/R2 requests and NOT_TESTED
+
+Run the service-managed cases on both admitted synthetic-Mullvad guests.
+At a checkpoint, the guest supervisor must bind the deployment, lifecycle,
+PID and start time before delivering a signal via pidfd. Record the signal,
+old and new process identities, journal generation and completions, elapsed
+time, host quarantine, and per-case process, cgroup, netns, container and
+runtime-directory cleanup. Collect service status, watchdog traffic and WAN
+capture throughout.
+
+- Kill the owner after quarantine, after replay, inside 6b and during the
+  wait. For 6b, synchronize after the exact ID is recorded and before the
+  staging pair is complete. Verify recovery of that ID.
+- Kill the released guard after three registered executors. Require three
+  timely, generation-bound terminal completions and a fresh lifecycle.
+  Kill one executor separately. Require its absence to prevent authorization
+  from an incomplete completion set.
+- Send TERM to the service during the wait. Check STOPPING, actual exit and
+  quarantine retention. Reboot a guest and verify its new boot ID, absence
+  of old processes and WAN capture before readiness.
+- For the same-boot DATA check, collect the positive control while the WG
+  link exists. Pause the replacement after 6b and before the new WG link is
+  created. The read-only lab commands below run as guest root in a private
+  case directory. Each releases its DATA namespace descriptor on exit.
+
+```sh
+umask 077
+"$lab" --ignored data-before "$digest" "$exit_id" < /dev/null > "$case_dir/data-before.json"
+"$lab" --ignored data-after "$digest" "$exit_id" "$case_dir/data-before.json" < /dev/null
+```
+
+The DATA probe binds the staged ID, Docker labels, start time, PID and
+`NetworkMode=none`. It enumerates public link kinds through a pinned DATA
+namespace and rechecks the init. The second sample requires the same
+container, a different init and namespace, and absence of the previously
+observed WG link. Actual gateway restart, terminal recovery kill, executor
+death, guest reboot, fresh guard admission, and these guest readbacks are
+**NOT_TESTED** on the bare host.
 
 ## control.sock (`control.rs`)
 

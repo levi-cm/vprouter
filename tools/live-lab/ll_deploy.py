@@ -1400,10 +1400,12 @@ def crash_script(manager, digest, seconds=40):
         "while [ \"$(date +%s)\" -le \"$end\" ]; do\n"
         f"  after=$({pid})\n"
         "  case \"${after:-0}\" in\n"
-        "    ''|0|\"$before\") ;;\n"
-        f"    *) printf 'restarted_at=%s\\nafter_pid=%s\\n' \"$(date +%s.%N)\" \"$after\"\n"
-        "       printf 'after_comm=%s\\n' "
-        "\"$(cat /proc/\"$after\"/comm 2>/dev/null || echo none)\"\n"
+        "    ''|0|*[!0-9]*|\"$before\") ;;\n"
+        "    *) after_comm=$(cat /proc/\"$after\"/comm 2>/dev/null || echo none)\n"
+        # runsv publishes its finish process in supervise/pid before the next run.
+        "       if [ \"$after_comm\" != vprouter-owner ]; then sleep 0.5; continue; fi\n"
+        "       printf 'restarted_at=%s\\nafter_pid=%s\\n' \"$(date +%s.%N)\" \"$after\"\n"
+        "       printf 'after_comm=%s\\n' \"$after_comm\"\n"
         # A pid change alone only shows the manager spawned something. Wait for
         # the replacement to publish its own invocation id: that is what proves
         # a new owner lifecycle rather than a reused runtime directory.

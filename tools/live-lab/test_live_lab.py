@@ -1359,7 +1359,8 @@ class DeployInstallerTests(unittest.TestCase):
             # A pid change alone would also match a respawned log service.
             self.assertIn("new_invocation_at", crash)
             self.assertIn('[ "$inv_after" != "${inv_before:-}" ]', crash)
-            self.assertIn("after_comm", crash)
+            self.assertLess(crash.index('if [ "$after_comm" != vprouter-owner ]'),
+                            crash.index("printf 'restarted_at="))
 
     def test_crash_and_stop_scripts_only_touch_this_deployment(self):
         for manager in ("runit", "systemd"):

@@ -826,7 +826,7 @@ impl NativeOwnerExecutors {
             .map(|actor| actor.child.lab_clone_native())
             .collect()
     }
-    #[cfg(test)]
+    /// Step 8 (`ExternalOwner::verify_leaf`): the pinned executor identities.
     pub(crate) fn identities(&self) -> Vec<ExecutorIdentity> {
         self.actors.iter().map(|a| a.identity.clone()).collect()
     }

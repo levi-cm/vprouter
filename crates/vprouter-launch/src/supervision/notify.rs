@@ -39,6 +39,26 @@ impl SupervisedContained {
     }
 }
 
+/// One leaf of the step-8 containment proof: `pid` lives in exactly the
+/// cgroup `leaf` (a path below the cgroup2 root, no leading slash) and that
+/// leaf lists it. Read-only; a vanished process or leaf is `CgroupMismatch`.
+pub(crate) fn verify_leaf(pid: u32, leaf: &str) -> Result<()> {
+    if pid <= 1 || leaf.is_empty() || leaf.split('/').any(|c| c.is_empty() || c == "..") {
+        return Err(Error::CgroupMismatch);
+    }
+    let body = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map_err(|_| Error::CgroupMismatch)?;
+    if super::cgroup::parse_membership(&body)? != leaf {
+        return Err(Error::CgroupMismatch);
+    }
+    let members = std::fs::read_to_string(format!("/sys/fs/cgroup/{leaf}/cgroup.procs"))
+        .map_err(|_| Error::CgroupMismatch)?;
+    if !members.lines().any(|m| m == pid.to_string()) {
+        return Err(Error::CgroupMismatch);
+    }
+    Ok(())
+}
+
 /// The four messages this runtime ever sends.
 #[derive(Debug)]
 pub(crate) enum Notification<'a> {

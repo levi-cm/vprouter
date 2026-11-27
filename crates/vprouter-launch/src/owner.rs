@@ -2416,6 +2416,37 @@ impl ExternalOwner {
             None => Ok(expiry.finished()),
         })
     }
+    /// Start step 8, one leaf of `SupervisedContained`: the guard lives alone
+    /// in its guard scope, or the expiry executor for `role` is pinned in its
+    /// own scope. Read-only; terminal owners and missing executors refuse.
+    pub(super) fn verify_leaf(
+        &self,
+        domains: &super::supervision::Domains,
+        role: super::supervision::Role,
+    ) -> Result<()> {
+        use super::supervision::Role;
+        if self.terminal.is_some() {
+            return Err(Error::ChildFailed);
+        }
+        let scope = match role {
+            Role::Guard => {
+                return super::supervision::verify_leaf(
+                    self.guard.child.pid(),
+                    &format!("{}/{}", domains.scope_parent(), domains.unit(Role::Guard)),
+                );
+            }
+            Role::ExpiryHost => 0,
+            Role::ExpiryTransport => 1,
+            Role::ExpiryData => 2,
+        };
+        let expiry = self.expiry.as_ref().ok_or(Error::LaunchUnavailable)?;
+        let identity = expiry
+            .identities()
+            .into_iter()
+            .find(|i| i.scope == scope)
+            .ok_or(Error::LaunchUnavailable)?;
+        super::supervision::verify_executor(domains, &identity)
+    }
     /// The terminal reason once this owner terminalized (guard death, failed
     /// report, deadline, channel loss). Every handle stays retained.
     pub(super) fn terminal_reason(&self) -> Option<Error> {

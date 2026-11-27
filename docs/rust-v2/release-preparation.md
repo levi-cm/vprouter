@@ -99,7 +99,7 @@ The full transition and durability matrices are in
 The systemd template is the owner's real unit, not an inert `/usr/bin/false`
 draft: `Type=notify`, `NotifyAccess=main`, `WatchdogSec=90`,
 `Restart=on-failure`, `RestartSec=5`, `StartLimitBurst=3` over
-`StartLimitIntervalSec=1366`, `KillMode=control-group`, CPU/memory/tasks
+`StartLimitIntervalSec=1450`, `KillMode=control-group`, CPU/memory/tasks
 accounting, `User=root`/`Group=root`, `Wants=`/`After=network-online.target`,
 `ExecStart=<release>/vprouter-owner run --manager systemd --deployment %i` and
 `ExecStopPost=<release>/vprouter-owner finish --manager systemd --deployment %i`.
@@ -108,8 +108,8 @@ Stopping is reported by `ExecStopPost`, never by an `ExecStop=` command. A
 live host remains OPEN, and the existing worker heartbeat limit45s is a separate
 guard obligation.
 
-The unit gives startup 93 s and owner stop 177 s. The runit readiness
-client waits 93 s, the stop client waits 213 s, and the finish verifier gets
+The unit gives startup 93 s and provisionally reserves 191 s for owner stop. The runit readiness
+client waits 93 s, the stop client waits 227 s, and the finish verifier gets
 34 s plus a 1 s termination grace. The native verifier receives the original
 runsv exit pair. systemd records the last native status text in the owner log
 before invoking its stop verifier. An operator can read the last admission
@@ -164,11 +164,14 @@ bytes. runit implements no readiness, cgroup killing/accounting, restart
 throttling or independent 90 s watchdog of its own, and copying these files does
 not create one. The owner substitutes all three — an owner-minted invocation id,
 a private `vprouter-v2/<digest>/{owner,watchdog}` subtree, a 90 s watchdog
-process and the `supervision.json` stamp `./check` reads — and that substitute
-is unproved on a live host, so `preflight()` keeps
-`runit_native_cgroup_watchdog_readiness` in `blocked_on` for every
-`manager == 'runit'` declaration. It is lifted only on R1 live evidence, never
-on the strength of these templates. Do not claim supervision equivalence.
+process and the `supervision.json` stamp `./check` reads. On R1 in
+`run-w5c`, the owner and its watchdog child occupied their separate native
+leaves. The stamp said `starting` with `blocked image_pin_mismatch`, and a
+live check returned `Some(NotSupervised)`, rc 1. Step 8 never attested a
+real guard and three executors, and the run did not exercise a 90 s lost-feed
+kill. Until the matching supervised stamp, passing check, occupied role
+leaves and watchdog expiry are observed, `preflight()` retains
+`runit_native_cgroup_watchdog_readiness` for every runit declaration.
 
 Future systemd native integration must put independently authenticated persistent
 quarantine/client guards before protected workload launch, not rely on After=

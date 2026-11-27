@@ -1,5 +1,7 @@
 """Offline behaviour tests; all filesystem mutations stay in TemporaryDirectory."""
+import ast
 import importlib.util
+import operator
 from pathlib import Path
 import re
 import unittest
@@ -269,6 +271,27 @@ class Services(unittest.TestCase):
             return number(file, rf'const {name}: (?:std::time::)?Duration = '
                                 rf'(?:std::time::)?Duration::from_secs\(([\d_]+)\);')
 
+        def total(file, name, inputs):
+            """Evaluate the named Rust budget's integer-second expression."""
+            match = re.search(rf'const {name}: (?:Duration|u64) = ([^;]+);', (src / file).read_text())
+            self.assertIsNotNone(match, (file, name))
+            expr = match[1].replace('Duration::from_secs(', '(').replace('.as_secs()', '')
+            expr = ' '.join(expr.replace(' as u64', '').split())
+
+            def value(node):
+                if isinstance(node, ast.Constant) and type(node.value) is int:
+                    return node.value
+                if isinstance(node, ast.Name):
+                    return inputs[node.id]
+                if isinstance(node, ast.BinOp):
+                    op = {ast.Add: operator.add, ast.Mult: operator.mul}[type(node.op)]
+                    return op(value(node.left), value(node.right))
+                if isinstance(node, ast.Tuple) and len(node.elts) == 1:  # Rust trailing comma
+                    return value(node.elts[0])
+                self.fail(f'unsupported budget expression in {file}: {name}: {expr}')
+
+            return value(ast.parse(expr, mode='eval').body)
+
         manager = 'runtime/manager.rs'
         runit = 'supervision/runit.rs'
         ladder = 'attachment/operational/running/stop.rs'
@@ -283,6 +306,7 @@ class Services(unittest.TestCase):
         self.assertLess(heartbeat, watchdog)
 
         readiness = seconds(manager, 'READINESS_BOUND')
+        self.assertEqual(r.READINESS_SECONDS, readiness)
         drain = seconds('supervision/cgroup.rs', 'DRAIN')
         admission = seconds('runtime/admission.rs', 'BOUND')
         dbus = number('supervision/systemd.rs', r'let end = .*? \+ Duration::from_secs\((\d+)\);')
@@ -307,14 +331,25 @@ class Services(unittest.TestCase):
 
         product = 'guard_lifecycle/product.rs'
         grace = number(product, r'const STOP_GRACE: u8 = (\d+);')
-        container = stages * (stage + grace)
-        guard = (sum(seconds(ladder, n) for n in ('WITHDRAW_BOUND', 'OFFLINE_BOUND', 'MONITOR_GRACE',
-                                                  'DAEMON_GRACE', 'LAUNCHER_GRACE'))
-                 + 2 * seconds(ladder, 'REAP_BOUND') + container + seconds(product, 'STOP_SLACK'))
-        self.assertLessEqual(guard, heartbeat)
-        wait = seconds('runtime/guard.rs', 'STOP_WAIT')
+        container = total(ladder, 'CONTAINER_STOP',
+                          {'STOP_GRACE': grace, 'STOP_SLACK': seconds(product, 'STOP_SLACK')})
+        fallback = stages * (stage + grace) + seconds(manager, 'STOP_SLACK')
+        parts = {name: seconds(ladder, name) for name in
+                 ('WITHDRAW_BOUND', 'OFFLINE_BOUND', 'MONITOR_GRACE', 'DAEMON_GRACE', 'LAUNCHER_GRACE', 'REAP_BOUND')}
+        guard = total(ladder, 'STOP_VERB_BUDGET', parts) + container
+        # Read the names used by the two owner stop call sites. W5-F changes
+        # the acknowledgement to a terminal wait. A new aggregate expression
+        # or sequence must trigger a packaging recheck at integration.
+        guard_file = 'runtime/guard.rs'
+        wait_arg = re.search(r'guard_wait: guard::([A-Z_]+),', (src / manager).read_text())
+        self.assertIsNotNone(wait_arg)
+        ack = seconds(guard_file, wait_arg[1])
+        finish_arg = re.search(r'fn finish_terminal\(&mut self\) -> StepStatus \{[^}]*?'
+                               r'Instant::now\(\) \+ ([A-Z_]+);', (src / guard_file).read_text(), re.S)
+        self.assertIsNotNone(finish_arg)
+        terminal = seconds(guard_file, finish_arg[1])
         self.assertEqual(r.OWNER_STOP_TIMEOUT_SECONDS,
-                         readiness + 2 * wait + guard + container + seconds(manager, 'STOP_SLACK') + feed)
+                         readiness + ack + guard + r.REVIEWED_STOP_RESERVE_SECONDS + terminal + fallback + feed)
         restart = seconds(runit, 'RESTART_DELAY')
         self.assertEqual(r.RUNIT_FINISH_TIMEOUT_SECONDS, 2 * drain + quarantine + restart + feed)
         self.assertEqual(r.RUNIT_STOP_WAIT_SECONDS, r.OWNER_STOP_TIMEOUT_SECONDS + r.RUNIT_FINISH_TIMEOUT_SECONDS + 2)

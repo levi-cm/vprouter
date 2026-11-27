@@ -70,7 +70,11 @@ OWNER_START_TIMEOUT_SECONDS = 3 * 2 + 2 + 10 + READINESS_SECONDS + OWNER_FEED_SE
 # TERM may arrive during a synchronous start turn. Allow that turn, stop
 # acknowledgement, the whole guard ladder, executor finish_terminal, owner
 # fallback Docker stop (3 * (3 + STOP_GRACE) + STOP_SLACK), and publication.
-OWNER_STOP_TIMEOUT_SECONDS = READINESS_SECONDS + 15 + 44 + 15 + 28 + OWNER_FEED_SECONDS
+# bf185f3 declares 44 s. Review found another 2 s in DaemonStop and up to
+# 12 s in pre-O1 Offline. Reserve those paths until W5-B/F supply their totals.
+REVIEWED_STOP_RESERVE_SECONDS = 2 + 12
+OWNER_STOP_TIMEOUT_SECONDS = (READINESS_SECONDS + 15 + 44 + REVIEWED_STOP_RESERVE_SECONDS
+                              + 15 + 28 + OWNER_FEED_SECONDS)
 # Two leaf drains, quarantine Verify, abnormal restart delay, local I/O.
 RUNIT_FINISH_TIMEOUT_SECONDS = 2 * 2 + 10 + 5 + OWNER_FEED_SECONDS
 # timeout's final kill grace and one second for sv's observation of down.

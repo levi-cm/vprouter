@@ -410,6 +410,17 @@ impl GuardOwner {
     pub fn journal(&self) -> JournalClient {
         JournalClient(self.client.clone())
     }
+    /// FROZEN wave-3 contract (integrator): the `LaunchSpec` the owner staged
+    /// for this lifecycle before forking this guard (P55 §2.4 start step 4,
+    /// §4.3: the owner runs `docker_lifecycle` create-or-start and the staging
+    /// producer). The returned spec is bound to this guard's journal
+    /// (`JournalClient::binds` holds for it). WP-P owns the body and may
+    /// choose the transport (gate exchange or owner-staged file + `binds`);
+    /// WP-Q only calls it. Until WP-P lands it refuses with
+    /// `LaunchUnavailable`, which the guard reports as `OwnerCustody`.
+    pub fn launch_spec(&self) -> Result<super::LaunchSpec> {
+        Err(Error::LaunchUnavailable)
+    }
     fn from_gate(channel: BorrowedFd<'_>, domains: super::supervision::Domains) -> Result<Self> {
         domains.verify_guard()?;
         let channel =

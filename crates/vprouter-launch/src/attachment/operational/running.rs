@@ -262,6 +262,17 @@ impl<D: Driver> Native<'_, D> {
 /// One-pointer continuation handle. `size_of` is exactly one pointer, enforced
 /// by `attachment.rs`'s
 /// `continuation_handles_do_not_inline_the_retained_owner_chain`.
+/// FROZEN wave-3 contract (integrator): what the enrollment role needs from a
+/// parked `Unenrolled` ladder. Both descriptors are borrowed from the retained
+/// handoff; neither is ever duplicated out of it.
+pub(crate) struct UnenrolledDaemon<'a> {
+    /// The connected, peer-checked LocalAPI stream of the `Unenrolled`
+    /// tailscaled (`EnrollmentContext::localapi`).
+    pub(crate) localapi: std::os::fd::BorrowedFd<'a>,
+    /// The DATA network namespace (`Placement::DataNamespace`).
+    pub(crate) data: std::os::fd::BorrowedFd<'a>,
+}
+
 pub(crate) struct PendingOperation<'g, D: Driver = super::activation::Product> {
     native: Option<Box<Native<'g, D>>>,
 }
@@ -315,6 +326,24 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
                 anchor: std::rc::Rc::new(()),
             })),
         })
+    }
+    /// FROZEN wave-3 contract (integrator): `Some` only while this ladder is
+    /// parked at BLOCKED `enrollment_required` with an `Unenrolled` daemon
+    /// running in DATA (P55 WP7 step 3). While parked, `poll` keeps returning
+    /// `Err(Error::DescriptorPolicy)` and the caller must RETAIN this
+    /// `PendingOperation`: dropping it stops the daemon. WP-R owns the body;
+    /// WP-Q only calls it to build the `EnrollmentContext`. Until WP-R lands
+    /// it is always `None`.
+    pub(crate) fn unenrolled(&self) -> Option<UnenrolledDaemon<'_>> {
+        None
+    }
+    /// FROZEN wave-3 contract (integrator): one bounded, nonblocking service
+    /// turn for a ladder parked at `enrollment_required` (whatever the parked
+    /// daemon and any installed executors need on their cadence). WP-Q calls
+    /// it on every guard engine tick while parked; WP-R owns the body. It
+    /// never relaxes a timing constant.
+    pub(crate) fn service_parked(&mut self) -> Result<()> {
+        Ok(())
     }
     /// Advance the ladder by exactly one step. `Ok(Some(..))` only once O1-O4
     /// have all completed; any failure quarantines and latches first.

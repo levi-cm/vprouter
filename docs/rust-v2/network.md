@@ -175,6 +175,31 @@ Exact API (WP-E A5 wires its activation audit to these):
 | `WireguardChild::deadline` / `renew` (parent half) | native-role wireguard.rs:1403 / 1378 |
 | `ConfinedWireguard::deadline` / `renew` (child half) | native-role wireguard.rs:807 / 819 |
 
+The widened secret-free audit (WP-N collected it, WP-R closed O1 over it):
+
+| Item | Location |
+| --- | --- |
+| `BoundLinks::observe_public_evidence(host, transport, data, samples)` | guarded/activation.rs:270 |
+| `PublicEvidence` (`samples`, `audited_host`) | guarded/activation.rs:659 / 673 / 677 |
+| `MAX_EVIDENCE_SAMPLES` (2) / `MAX_EVIDENCE_ROWS` (4096) | guarded/activation.rs:640 / 644 |
+| `PublicEvidence::from_public_parts` (`cfg(test)` / feature `lab`) | guarded/activation.rs:738 |
+| `PublicBaseline` (socket-free projection of the A4 baseline) | guarded/activation.rs:441 |
+| `PublicBaseline::from_public_parts` | guarded/activation.rs:519 |
+| `PublicBaseline::audit_observed` / `audit_identity` | guarded/activation.rs:459 / 474 |
+| `PublicBaseline::pin_daemon_observed` | guarded/activation.rs:480 |
+| `PublicBaseline::audit_daemon_observed` / `_health` | guarded/activation.rs:488 / 496 |
+| `BoundLinks::audit_observed` / `pin_daemon_observed` / `audit_daemon_observed` / `_health` (each delegates to its `baseline()`) | guarded/activation.rs:374 / 379 / 387 / 396 |
+| `DaemonLinks` (the pinned daemon shape) | guarded.rs:775 |
+| `activation_lab::activation_chain()` / `ladder_chain(tun)` | guarded/activation/lab.rs:296 / 303 |
+| `activation_lab::{LadderPair, TunHook}` | guarded/activation/lab.rs:277 / 293 |
+
+`PublicBaseline` is the projection that makes O1 answerable at all: it carries
+the baseline's own structural expectations with no socket and no namespace FD,
+so a launch-side consumer can hold it past the lifetime of the `BoundLinks`,
+`HostAuthority` and `Enforcement` that produced it and still re-derive every
+verdict. The verdict itself is never carried -- only the parts it is derived
+from.
+
 `observe_public` dumps exactly what `observe_with_wireguard` dumps minus the
 device query, and additionally returns `wireguard_link`: the planned device's
 own link record, name/index/kind/alias checked against the plan
@@ -387,6 +412,81 @@ already retained, not a new one. The three misses are reported as misses, not
 reinterpreted. The same 1000 samples in a debug build, same day, load 12-13:
 sample_p50 42.7 ms, p99 93.4 ms, read_p50 55.2 ms (WP-D's debug baseline was
 66.5 / 162.2 / 68.3).
+
+Re-measured 2026-11-27 (WP-R), same host, release build, 3 x 1000 samples, on a
+quiet box for once (1-minute load average 2.4-2.7, no other implementer's build
+running):
+
+```
+budget MET, runner exit 0 on all three:
+  {"samples":1000,"sample_p50_ms":3.075,"sample_p99_ms":4.748,"sample_max_ms":9.009,"read_p50_ms":1.161,"read_p99_ms":1.255}
+  {"samples":1000,"sample_p50_ms":3.009,"sample_p99_ms":3.626,"sample_max_ms":6.181,"read_p50_ms":1.180,"read_p99_ms":1.280}
+  {"samples":1000,"sample_p50_ms":3.069,"sample_p99_ms":5.123,"sample_max_ms":8.366,"read_p50_ms":1.169,"read_p99_ms":1.272}
+```
+
+This is the first measurement below the load band WP-D and WP-N had to work in,
+and it settles what those runs could not: per-sample p50 3.01-3.08 ms is 60% of
+the 5 ms `SAMPLE_BUDGET` with no renewal regression, and p99 3.6-5.1 ms collapses
+by a factor of three once the scheduler is not oversubscribed. That is the
+evidence that the earlier misses were contention rather than component cost --
+`observe_public` p50 1.16-1.18 ms is unchanged across all thirteen runs now on
+record, while the fork-dominated sample median moves with the load. The debug
+build is still far outside the budget (p50 25.4 ms, p99 34.2 ms at load 1.9 on
+the same day), so the budget is only ever a release-build statement.
+
+### Daemon-shape ladder half (WP-R)
+
+`guarded::activation::lab` (feature `lab`) exposes two entries over one chain
+body. `activation_chain()` is the A1-A6 chain as before. `ladder_chain(tun)`
+takes a `TunHook` -- `&dyn Fn() -> Result<OwnedFd, String>` -- and runs the same
+chain plus a daemon-shape half, returning the `LadderPair`s (stage name,
+`PublicBaseline`, `PublicEvidence`, optional `DaemonLinks`) it collected so a
+caller in another crate can re-judge them after the chain's custody is gone.
+
+The split exists because neither crate can do the whole job. `HostModel` is not
+exported, so nothing outside `vprouter-network` can build a `HostAuthority`,
+`Enforcement` or `BoundLinks`: real collection must happen here. But a
+`tailscale0` with `PERSIST=0` requires a live `ioctl(TUNSETIFF)` holder, and
+this crate is `forbid(unsafe_code)`: the fd must come from outside. The hook is
+that seam, and it is a hook rather than a helper so that no unsafe code and no
+persistent link is ever created on behalf of a caller that did not ask.
+
+The half runs four cases against a live kernel:
+
+- `r1_public_evidence`: `observe_public_evidence` yields exactly
+  `MAX_EVIDENCE_SAMPLES` agreeing samples with the host audited; `audit_observed`
+  and `audit_identity` both accept; `pin_daemon_observed` refuses, because there
+  is no tun to pin; the owner is still `pristine()`.
+- `r2_daemon_pin`: the hook's fd is held for the whole case, `tailscale0` is
+  brought UP at MTU 1280 and `daemon_rules`' four IPv4 rules are installed in
+  DATA. `audit_observed` now refuses with `DataDrift` -- that refusal is the
+  whole point, it is the wall that made O3/O4/O5 unreachable -- while
+  `audit_identity` accepts the same bytes, `pin_daemon_observed` pins the shape
+  and `audit_daemon_observed` re-verifies it.
+- `r3_daemon_refusals`: with the tun DOWN the shape is neither pinnable nor
+  re-verifiable, and identity still holds.
+- `r4_daemon_released`: closing the fd and deleting the four rules puts DATA back
+  at its A4 bootstrap shape, so `audit_observed` accepts again.
+
+`audit_daemon_observed_health` is reported as a refusal, not a pass:
+`handshake_age` requires `peers[0].handshake_unix` inside 0..180 s and a
+synthetic WireGuard device has no peer to handshake with. O5 health is NOT
+exercised by this lab and is not faked.
+
+Each collection is timed into `ActivationEvidence::ladder_micros`. Those are
+whole-collection wall times (host and transport metadata plus two confined DATA
+samples), 0.30-0.34 s per collection in a debug build at load 1.7-2.0 -- not the
+per-sample `SAMPLE_BUDGET`, which only `observation_lab` measures.
+
+```
+cargo test -p vprouter-network --features lab --test activation_lab --no-run
+sudo -n unshare -Un --map-users=0:$(id -u):1 --map-groups=0:$(id -g):1 \
+  --setgroups=allow -S 0 -G 0 <activation_lab binary> --ignored < /dev/null
+```
+
+The launch-side consumer of `ladder_chain` is the `ladder_lab` target described
+in `operational.md`; it supplies the TUN hook from its own crate root and
+re-judges each pair through `PublicAudit`.
 
 ## Transport, dependencies and secret handling
 

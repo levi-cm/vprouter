@@ -6,10 +6,10 @@
 
 | Step | What | Where | Product state |
 | --- | --- | --- | --- |
-| O1 | `Handoff::prepare` over an `ActiveAudit` built from chain receipts | `attachment/operational/running.rs::Native::prepare` | wired; the audit's `pin`/`verify`/`health` refuse `LaunchUnavailable` until A5 carries public DATA state |
+| O1 | `Handoff::prepare` over an `ActiveAudit` built from chain receipts | `attachment/operational/running.rs::Native::prepare` | wired and closed (WP-R): A5 hands over `PublicEvidence` (two agreeing samples) and a projectable `PublicBaseline`, so `PublicStructure::{pin, verify, health}` all work off real DATA state |
 | O2 | owner installs the three expiry executors, `Registered` acks verified before any Ready is reachable | `handoff.rs::install_executors` + `executors_registered` | wired; the executor side is WP-H's `owner.rs` (see the seam below) |
 | O3 | `launch_daemon` -> `discover_daemon` -> `pin_daemon` | `attachment/operational/running.rs::Native::daemon` | wired |
-| O4 | `launch_monitor` as `OperationalMonitor` with `AuthorizedEnrollment`; without enrollment the exit is BLOCKED `enrollment_required` | `attachment/operational/running.rs::Native::monitor` | wired; `AuthorizedEnrollment` is WP-G's |
+| O4 | `launch_monitor` as `OperationalMonitor` with `AuthorizedEnrollment`; without enrollment the ladder parks after O3 (see the Unenrolled branch) | `attachment/operational/running.rs::Native::monitor` | wired; `AuthorizedEnrollment` is WP-G's |
 | O5 | `serve_operational` loop; Ready only via `ReadyLease` -> `Enforcement::ready` -> lease recheck | `OperationalExit::step` | wired |
 
 ## Invariants
@@ -18,6 +18,17 @@
   refuses outright if it is not, and the audit observes through
   `observe_public`/`PublicWireguard` only. `NativeNetwork::observe` on a
   namespace holding WireGuard is never called from this path.
+- The widened audit mints no verdict of its own. `PublicAudit` carries the
+  `PublicBaseline` it projected and the `PublicEvidence` it collected, and every
+  O1 answer is re-derived from those two by the baseline: `audit_observed` for
+  `verify`, `pin_daemon_observed` for `pin` (which needs exactly
+  `MAX_EVIDENCE_SAMPLES` = 2 agreeing samples), `audit_daemon_observed_health`
+  for `health`. A digest that no longer matches, or evidence the baseline
+  refuses, is a refusal, never a fallback to the stored verdict.
+- `audit_public` applies the strict A5 verdict only on the first audit of a
+  freshly adopted `ObservedData` (a one-way latch on `ObservedData`), because
+  the daemon's own `tailscale0` makes DATA legitimately drift away from the A4
+  baseline afterwards. Identity (`audit_identity`) is checked on every audit.
 - Ready is unreachable without three registered executor leases. The ordering is
   structural, not checked: `Executors::spawn_inner` journals and then blocks on
   each `Ack::Registered`, and `Enforcement::ready` is only reachable through a
@@ -40,6 +51,31 @@
   180 s (`vprouter-core/src/health.rs:328` and the publication bound at
   `attachment/operational/running.rs:198`).
 
+## Exact API (WP-R)
+
+| Item | Location |
+| --- | --- |
+| `kernel::activation::audit_public` (collects `MAX_EVIDENCE_SAMPLES` samples) | `kernel/activation.rs:302` |
+| `PublicAudit` (`digest`, `observed_at`, `public`, `evidence`) | `kernel/activation.rs:74` / `:108` / `:111` / `:115` / `:119` |
+| `PublicAudit::Public` (`baseline`, `evidence`) | `kernel/activation.rs:95` / `:100` / `:103` |
+| `PublicAudit::lab` (digest-only, frozen 2-arg signature) / `lab_observed` | `kernel/activation.rs:123` / `:135` |
+| `audit::PublicStructure` (`new`, `fresh`, `observed`) | `audit.rs:407` / `:416` / `:428` / `:452` |
+| `PublicStructure::{audit, pin, verify, health}` | `audit.rs:471` / `:485` / `:500` / `:512` |
+| `Step::Parked` | `attachment/operational/running.rs:111` |
+| `UnenrolledDaemon<'a>` (`localapi`, `data`) | `attachment/operational/running.rs:297` |
+| `PendingOperation::unenrolled` (D4 signature) | `attachment/operational/running.rs:373` |
+| `PendingOperation::service_parked` (D4 signature) | `attachment/operational/running.rs:397` |
+| `ObservedData::activation_unaudited` / `claim_activation_audit` (the A5 latch) | `vprouter-network` `guarded/activation.rs:823` / `:829` |
+| `ladder_lab::run(tun)` (privileged) | `attachment/operational/ladder_lab.rs` |
+
+`PublicAudit` carries `public: Option<Public>` rather than the evidence
+directly because `PublicAudit::lab`'s two-argument signature is frozen and is
+called from a fake driver's tests: a synthesized audit has no plan, no namespace
+and no observation to project, so `None` is the honest value and every
+`PublicStructure` method that needs evidence refuses it with
+`LaunchUnavailable`. Falling back to the privileged `pin_daemon_metadata` would
+issue a `GetDevice` and taint the operational parent for life.
+
 ## Under the guard (WP-M)
 
 `guard_lifecycle::run` drives this continuation as its Operation and Serving
@@ -51,13 +87,32 @@ steps (`guard-lifecycle.md`). O1's `LaunchUnavailable` is reported as
 circular as ordered: `EnrollmentContext` needs the O3 LocalAPI while O2
 requires `AuthorizedEnrollment` (see `guard-lifecycle.md`).
 
+## The Unenrolled branch (D2)
+
+With no `enrollment.json` the ladder is not refused; it is parked. O1 and O3 run
+with `DaemonConfiguration::Unenrolled`, O4/O5 are not entered, and the exit
+reports BLOCKED `enrollment_required` as `OperationStep::Parked` while the
+daemon it just launched stays alive. `PendingOperation::unenrolled` hands the
+guard that parked daemon's LocalAPI stream and DATA namespace as an
+`UnenrolledDaemon`, which is what makes an `EnrollmentContext` buildable at all:
+O2's `AuthorizedEnrollment` requirement therefore applies only to an exit that
+is already enrolled. Dropping a parked `PendingOperation` quarantines and
+latches like any other step failure, so a parked ladder cannot be abandoned
+half-live. After a durable enrollment `Document` the guard exits 0 without an
+owner `Stop`, which D3 defines as a completed lifecycle asking for a fresh one
+(no backoff); the new lifecycle takes the `PreservedEnrollment` path.
+
 ## NOT_TESTED
 
 - The O1-O5 ladder itself, and the fault-at-every-step-ends-Offline ladder.
   `PendingOperation::new` requires a single-threaded process, which libtest
-  cannot provide, and the `OperationalBundle` seam is filled by WP-H's
-  `owner.rs`, which does not exist yet. Needs a `harness = false` target
-  modelled on the `expiry.rs` `ExternalOwner::spawn` fixture.
+  cannot provide, and a live `OperationalExit` needs both a usable `tailscaled`
+  image and an enrollment, neither of which this host has. O1's own judgment
+  *is* exercised on a live kernel by the privileged `ladder_lab`
+  (`attachment/operational/ladder_lab.rs`), which judges real
+  `PublicEvidence`/`PublicBaseline` pairs -- including a real `tailscale0` and
+  `daemon_rules`' four IPv4 rules in DATA -- after the collecting authority is
+  gone. O2-O5 are not reached by it.
 - Ready refused with a stale lease, on replay, and with a tainting observation,
   end to end. The proofs that implement those refusals are unit-tested
   (`audit/tests.rs`), and `GuardTransport`'s privileged lab in `expiry.rs`
@@ -69,12 +124,20 @@ requires `AuthorizedEnrollment` (see `guard-lifecycle.md`).
   mapping and the Ready-needs-a-proof rule are unit-tested; the child's own
   re-validation and the two-cache write path are not exercised for
   `Cache::Status`.
-- `PublicStructure::{pin, verify, health}`. A5 hands back a 32-byte digest
-  only, so these refuse `LaunchUnavailable`. Needs WP-D's
-  `ActiveLinks::{audit_observed, pin_daemon_observed, audit_daemon_observed,
-  audit_daemon_observed_health}` over pre-joined snapshots plus a public
-  wrapper over `check_public_wireguard`, or WP-E widening `PublicAudit` to
-  carry the DATA `PublicSnapshot`/`PublicWireguard`.
+- O5 `health` against a real handshake. `handshake_age` requires
+  `peers[0].handshake_unix` finite and inside 0..180 s, and a synthetic
+  WireGuard device has no peer to handshake with, so `ladder_lab` reports
+  `audit_daemon_observed_health` as a typed `Drifted` refusal rather than
+  passing it. Needs a real provider endpoint.
+- The Unenrolled park against a real `Unenrolled` daemon. No reviewable pinned
+  `tailscaled` image exists on this host, and O3's gateway container is refused
+  at admission (`host_firewall_legacy_unsupported`, iptables 1.8.11 legacy).
+  The branch is unit-tested only.
+- `PublicStructure` itself, as a `Structure` impl. `ladder_lab` drives the four
+  method bodies over real evidence, but the seam is reached through
+  `PendingActivation::with_driver`, which is a private `fn` in
+  `attachment/operational/activation.rs`, so the lab re-judges the parts
+  instead of the trait.
 - The host `/dev/net/tun` resolver is unit-tested for never walking the
   container root, but not against a live gateway container (this host refuses
   at admission with `host_firewall_legacy_unsupported`).

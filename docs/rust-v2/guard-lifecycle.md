@@ -130,11 +130,12 @@ Per step:
   `enrollment_required` before any root or key is used.
 - **Serving**. `ladder.serve()` = `OperationalExit::step()` +
   `publisher_poll()` on the 5 s cadence.
-- **Stop** (`product.rs:805+`). An enrollment in flight is dropped first
-  (`RoleChild` kills and reaps it). Container stop acts only on the
+- **Stop** (`product.rs:846`). An enrollment in flight is dropped first
+  (`product.rs:849`; `RoleChild` kills and reaps it), so a stop that arrives
+  mid-enrollment sees a plain parked ladder. Container stop acts only on the
   spec-named id; the other stages go to the ladder when one exists, else to
   the chain. `Absent` is reported for what this lifecycle never created.
-  `Running::stop` (`product.rs:443`) now maps **every** stage except
+  `Running::stop` (`product.rs:457`) now maps **every** stage except
   `ContainerStop` onto a ladder verb, for all three shapes of the ladder -
   still climbing, parked at `enrollment_required`, or serving - and prefers
   the serving half, because `PendingOperation::poll` leaves the pending
@@ -165,7 +166,7 @@ Per step:
   | MonitorStop | 5 s | 2 s SIGTERM grace + `kernel`'s existing 3 s reap |
   | DaemonStop | 7 s | 3 s daemon grace + 1 s launch-child grace + 3 s reap |
   | **ladder total** | **16 s** | |
-  | ContainerStop | 28 s | `docker_stop` (`product.rs:741`) runs the confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`. Docker's default 10 s grace would give 39 s and is refused before any fork. |
+  | ContainerStop | 28 s | `docker_stop` (`product.rs:775`) runs the confined `docker_lifecycle` Stop verb with `STOP_GRACE = 6 s`: three stages of `3 s + grace` = 27 s, plus `STOP_SLACK = 1 s`. Docker's default 10 s grace would give 39 s and is refused before any fork. |
   | **stop half** | **44 s** | `<= HEARTBEAT_CONTRACT = 45 s` |
 
   Per stage the widest is `DaemonStop`: `7 + 15 <= 45`. No timing constant is

@@ -66,6 +66,15 @@ arguments anywhere (`argv.rs`).
     supervision.json                    WP-A runit stamp (runit only)
     invocation                          WP-A invocation id
     control.sock                        0600 root  SOCK_SEQPACKET, bound via /proc/self/fd/<dirfd>/control.sock
+
+<exit.state_dir>/                       0700 root  host provisioning; never created by the owner
+    allocation store                    vprouter_core::allocation::AllocationStore (flock'd)
+    records/<member>.journal            0600 root  durable journal, read-only at replay
+
+/var/lib/vprouter-v2/                   0755 root  created by the owner at staging (D1)
+/var/lib/vprouter-v2/<digest>/          0700 root
+    <exit>.staging.json                 0600 root  StagingEvidence record (written first; never parsed back)
+    <exit>.launch.json                  0600 root  LaunchSpec the guard loads via GuardOwner::launch_spec()
 ```
 
 Every access is relative to the directory fd. The directory is re-verified
@@ -88,13 +97,39 @@ socket.
    `Unknown` and maps to `unsupported_platform`. A refusal happens **before
    any host-netns write**: the owner publishes BLOCKED and re-probes with
    backoff from 5 s, doubling, capped at 60 s.
-5. Host quarantine install + readback. *Seam `HostQuarantine`: unavailable.*
-6. Journal replay, then the pure reconciliation (below). *Seam
-   `JournalReplay`: unavailable.*
+5. Allocation commit, then host quarantine install + readback
+   (`ProductStart::quarantine`, `quarantine.rs`). The allocation is
+   committed first because its generation is the quarantine marker: the
+   store in the primary exit's `state_dir` is opened (never created); a
+   stored record must equal the public configuration's derivation at its
+   generation (else `ambiguous_resources`); an empty store commits
+   generation 1. A confined `NetAdminOnly` child (bounded 10 s) then installs
+   the endpoint-free `Policy::host_quarantine` tables of every exit and reads
+   them back. Only `Matching` proceeds; `Foreign` is
+   `ambiguous_resources`; `Drifted`/`Unknown`, an absent or unsafe records
+   directory or a `direct` exit (refused by every v2 layer) is seam
+   `HostQuarantine`.
+6. Journal replay (`replay.rs`), then the pure reconciliation (below). Each
+   exit's `<state_dir>/records/<member>.journal` is read read-only (root,
+   0600, one link, regular, NOFOLLOW, bounded) and folded: any ambiguous
+   member, or members from different boots, is `ambiguous_resources`; a live
+   member dominates a terminal one. Recorded scopes are observed through
+   their `cgroup.events`; the container input comes from the staged spec
+   (`staging::container`). An absent records directory is "no journal".
+6b. (D1) Owner-side container create-or-start and staging. `staging.rs`
+   writes the pair atomically under the allocation lock and loads it back;
+   the pair passes the same `bind_staging` checks `Admission::inspect_evidence`
+   makes. *Seam `Lifecycle`: the confined container/image inspect child that
+   yields the pid, `/proc/<pid>/stat` start time and image identity does not
+   exist (reading inspect would taint the owner), so the step refuses before
+   any Docker write.*
 7. `PendingOwner::fork_product` guard + three expiry executors. The guard
    closure is exactly
    `|owner| guard_lifecycle::run(owner, owner, GuardStart::new(digest))`.
-   *Seam `GuardExecutors`: its inputs need a container `LaunchSpec`.*
+   The owner side is in place: `GuardOwner::launch_spec()` loads the staged
+   spec and checks it against the journal; `Forked::finish_terminal` drives
+   the executors to their terminal state. *Seam `GuardExecutors`: the
+   `GuardInputs` need a `GuardTransport`, which has no product producer.*
 8. Attest `SupervisedContained`, then `READY=1` (systemd) or the runit
    supervised stamp. This happens only after steps 5 and 7 were read back.
    A guard that is `Blocked` (for example at `enrollment_required`) is still
@@ -151,8 +186,20 @@ link is `impl OwnerLink for GuardOwner` over the gate channel:
 
 Reader-side codes, `exit_disabled` and `stopping` are narrowed to
 `guard_unavailable`. A `Failed` report, guard death, missed heartbeat or
-channel loss is terminal: the expiry executors fire, the owner publishes
-FAILED, runs the stop sequence and exits 1 (P55 §2.4).
+channel loss is terminal: the expiry executors fire and the owner publishes
+FAILED (P55 §2.4).
+
+What happens next is D3 (`guard::classify`):
+
+| guard end                                   | next                                                      |
+|---------------------------------------------|-----------------------------------------------------------|
+| any, after an owner Stop                    | the stop sequence                                         |
+| reaped exit 0, no `Failed` report (e.g. D2) | terminalize, fresh host audit, new lifecycle **now**      |
+| `Failed`, nonzero exit, signal, lost link   | terminalize, guard-death path, new lifecycle after backoff |
+
+Terminalize is `finish_terminal` (bounded by `STOP_WAIT`); if it fails the
+owner exits 1. A lifecycle is never resumed: the next one starts at
+admission with a fresh guard. No new `guard_link` variant was added.
 
 ### Watchdog gating (`watchdog.rs`)
 
@@ -217,7 +264,10 @@ can still read the refusal.
 6. `Executors::finish_terminal` (the guard slot's; `not_tested{executors}`
    because `ExternalOwner` keeps its executors private).
 7. tailscaled stop.
-8. Container stop.
+8. Container stop. Guard-owned; when the guard stop was not verified (dead,
+   wedged or never-forked guard) the owner stops the staged container
+   itself with one bounded `docker_lifecycle` `Stop` (grace 6 s, the
+   guard's). No staged spec: `not_tested{container}`.
 9. Journal terminal.
 10. `STOPPING=1` (runit: the Stopping stamp), then exit 0.
 
@@ -236,8 +286,11 @@ steps still run after a failure.
   pair: it stamps `stopped`, kills, drains and removes the owner and watchdog
   leaves (never a role scope), and returns the restart delay. A malformed
   pair touches nothing.
-- `finish` (both managers) cannot verify stop quarantine yet (seam
-  `StopVerifier`). It rewrites the last document as
+- `finish` (both managers) reads the committed allocation (never commits)
+  and runs the quarantine child in `Verify` mode: `Retained`,
+  `NeverInstalled` (nothing committed) or `Unverified(readback)`, printed.
+  It never removes a table. The veth and journal readers do not exist (seam
+  `StopVerifier`), so it still rewrites the last document as
   `FAILED stop_quarantine_unverified`, sleeps the runit delay, and exits 1.
 
 ## Status reasons (frozen WP-I set; nothing invented)
@@ -263,7 +316,7 @@ nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test owner_run
 ```
 
 `owner_runtime_lab` is a `harness = false` single-threaded runner. libtest's
-thread would fail the fork gate. It runs 17 unprivileged fork scenarios:
+thread would fail the fork gate. It runs 19 fork scenarios:
 - admission verdicts: admitted, each refusal, panic, and wedged-then-killed;
 - `NetAdminOnly` confinement;
 - reaping on drop;
@@ -279,16 +332,34 @@ thread would fail the fork gate. It runs 17 unprivileged fork scenarios:
   - TERM: guard stop is acknowledged by `Running{Stopping}` (not by exit),
     the ten steps run in order, quarantine is retained, exit 0;
   - kill -9 of a serving guard: death seen on the next service turn, the
-    feed stops, the document is FAILED and not supervised.
+    feed stops, the document is FAILED and not supervised, and D3 takes the
+    backoff path;
+  - D3: a guard exiting 0 is a new lifecycle now (an owner stop wins), exit
+    3 is the backoff path;
+- host quarantine, after the lab moves itself into a fresh network
+  namespace (`unshare(CLONE_NEWNET)`): absent tables refused under Verify,
+  install reads back `Matching` (twice: idempotent), `finish` retention
+  proven, another generation's tables refused as `Foreign` under Verify and
+  Install, ours still `Matching` afterwards.
 
-The lab needs no privileges and touches no netns, cgroup, docker or runit
-state.
+Run it in a user + network namespace:
+
+```
+sudo unshare -Un --map-users=0:$(id -u):1 --map-groups=0:$(id -g):1 \
+  --setgroups=allow -S 0 -G 0 target/debug/deps/owner_runtime_lab-<hash> --ignored < /dev/null
+```
+
+It touches no host netns, cgroup, docker or runit state.
 
 ## NOT_TESTED
 
 - Every seam in `runtime.rs::Seam`:
-  - host quarantine;
-  - journal replay;
+  - host quarantine on the host itself (the install/verify child is
+    lab-tested in a disposable netns only; the product records directory is
+    host provisioning);
+  - journal replay over a real product journal (unit-tested on fixtures);
+  - owner-side container create-or-start and staging on the host;
+  - the owner's container-stop fallback against a real container;
   - guard + executors from product inputs (the fork, link, slot, stop and
     enrollment are lab-tested over a real fork; expiry executors firing on
     guard death are not);

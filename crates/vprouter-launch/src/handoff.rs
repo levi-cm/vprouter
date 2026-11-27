@@ -133,8 +133,28 @@ pub(super) struct Handoff<'g> {
     attempt: OneUse,
     worker_launched: bool,
     enrollment: Option<super::enrollment::AuthorizedEnrollment>,
-    executors: Option<super::expiry::Executors>,
-    audit: super::audit::ActiveAudit<'g>,
+    policy: Policy<super::audit::ActiveAudit<'g>, super::expiry::Executors>,
+}
+struct Policy<A, E> {
+    audit: A,
+    executors: Option<E>,
+}
+impl<A, E> Policy<A, E> {
+    fn offline_for_stop(&mut self, offline: impl FnOnce(&mut A) -> Result<()>) -> Result<()> {
+        offline(&mut self.audit)
+    }
+
+    fn offline_for_failure(
+        &mut self,
+        offline: impl FnOnce(&mut A) -> Result<()>,
+        revoke: impl FnOnce(&mut E),
+    ) -> Result<()> {
+        let result = offline(&mut self.audit);
+        if let Some(executors) = &mut self.executors {
+            revoke(executors);
+        }
+        result
+    }
 }
 #[derive(Default)]
 struct OneUse {
@@ -370,8 +390,10 @@ impl<'g> Handoff<'g> {
             attempt: OneUse::default(),
             worker_launched: false,
             enrollment,
-            executors: None,
-            audit,
+            policy: Policy {
+                audit,
+                executors: None,
+            },
         })
     }
     fn spec(&self) -> &LaunchSpec {
@@ -490,20 +512,20 @@ impl<'g> Handoff<'g> {
         let result = (|| {
             daemon.verify(bundle, &self.config_digest)?;
             daemon.bind_shape(if let Some(enrollment) = &self.enrollment {
-                self.audit.pin_operational(
+                self.policy.audit.pin_operational(
                     enrollment
                         .value()
                         .declaration()
                         .map_err(|_| Error::InvalidSpec)?,
                 )?
             } else {
-                self.audit.pin()?
+                self.policy.audit.pin()?
             })?;
             self.verify_daemon(bundle, &mut daemon)
         })();
         if let Err(error) = result {
             daemon.revoke();
-            self.audit.offline()?;
+            self.policy.audit.offline()?;
             return Err(error);
         }
         Ok(daemon)
@@ -536,7 +558,7 @@ impl<'g> Handoff<'g> {
             phase.success();
             #[cfg(test)]
             let phase = lab_profile::Span::new("host_and_native_shape", 0);
-            self.audit.verify(daemon.shape()?)?;
+            self.policy.audit.verify(daemon.shape()?)?;
             #[cfg(test)]
             phase.success();
             #[cfg(test)]
@@ -548,7 +570,7 @@ impl<'g> Handoff<'g> {
         })();
         if let Err(error) = result {
             daemon.revoke();
-            self.audit.offline()?;
+            self.policy.audit.offline()?;
             return Err(error);
         }
         Ok(())
@@ -591,7 +613,7 @@ impl<'g> Handoff<'g> {
         if self.config.health_binding.is_none() || self.worker_launched || self.attempt.consumed {
             return Err(Error::DescriptorPolicy);
         }
-        if self.enrollment.is_some() && self.executors.is_none() {
+        if self.enrollment.is_some() && self.policy.executors.is_none() {
             self.install_executors()?;
         }
         // Duplicate only this already verified placement directory, so the
@@ -645,10 +667,10 @@ impl<'g> Handoff<'g> {
         if self.enrollment.is_none() || self.worker_launched || self.attempt.consumed {
             return Err(Error::DescriptorPolicy);
         }
-        if self.executors.is_some() {
+        if self.policy.executors.is_some() {
             return Err(Error::Interrupted);
         }
-        let result = self.audit.expiry(
+        let result = self.policy.audit.expiry(
             self.config
                 .health_binding
                 .clone()
@@ -657,18 +679,18 @@ impl<'g> Handoff<'g> {
         );
         match result {
             Ok(executors) => {
-                self.executors = Some(executors);
+                self.policy.executors = Some(executors);
                 Ok(())
             }
             Err(error) => {
-                self.audit.offline()?;
+                self.policy.audit.offline()?;
                 Err(error)
             }
         }
     }
     /// True once O2 has completed, for the operational continuation's ordering.
     pub fn executors_registered(&self) -> bool {
-        self.executors.is_some()
+        self.policy.executors.is_some()
     }
     /// Quarantine on demand, for a failure the operational continuation
     /// detected outside a session. Offline first, executor stop second: a
@@ -678,11 +700,15 @@ impl<'g> Handoff<'g> {
     /// Nothing is released and there is no path back to Bootstrap: recovery
     /// needs a fresh lifecycle with a new lease clock.
     pub fn enter_offline(&mut self) -> Result<()> {
-        let offline = self.audit.offline();
-        if let Some(executors) = &mut self.executors {
-            executors.stop();
-        }
-        offline
+        self.policy.offline_for_failure(
+            super::audit::ActiveAudit::offline,
+            super::expiry::Executors::stop,
+        )
+    }
+    /// Keep independent expiry armed until the guard finishes its stop half.
+    pub(super) fn offline_for_stop(&mut self) -> Result<()> {
+        self.policy
+            .offline_for_stop(super::audit::ActiveAudit::offline)
     }
     /// The policy stage read back through the retained namespace sockets,
     /// mapped onto the public phase. Never a cached claim: the readback runs
@@ -690,7 +716,7 @@ impl<'g> Handoff<'g> {
     /// rather than a phase.
     pub fn operational_phase(&mut self) -> Result<vprouter_core::status_document::Phase> {
         use vprouter_core::status_document::Phase;
-        Ok(match self.audit.verified_stage()? {
+        Ok(match self.policy.audit.verified_stage()? {
             vprouter_netfilter::Stage::Ready => Phase::Ready,
             vprouter_netfilter::Stage::Bootstrap => Phase::Supervised,
             vprouter_netfilter::Stage::Offline => Phase::Blocked,
@@ -742,7 +768,7 @@ impl<'g> Handoff<'g> {
         }
         let result = self.serve_session_inner(bundle, daemon, inspect, Some(publisher));
         if result.is_err() {
-            self.audit.offline()?;
+            self.policy.audit.offline()?;
         }
         result
     }
@@ -752,14 +778,14 @@ impl<'g> Handoff<'g> {
         daemon: &mut super::daemon::LiveDaemon<'_>,
         publisher: &mut super::publisher::Publisher,
     ) -> Result<u32> {
-        if self.enrollment.is_none() || self.executors.is_none() {
+        if self.enrollment.is_none() || self.policy.executors.is_none() {
             return Err(Error::DescriptorPolicy);
         }
         let result = self.serve_session_inner(bundle, daemon, |_| Ok(()), Some(publisher));
         if result.is_err() {
             // Exact quarantine precedes socket revocation or caller child stop.
-            let offline = self.audit.offline();
-            if let Some(executors) = &mut self.executors {
+            let offline = self.policy.audit.offline();
+            if let Some(executors) = &mut self.policy.executors {
                 executors.stop();
             }
             offline?;
@@ -919,7 +945,8 @@ impl<'g> Handoff<'g> {
                 .transpose()
                 .map_err(|_| Error::DescriptorPolicy)?;
             Ok(if self.enrollment.is_some() {
-                self.executors
+                self.policy
+                    .executors
                     .as_mut()
                     .ok_or(Error::Interrupted)?
                     .check(self.transaction, &self.admission.spec)?;
@@ -956,7 +983,7 @@ impl<'g> Handoff<'g> {
                 bundle,
             )?;
             self.verify_daemon(bundle, daemon)?;
-            self.audit.offline()?;
+            self.policy.audit.offline()?;
             session
                 .as_mut()
                 .ok_or(Error::DescriptorPolicy)?
@@ -1087,7 +1114,8 @@ impl<'g> Handoff<'g> {
             if let Some(end) = pending_end {
                 operational_check(end)?;
             }
-            self.executors
+            self.policy
+                .executors
                 .as_mut()
                 .ok_or(Error::Interrupted)?
                 .check(self.transaction, &self.admission.spec)?;
@@ -1143,7 +1171,7 @@ impl<'g> Handoff<'g> {
                     }
                     let checked_at = boot_seconds();
                     self.verify_daemon(bundle, daemon)?;
-                    let mut evidence = self.audit.structural(daemon.shape()?)?;
+                    let mut evidence = self.policy.audit.structural(daemon.shape()?)?;
                     // Full process+allocation verification predates the native dumps.
                     // Preserve that earlier check anchor conservatively.
                     evidence.checked_at = evidence.checked_at.min(checked_at);
@@ -1164,7 +1192,8 @@ impl<'g> Handoff<'g> {
                     if pending.is_some() {
                         return Err(Error::DescriptorPolicy);
                     }
-                    self.executors
+                    self.policy
+                        .executors
                         .as_mut()
                         .ok_or(Error::Interrupted)?
                         .liveness()?;
@@ -1177,7 +1206,7 @@ impl<'g> Handoff<'g> {
                     let snapshot = message.snapshot.as_ref().ok_or(Error::DescriptorPolicy)?;
                     // Exact Offline precedes a failure ACK and all withdrawal.
                     if snapshot.state != HealthState::Ready {
-                        self.audit.offline()?;
+                        self.policy.audit.offline()?;
                     }
                     if snapshot.evidence.is_some() {
                         structural
@@ -1193,12 +1222,12 @@ impl<'g> Handoff<'g> {
                     frame
                         .validate(&self.config.nonce, sequence, boot_seconds())
                         .map_err(|_| Error::Deadline)?;
-                    self.executors.as_mut().ok_or(Error::Interrupted)?.health(
-                        self.transaction,
-                        &self.admission.spec,
-                        &message,
-                    )?;
-                    let policy = self.audit.policy_receipt(&snapshot.binding)?;
+                    self.policy
+                        .executors
+                        .as_mut()
+                        .ok_or(Error::Interrupted)?
+                        .health(self.transaction, &self.admission.spec, &message)?;
+                    let policy = self.policy.audit.policy_receipt(&snapshot.binding)?;
                     pending = Some(Pending {
                         message: *message,
                         persisted: false,
@@ -1224,8 +1253,8 @@ impl<'g> Handoff<'g> {
                         return Err(Error::Deadline);
                     }
                     if snapshot.state == HealthState::Ready {
-                        let proof = self.audit.ready_publication(
-                            self.executors.as_mut().ok_or(Error::Interrupted)?,
+                        let proof = self.policy.audit.ready_publication(
+                            self.policy.executors.as_mut().ok_or(Error::Interrupted)?,
                             snapshot,
                         )?;
                         operational_check(end)?;
@@ -1242,7 +1271,8 @@ impl<'g> Handoff<'g> {
                     }
                     operational_check(end)?;
                     while publisher.poll()? != Some(snapshot_sequence) {
-                        self.executors
+                        self.policy
+                            .executors
                             .as_mut()
                             .ok_or(Error::Interrupted)?
                             .check(self.transaction, &self.admission.spec)?;
@@ -1286,8 +1316,8 @@ impl<'g> Handoff<'g> {
                     if let Some(proof) = &p.proof {
                         proof.check(snapshot)?;
                     }
-                    self.audit.apply_health(
-                        self.executors.as_mut().ok_or(Error::Interrupted)?,
+                    self.policy.audit.apply_health(
+                        self.policy.executors.as_mut().ok_or(Error::Interrupted)?,
                         snapshot,
                     )?;
                     operational_check(end)?;
@@ -1298,7 +1328,7 @@ impl<'g> Handoff<'g> {
                     Reply::Enforced {
                         frame,
                         state: snapshot.state,
-                        policy: self.audit.policy_receipt(&snapshot.binding)?,
+                        policy: self.policy.audit.policy_receipt(&snapshot.binding)?,
                     }
                 }
             };
@@ -1322,7 +1352,8 @@ impl<'g> Handoff<'g> {
                         proof.check_time()?;
                     }
                     operational_check(end)?;
-                    self.executors
+                    self.policy
+                        .executors
                         .as_mut()
                         .ok_or(Error::Interrupted)?
                         .check(self.transaction, &self.admission.spec)?;
@@ -1339,7 +1370,7 @@ impl<'g> Handoff<'g> {
     }
     #[cfg(test)]
     pub fn assert_offline(&mut self) -> Result<()> {
-        self.audit.assert_offline()
+        self.policy.audit.assert_offline()
     }
     pub fn quarantine_daemon(
         &mut self,
@@ -1347,7 +1378,7 @@ impl<'g> Handoff<'g> {
         daemon: &mut super::daemon::LiveDaemon<'_>,
     ) -> Result<()> {
         self.verify_daemon(bundle, daemon)?;
-        self.audit.offline()?;
+        self.policy.audit.offline()?;
         self.verify_daemon(bundle, daemon)
     }
     /// Explicit ownership cleanup; never remove a substituted file/socket/dir.
@@ -1391,6 +1422,37 @@ fn path_identity(dir: impl AsFd, name: &str) -> Result<Identity> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn orderly_offline_keeps_executor_control_open() {
+        use std::os::unix::net::UnixStream;
+
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut policy = Policy {
+            audit: false,
+            executors: Some(control),
+        };
+        policy
+            .offline_for_stop(|offline| {
+                *offline = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(policy.audit);
+        policy.executors.as_mut().unwrap().write_all(b"x").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
+
+        policy
+            .offline_for_failure(
+                |_| Err(Error::NetworkPolicy),
+                |socket| socket.shutdown(std::net::Shutdown::Both).unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+
     fn operation_frame() -> vprouter_worker::operation::Frame {
         vprouter_worker::operation::Frame {
             version: 1,

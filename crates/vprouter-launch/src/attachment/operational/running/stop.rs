@@ -261,38 +261,18 @@ impl<D: Driver> Native<'_, D> {
     }
     /// Stop verb 2: the three scopes Offline, with a readback.
     ///
-    /// With a `Handoff` (O1 has run) this is the existing one-shot
-    /// `Native::fail` path - quarantine first, then latch - followed by
-    /// `Handoff::operational_phase`, which re-reads the policy stage through
-    /// the retained namespace sockets and must now map to `Phase::Blocked`.
-    /// Offline is attempted exactly once per lifecycle (`offline_entered`), so
-    /// a second call is a pure readback: `Done`, no new effect.
-    ///
-    /// Before O1 there is no audit to read a stage back through, and none can
-    /// be built here (`namespace_identities` lives in the audit). The verb
-    /// falls back to `Enforcement::offline`, whose `install_quarantine`
-    /// re-inspects each scope's own table and refuses anything that is not
-    /// `Reconciliation::Matching` - a per-scope readback, just not a mapped
-    /// phase. Never `Absent`: the owner staged the three scopes before this
-    /// guard existed (integrator D1), so they are never missing, and a ladder
-    /// that cannot prove Offline must refuse.
+    /// Keep the executor channels armed while the guard stops its children.
+    /// Both policy paths return only after a native quarantine readback.
     fn enter_offline_verb(&mut self) -> Result<Stop> {
-        if self.handoff.is_some() {
-            self.reason = Some(StatusReason::Stopping);
-            if self.fail(Error::Interrupted) == Error::NetworkPolicy {
-                return Err(Error::NetworkPolicy);
-            }
-            let handoff = self.handoff.as_mut().ok_or(Error::Interrupted)?;
-            if handoff.operational_phase()? != Phase::Blocked {
-                return Err(Error::NetworkPolicy);
-            }
-            return Ok(Stop::Done);
+        if let Some(handoff) = &mut self.handoff {
+            handoff.offline_for_stop()?;
+        } else {
+            let bundle = self.bundle.as_mut().ok_or(Error::Interrupted)?;
+            bundle
+                .enforcement
+                .offline()
+                .map_err(|_| Error::NetworkPolicy)?;
         }
-        let bundle = self.bundle.as_mut().ok_or(Error::Interrupted)?;
-        bundle
-            .enforcement
-            .offline()
-            .map_err(|_| Error::NetworkPolicy)?;
         self.offline_entered = true;
         self.reason = Some(StatusReason::Stopping);
         self.phase = Phase::Blocked;

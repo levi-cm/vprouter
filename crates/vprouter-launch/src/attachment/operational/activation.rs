@@ -279,7 +279,7 @@ impl<D: Driver> Native<D> {
                 }
                 Step::Bootstrap => match self.driver.rebootstrap()? {
                     Some(fresh) => {
-                        let a = self.audit.ok_or(ActivationError::Refused)?;
+                        let a = self.audit.as_ref().ok_or(ActivationError::Refused)?;
                         let now = vprouter_core::health::boot_seconds();
                         self.outcome = Some(Outcome::new(a.digest(), fresh, now));
                         true
@@ -433,7 +433,7 @@ impl<D: Driver> ActivatedOwner<D> {
     }
     /// Last accepted A5 public audit.
     pub(crate) fn audit(&self) -> Result<PublicAudit> {
-        self.live()?.audit.ok_or(ActivationError::Refused)
+        self.live()?.audit.clone().ok_or(ActivationError::Refused)
     }
     /// Fresh A5 public audit. Any failure (including `Unavailable`) restores
     /// Offline and poisons this owner; it keeps custody until dropped.
@@ -449,7 +449,7 @@ impl<D: Driver> ActivatedOwner<D> {
         };
         match result {
             Ok(Some(a)) => {
-                n.audit = Some(a);
+                n.audit = Some(a.clone());
                 Ok(a)
             }
             Ok(None) => Err(ActivationError::Refused),

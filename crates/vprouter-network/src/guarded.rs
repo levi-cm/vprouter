@@ -11,7 +11,7 @@ use crate::{
 pub use activation::lab as activation_lab;
 pub use activation::{
     ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, MAX_EVIDENCE_ROWS,
-    MAX_EVIDENCE_SAMPLES, ObservedData, OfflineWitness, PublicEvidence,
+    MAX_EVIDENCE_SAMPLES, ObservedData, OfflineWitness, PublicBaseline, PublicEvidence,
 };
 pub use host_addition::{HostAdditionPlan, planned_host_link_index};
 pub use host_admission::PendingHostAdmission;

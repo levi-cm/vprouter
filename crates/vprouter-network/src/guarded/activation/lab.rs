@@ -23,6 +23,44 @@ use vprouter_netfilter::{Actuator, Endpoint, Policy, Scope};
 type Lab<T> = std::result::Result<T, String>;
 const PUBLIC_FIXTURE: &str = include_str!("public_fixture.json");
 const WAN: &str = "vrt-wan0";
+/// The four fixed IPv4 rules `guarded::daemon_rules` expects a daemon to have
+/// installed in DATA, as `ip rule` arguments. `add` becomes `del` on the way
+/// out. 5250 is `unreachable` (action 7, table 0); 5270 carries no fwmark.
+const DAEMON_RULES: [&[&str]; 4] = [
+    &[
+        "ip",
+        "rule",
+        "add",
+        "priority",
+        "5210",
+        "fwmark",
+        "0x80000/0xff0000",
+        "table",
+        "254",
+    ],
+    &[
+        "ip",
+        "rule",
+        "add",
+        "priority",
+        "5230",
+        "fwmark",
+        "0x80000/0xff0000",
+        "table",
+        "253",
+    ],
+    &[
+        "ip",
+        "rule",
+        "add",
+        "priority",
+        "5250",
+        "fwmark",
+        "0x80000/0xff0000",
+        "unreachable",
+    ],
+    &["ip", "rule", "add", "priority", "5270", "table", "52"],
+];
 
 fn disposable() -> bool {
     let map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
@@ -223,9 +261,50 @@ pub struct ActivationEvidence {
     pub offline_readbacks: usize,
     pub audits: usize,
     pub bootstrap: bool,
+    /// WP-R: wall time of each two-sample `observe_public_evidence`
+    /// collection, in microseconds, in the order the chain collected them.
+    pub ladder_micros: Vec<u64>,
 }
 
+/// WP-R: one real, secret-free evidence set with the socket-free baseline that
+/// accepted it, and the daemon shape that was pinned from it if any.
+///
+/// Returned so a caller in ANOTHER crate - which can never hold `BoundLinks`,
+/// a `HostAuthority` or an `Enforcement` - can re-judge real kernel evidence
+/// with the same grammar the operational ladder uses. That is exactly the
+/// position `kernel/activation.rs` `PublicAudit` is in once the activation
+/// continuation has moved on: the pair travels, the custody does not.
+pub struct LadderPair {
+    pub stage: &'static str,
+    pub baseline: PublicBaseline,
+    pub evidence: PublicEvidence,
+    pub daemon: Option<DaemonLinks>,
+}
+
+/// Creates `tailscale0` in the DATA namespace and returns the descriptor that
+/// keeps it alive. Called on a thread already joined into DATA, so it needs no
+/// namespace authority of its own.
+///
+/// The hook exists because the TUN the daemon-shape grammar demands is NOT
+/// persistent (`project::fixed_tun_info` requires `IFLA_TUN_PERSIST = 0`,
+/// `PI = 0`, `VNET_HDR = 1`), so `ip tuntap add` cannot make one: some process
+/// must hold the fd. That needs `ioctl(TUNSETIFF)`, and this crate is
+/// `forbid(unsafe_code)`, so the caller supplies it.
+pub type TunHook<'a> = &'a (dyn Fn() -> std::result::Result<std::os::fd::OwnedFd, String> + Sync);
+
+/// A2-A6 with no daemon shape (the WP-K chain).
 pub fn activation_chain() -> Lab<ActivationEvidence> {
+    chain(None).map(|(evidence, _)| evidence)
+}
+
+/// A2-A6 plus the WP-R operational evidence: the A4 bootstrap pair, and - when
+/// `tun` can create one - a real `tailscale0` daemon shape in DATA, pinned and
+/// re-verified over two agreeing samples. Both pairs are returned.
+pub fn ladder_chain(tun: TunHook<'_>) -> Lab<(ActivationEvidence, Vec<LadderPair>)> {
+    chain(Some(tun))
+}
+
+fn chain(tun: Option<TunHook<'_>>) -> Lab<(ActivationEvidence, Vec<LadderPair>)> {
     if !disposable() {
         return Err("refusing: not uid 0 inside a disposable user namespace".into());
     }
@@ -355,6 +434,7 @@ pub fn activation_chain() -> Lab<ActivationEvidence> {
     .map_err(fail("quarantine"))?;
     let data_net = data.as_ref().ok_or("data")?;
     let mut evidence = ActivationEvidence::default();
+    let mut pairs: Vec<LadderPair> = Vec::new();
     {
         let mut witness = Counted {
             inner: EnforcementOffline::new(&mut enforcement, &host, &transport, data_net)
@@ -461,6 +541,159 @@ pub fn activation_chain() -> Lab<ActivationEvidence> {
             "a5_drift_detected",
             "DATA route drift refused, clean re-audit passes",
         );
+
+        // -------------------------------------------------------------------
+        // WP-R: the operational evidence O1/O3/O4/O5 re-judge.
+        //
+        // One collection of `MAX_EVIDENCE_SAMPLES` DATA observations, then
+        // verdicts with no further reads. The same confined-observer path A5
+        // uses, so the parent still never issues GetDevice.
+        let collect = |host: &mut NativeNetwork,
+                       transport: &mut NativeNetwork,
+                       observed: &mut ObservedData|
+         -> Lab<(PublicEvidence, PublicBaseline, u64)> {
+            let start = std::time::Instant::now();
+            let (e, b) = bound
+                .observe_public_evidence(host, transport, observed)
+                .map_err(fail("observe_public_evidence"))?;
+            let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if e.samples() != MAX_EVIDENCE_SAMPLES {
+                return Err(format!(
+                    "{} samples, want {MAX_EVIDENCE_SAMPLES}",
+                    e.samples()
+                ));
+            }
+            if !e.audited_host() {
+                return Err("evidence did not audit the live host model".into());
+            }
+            Ok((e, b, micros))
+        };
+        let (bootstrap, base, micros) = collect(&mut host, &mut transport, &mut observed)?;
+        evidence.ladder_micros.push(micros);
+        base.audit_observed(&bootstrap)
+            .map_err(fail("R1 audit_observed"))?;
+        base.audit_identity(&bootstrap)
+            .map_err(fail("R1 audit_identity"))?;
+        // Nothing is tailscale0 yet, so no shape can be pinned as the daemon.
+        if base.pin_daemon_observed(&bootstrap, None).is_ok() {
+            return Err("R1: pinned a daemon shape with no TUN in DATA".into());
+        }
+        pristine("R1")?;
+        case(
+            "r1_public_evidence",
+            &format!("two agreeing samples, host audited, projectable baseline ({micros}us)"),
+        );
+        pairs.push(LadderPair {
+            stage: "bootstrap",
+            baseline: base.clone(),
+            evidence: bootstrap.clone(),
+            daemon: None,
+        });
+
+        if let Some(make_tun) = tun {
+            // A real non-persistent tailscale0, held by this process, at the
+            // exact shape `daemon_data_authorized` admits: four fixed IPv4
+            // rules and nothing else on top of the A4 bootstrap baseline.
+            let held = dh.within(make_tun)??;
+            dh.ok(&[
+                "ip",
+                "link",
+                "set",
+                "dev",
+                "tailscale0",
+                "mtu",
+                "1280",
+                "up",
+            ])?;
+            for rule in DAEMON_RULES {
+                dh.ok(rule)?;
+            }
+            let (daemon, base, micros) = collect(&mut host, &mut transport, &mut observed)?;
+            evidence.ladder_micros.push(micros);
+            // THE WALL WP-R REMOVED: the A4 bootstrap verdict cannot accept a
+            // DATA namespace a daemon has put a TUN in, so an operational
+            // re-audit that only had `audit_observed` could never pass O3.
+            match base.audit_observed(&daemon) {
+                Err(Error::DataDrift) => (),
+                other => {
+                    return Err(format!(
+                        "R2: bootstrap verdict admitted a daemon: {other:?}"
+                    ));
+                }
+            }
+            // The stage-independent verdict still holds over the same bytes.
+            base.audit_identity(&daemon)
+                .map_err(fail("R2 audit_identity"))?;
+            let links = base
+                .pin_daemon_observed(&daemon, None)
+                .map_err(fail("R2 pin_daemon_observed"))?;
+            base.audit_daemon_observed(&daemon, &links)
+                .map_err(fail("R2 audit_daemon_observed"))?;
+            // O5's health verdict additionally needs a last handshake inside
+            // the 180s horizon. The synthetic device has no server and has
+            // never handshaked, so its typed refusal IS the result here; a
+            // handshake would be reported instead if one existed.
+            match base.audit_daemon_observed_health(&daemon, &links) {
+                Ok((anchor, age)) if anchor == daemon.observed_at() && age.is_finite() => {
+                    case("r2_daemon_health", &format!("handshake {age:.1}s old"));
+                }
+                Err(Error::Drifted) => println!(
+                    "{{\"case\":\"r2_daemon_health\",\"result\":\"refused\",\"detail\":\
+                     \"no handshake: a synthetic WireGuard device has no peer to handshake \
+                     with, so O5 health is NOT exercised\"}}"
+                ),
+                other => return Err(format!("R2 health: {other:?}")),
+            }
+            pristine("R2")?;
+            case(
+                "r2_daemon_pin",
+                &format!("real tailscale0 pinned and re-verified ({micros}us)"),
+            );
+
+            // A transitional shape cannot become, or stay, the baseline.
+            dh.ok(&["ip", "link", "set", "dev", "tailscale0", "down"])?;
+            let (down, base_down, micros) = collect(&mut host, &mut transport, &mut observed)?;
+            evidence.ladder_micros.push(micros);
+            if base_down.pin_daemon_observed(&down, None).is_ok() {
+                return Err("R3: pinned a DOWN tailscale0".into());
+            }
+            if base_down.audit_daemon_observed(&down, &links).is_ok() {
+                return Err("R3: re-verified a pinned shape that went DOWN".into());
+            }
+            base_down
+                .audit_identity(&down)
+                .map_err(fail("R3 audit_identity"))?;
+            case(
+                "r3_daemon_refusals",
+                "a DOWN tailscale0 can be neither pinned nor re-verified",
+            );
+            pairs.push(LadderPair {
+                stage: "daemon",
+                baseline: base,
+                evidence: daemon,
+                daemon: Some(links),
+            });
+
+            // Closing the descriptor removes a non-persistent TUN: DATA is
+            // back at the A4 bootstrap shape once the four rules go too.
+            drop(held);
+            for rule in DAEMON_RULES {
+                let mut args = rule.to_vec();
+                args[1] = "rule";
+                args[2] = "del";
+                dh.ok(&args)?;
+            }
+            let (back, base_back, micros) = collect(&mut host, &mut transport, &mut observed)?;
+            evidence.ladder_micros.push(micros);
+            base_back
+                .audit_observed(&back)
+                .map_err(fail("R4 audit_observed"))?;
+            pristine("R4")?;
+            case(
+                "r4_daemon_released",
+                "DATA back at the A4 bootstrap shape after the TUN closed",
+            );
+        }
         drop(observed);
     }
 
@@ -511,7 +744,7 @@ pub fn activation_chain() -> Lab<ActivationEvidence> {
         }
     }
     case("cleanup", "all three disposable namespaces gone");
-    Ok(evidence)
+    Ok((evidence, pairs))
 }
 
 struct Counted<W> {

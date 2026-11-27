@@ -18,7 +18,7 @@ pub use audit::{Audit, Snapshot};
 pub use guarded::activation_lab;
 pub use guarded::{
     ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, MAX_EVIDENCE_ROWS,
-    MAX_EVIDENCE_SAMPLES, ObservedData, OfflineWitness, PublicEvidence,
+    MAX_EVIDENCE_SAMPLES, ObservedData, OfflineWitness, PublicBaseline, PublicEvidence,
 };
 pub use guarded::{
     ActiveLinks, DaemonDeclaration, DaemonLinks, DaemonPeer, HostAdditionPlan, HostAuditTicket,

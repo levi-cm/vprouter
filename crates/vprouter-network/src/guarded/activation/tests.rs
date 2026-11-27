@@ -982,6 +982,266 @@ mod evidence_tests {
         );
     }
 
+    /// The socket-free projection A5 hands the operational continuation must
+    /// give the identical verdict to the `BoundLinks` it came from, for every
+    /// one of the four `*_observed` methods, on acceptance and on each
+    /// refusal. Anything weaker would make the operational ladder's audit a
+    /// different audit from activation's.
+    #[test]
+    fn a_baseline_from_public_parts_is_the_same_baseline_and_names_its_own_device() {
+        let bound = bound();
+        let parts = PublicBaseline::from_public_parts(
+            plan(),
+            bound.namespaces(),
+            Snapshot::default(),
+            data_baseline(),
+        )
+        .expect("public parts");
+        assert_eq!(parts, bound.public_baseline());
+
+        // Three distinct namespaces, and the device under audit is the PLANNED
+        // WireGuard link in the DATA baseline - a caller cannot nominate
+        // another link, and a baseline with no such link is not a baseline.
+        assert_eq!(
+            PublicBaseline::from_public_parts(
+                plan(),
+                [(4, 1), (4, 2), (4, 1)],
+                Snapshot::default(),
+                data_baseline(),
+            ),
+            Err(Error::NamespaceUnverified)
+        );
+        for broken in [
+            Snapshot::default(),
+            {
+                let mut s = data_baseline();
+                s.links[1].kind = "tun".into();
+                s
+            },
+            {
+                let mut s = data_baseline();
+                s.links[1].index = 0;
+                s
+            },
+            {
+                let mut s = data_baseline();
+                s.links[1].name = "wg-other".into();
+                s
+            },
+        ] {
+            assert_eq!(
+                PublicBaseline::from_public_parts(
+                    plan(),
+                    bound.namespaces(),
+                    Snapshot::default(),
+                    broken,
+                )
+                .map(|b| b.wireguard_index()),
+                Err(Error::NamespaceUnverified)
+            );
+        }
+    }
+
+    /// `audit_identity` is the stage-independent half of the public audit: it
+    /// drops the DATA shape verdict and NOTHING else. It is what an
+    /// operational re-audit runs, because by then the pinned daemon is in DATA
+    /// and the bootstrap shape is gone; the shape is then re-judged by the
+    /// stage that pinned it, over this same evidence.
+    #[test]
+    fn audit_identity_drops_only_the_data_shape_verdict() {
+        let baseline = bound().public_baseline();
+        let w = observed(now_unix() - 5);
+        let daemon = daemon_shape(&w, 9);
+
+        // Bootstrap shape: identical verdict to the full A5 audit.
+        assert_eq!(baseline.audit_identity(&one(&w)).unwrap(), w);
+        assert_eq!(
+            baseline.audit_identity(&one(&w)),
+            baseline.audit_observed(&one(&w))
+        );
+        // Daemon shape: the full audit refuses it, the identity audit accepts
+        // the device - and the shape still has to be pinned separately.
+        let live = evidence(vec![(daemon.clone(), w.clone())]);
+        assert_eq!(baseline.audit_observed(&live), Err(Error::DataDrift));
+        assert_eq!(baseline.audit_identity(&live).unwrap(), w);
+
+        // Everything else still refuses, with the same error as the full audit.
+        let mut transport = live.clone();
+        transport.transport.links.push(tun(9));
+        let mut hostile = live.clone();
+        hostile.host = Some(joined(&w));
+        let mut hostile_transport = live.clone();
+        hostile_transport.transport = joined(&w);
+        let mut oversized = live.clone();
+        oversized.data[0].0.routes =
+            vec![oversized.data[0].0.routes[0].clone(); MAX_EVIDENCE_ROWS + 1];
+        let mut unjoined = live.clone();
+        unjoined.data[0].0.wireguard = None;
+        // A device that is not the planned one: same key length, other peer.
+        let foreign = crate::public::public_wireguard(&crate::public::tests::reply_as(
+            4,
+            plan().wireguard_name(),
+            plan().device_public_key(),
+            [9; 32],
+            plan().endpoint().into(),
+            now_unix() - 5,
+            [0; 32],
+        ))
+        .expect("public projection");
+        for (label, e, expected) in [
+            ("transport drift", transport, Error::TransportDrift),
+            ("hostile host", hostile, Error::Foreign),
+            ("hostile transport", hostile_transport, Error::Foreign),
+            ("oversized", oversized, Error::Oversized),
+            ("broken join", unjoined, Error::Drifted),
+            ("no samples", evidence(vec![]), Error::InvalidInput),
+            // A device that is not the planned one is drift, from
+            // `Plan::check_public_wireguard` - the same refusal the full A5
+            // audit gives it.
+            (
+                "foreign device",
+                evidence(vec![(
+                    Snapshot {
+                        wireguard: Some(foreign.device.clone()),
+                        ..daemon.clone()
+                    },
+                    foreign.clone(),
+                )]),
+                Error::Drifted,
+            ),
+        ] {
+            assert_eq!(baseline.audit_identity(&e), Err(expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_public_baseline_gives_the_same_verdict_as_the_bound_links() {
+        let bound = bound();
+        let baseline = bound.public_baseline();
+        assert_eq!(baseline.namespaces(), bound.namespaces());
+        assert_eq!(baseline.wireguard_index(), bound.indices().2);
+        // A projection of the same A4 baseline is the same projection.
+        assert_eq!(baseline, bound.public_baseline());
+
+        let w = observed(now_unix() - 5);
+        let shape = daemon_shape(&w, 9);
+        let two = evidence(vec![(shape.clone(), w.clone()), (shape.clone(), w.clone())]);
+        let fresh = evidence(vec![(shape.clone(), w.clone())]);
+
+        assert_eq!(
+            baseline.audit_observed(&one(&w)),
+            bound.audit_observed(&one(&w))
+        );
+        assert_eq!(baseline.audit_observed(&one(&w)).unwrap(), w);
+        // `DaemonLinks` has no derives, so compare the retained facts.
+        let fields = |d: Result<DaemonLinks>| {
+            d.map(|d| {
+                (
+                    d.namespace,
+                    d.wg_index,
+                    d.alias,
+                    d.tun,
+                    d.declaration.is_none(),
+                )
+            })
+        };
+        let daemon = baseline.pin_daemon_observed(&two, None).unwrap();
+        assert_eq!(
+            fields(Ok(baseline.pin_daemon_observed(&two, None).unwrap())),
+            fields(bound.pin_daemon_observed(&two, None))
+        );
+        assert_eq!(
+            baseline.audit_daemon_observed(&fresh, &daemon),
+            bound.audit_daemon_observed(&fresh, &daemon)
+        );
+        // The age is re-read from the wall clock on each call, so compare the
+        // anchor exactly and the age to within a millisecond.
+        let (at, age) = baseline
+            .audit_daemon_observed_health(&fresh, &daemon)
+            .unwrap();
+        let (bat, bage) = bound.audit_daemon_observed_health(&fresh, &daemon).unwrap();
+        assert_eq!((at, bat), (fresh.observed_at(), fresh.observed_at()));
+        assert!((age - bage).abs() < 0.001, "{age} vs {bage}");
+
+        // Every refusal, same error from both. A pin needs exactly two rows
+        // (one is transitional, three is unbounded), the second must agree
+        // with the TUN the first proposed, and the bootstrap shape carries no
+        // daemon at all.
+        let mut three = two.clone();
+        three.data.push((shape.clone(), w.clone()));
+        let moved = evidence(vec![
+            (shape.clone(), w.clone()),
+            (daemon_shape(&w, 11), w.clone()),
+        ]);
+        let bootstrap = evidence(vec![(joined(&w), w.clone()), (joined(&w), w.clone())]);
+        let mut oversized = two.clone();
+        oversized.data[0].0.routes =
+            vec![oversized.data[0].0.routes[0].clone(); MAX_EVIDENCE_ROWS + 1];
+        // A host or transport snapshot carrying a device could only have come
+        // from a tainting read: hostile input, not partial evidence.
+        let mut hostile = two.clone();
+        hostile.host = Some(joined(&w));
+        let mut hostile_transport = two.clone();
+        hostile_transport.transport = joined(&w);
+        let mut unjoined = two.clone();
+        unjoined.data[1].0.wireguard = None;
+        for (label, e, expected) in [
+            ("one sample", fresh.clone(), Error::InvalidInput),
+            ("three samples", three, Error::InvalidInput),
+            ("no samples", evidence(vec![]), Error::InvalidInput),
+            ("moved tun", moved, Error::DataDrift),
+            ("bootstrap shape", bootstrap, Error::DataDrift),
+            ("oversized", oversized, Error::Oversized),
+            ("hostile host", hostile, Error::Foreign),
+            ("hostile transport", hostile_transport, Error::Foreign),
+            ("broken join", unjoined, Error::Drifted),
+        ] {
+            assert_eq!(
+                fields(baseline.pin_daemon_observed(&e, None)),
+                Err(expected),
+                "{label}"
+            );
+            assert_eq!(
+                fields(baseline.pin_daemon_observed(&e, None)),
+                fields(bound.pin_daemon_observed(&e, None)),
+                "{label}"
+            );
+            assert_eq!(
+                baseline.audit_observed(&e),
+                bound.audit_observed(&e),
+                "{label} audit"
+            );
+            assert_eq!(
+                baseline.audit_daemon_observed(&e, &daemon),
+                bound.audit_daemon_observed(&e, &daemon),
+                "{label} daemon audit"
+            );
+        }
+        // A foreign chain's daemon links are refused by the projection too.
+        let foreign = DaemonLinks {
+            namespace: (4, 9),
+            wg_index: daemon.wg_index,
+            alias: daemon.alias.clone(),
+            tun: daemon.tun.clone(),
+            declaration: None,
+        };
+        assert_eq!(
+            baseline.audit_daemon_observed(&fresh, &foreign),
+            Err(Error::NamespaceUnverified)
+        );
+    }
+
+    /// The projection is public facts only: no key, no host model, no socket.
+    #[test]
+    fn the_public_baseline_carries_no_key_or_host_authority() {
+        let baseline = bound().public_baseline();
+        let rendered = format!("{baseline:?}");
+        let private = crate::public::tests::PRIVATE;
+        assert!(!rendered.contains(&private.map(|b| b.to_string()).join(", ")));
+        assert!(!rendered.contains("HostAuthority") && !rendered.contains("model"));
+        assert!(!rendered.contains("Private") && !rendered.contains("reshared"));
+    }
+
     /// The private key is in the fixture reply and must never leave the child.
     /// Its own guard is in `public.rs`; this pins that the audit family, which
     /// is what the operational stage calls, cannot reintroduce it.

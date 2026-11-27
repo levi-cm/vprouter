@@ -157,6 +157,13 @@ pub(crate) fn operation_error(at: GuardStep, ladder: OperationStep, error: Error
         (GuardStep::Operation, OperationStep::Prepare, Error::LaunchUnavailable) => {
             StepError::Unavailable(Seam::PublicStructure)
         }
+        // WP-R's Unenrolled park (D2): every poll from the park refuses with
+        // `DescriptorPolicy` without latching; the ladder is retained.
+        (GuardStep::Operation, OperationStep::Parked, Error::DescriptorPolicy) => {
+            StepError::Unavailable(Seam::Enrollment)
+        }
+        // Pre-D2 refusal of O2 without an enrollment. Unreachable on the
+        // product path now (O2 continues to O3 and parks); kept fail-closed.
         (GuardStep::Operation, OperationStep::Executors, Error::DescriptorPolicy) => {
             StepError::Unavailable(Seam::Enrollment)
         }
@@ -169,6 +176,7 @@ pub(crate) enum OperationStep {
     Prepare,
     Executors,
     Daemon,
+    Parked,
     Monitor,
     Serve,
 }
@@ -178,6 +186,7 @@ impl From<LadderStep> for OperationStep {
             LadderStep::Prepare => Self::Prepare,
             LadderStep::Executors => Self::Executors,
             LadderStep::Daemon => Self::Daemon,
+            LadderStep::Parked => Self::Parked,
             LadderStep::Monitor => Self::Monitor,
             LadderStep::Serve => Self::Serve,
         }

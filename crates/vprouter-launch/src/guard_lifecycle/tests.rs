@@ -1430,7 +1430,7 @@ fn the_shipped_bundle_has_no_reviewed_enrollment_image() {
 }
 
 #[test]
-fn product_maps_only_the_two_known_ladder_refusals_to_seams() {
+fn product_maps_only_the_known_ladder_refusals_to_seams() {
     use OperationStep as O;
     let op = GuardStep::Operation;
     assert_eq!(
@@ -1441,11 +1441,16 @@ fn product_maps_only_the_two_known_ladder_refusals_to_seams() {
         product::operation_error(op, O::Executors, Error::DescriptorPolicy),
         StepError::Unavailable(Seam::Enrollment)
     );
+    assert_eq!(
+        product::operation_error(op, O::Parked, Error::DescriptorPolicy),
+        StepError::Unavailable(Seam::Enrollment)
+    );
     for (ladder, error) in [
         (O::Prepare, Error::DescriptorPolicy),
         (O::Executors, Error::LaunchUnavailable),
         (O::Daemon, Error::LaunchUnavailable),
         (O::Monitor, Error::Interrupted),
+        (O::Parked, Error::LaunchUnavailable),
     ] {
         assert_eq!(
             product::operation_error(op, ladder, error),

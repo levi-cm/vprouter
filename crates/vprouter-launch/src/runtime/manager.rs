@@ -152,7 +152,10 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     let outcome = reconcile::reconcile(inputs);
     match outcome {
         Outcome::Blocked => return Settled::Blocked(Blocked::Ambiguous),
-        Outcome::WaitOldScopes { .. } => return Settled::Waiting,
+        Outcome::WaitOldScopes { .. } => {
+            eprintln!("vprouter-owner: phase=starting reason=waiting_for_old_scopes");
+            return Settled::Waiting;
+        }
         Outcome::Fresh | Outcome::TerminalByReboot | Outcome::RestartContainer => {}
     }
     if let Err(b) = start.container(outcome) {

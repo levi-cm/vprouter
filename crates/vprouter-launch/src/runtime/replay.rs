@@ -16,6 +16,7 @@
 use super::super::owned::{self, Replayed};
 use super::super::supervision::{Domains, OwnerDomainRecord, Role};
 use super::reconcile::{Boot, Container, Inputs, Journal, Scopes};
+use super::reconcile::{Outcome, reconcile};
 use super::status::Blocked;
 use super::{Seam, Unavailable};
 use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
@@ -29,14 +30,22 @@ use vprouter_core::allocation::AllocationRecord;
 const JOURNAL: &str = "namespaces.json";
 const MAX: u64 = 262_145;
 
-type Placements = BTreeMap<String, Option<owned::Identity>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Guard(owned::Identity),
+    Executor,
+}
+type Placements = BTreeMap<String, Placement>;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct History {
     members: Vec<Replayed>,
-    // Some(identity) for a placed guard. Older executor records identify
+    // A placed guard has a durable cgroup identity. Executor records identify
     // the process and namespace, but do not record a cgroup identity.
     placed: Placements,
+    // Full custody/preparation validation belongs to owned::Record. A
+    // coarse projection of this history can defer, never authorize reuse.
+    needs_custody_validation: bool,
 }
 
 /// Fold every member's replay with the observed scope population and staged
@@ -185,7 +194,7 @@ fn scope_parent(parent: &str) -> Option<OwnedFd> {
 fn observe_scope(
     parent: BorrowedFd<'_>,
     name: &str,
-    original: Option<&Option<owned::Identity>>,
+    original: Option<&Placement>,
     same_boot: bool,
 ) -> Option<Option<bool>> {
     if !scope_name(name) {
@@ -197,9 +206,6 @@ fn observe_scope(
         Err(_) => return None,
     };
     let identity = owned::Identity::of(&group).ok()?;
-    if same_boot && original.copied().flatten().is_some_and(|id| id != identity) {
-        return None;
-    }
     let events = fs::openat2(
         &group,
         "cgroup.events",
@@ -213,15 +219,11 @@ fn observe_scope(
         .take(4097)
         .read_to_string(&mut text)
         .ok()?;
-    if count > 4096
-        || owned::Identity::of(&group).ok()?
-            != owned::Identity::of(cgroup_dir(parent, name).ok()?).ok()?
-    {
+    if count > 4096 {
         return None;
     }
     let live = populated(&text)?;
-    if !live && (original.copied().flatten() != Some(identity) || !same_boot) {
-        // An empty replacement must not stand in for the original.
+    if !attributed_population(original, identity, same_boot, live) {
         return None;
     }
     if !live {
@@ -243,15 +245,50 @@ fn observe_scope(
     Some(Some(live))
 }
 
+// An unpinned populated leaf can defer startup. Only a matching original
+// can establish a live-empty readback. A replaced guard is always ambiguous.
+fn attributed_population(
+    original: Option<&Placement>,
+    current: owned::Identity,
+    same_boot: bool,
+    populated: bool,
+) -> bool {
+    match (same_boot, original) {
+        (true, Some(Placement::Guard(expected))) => *expected == current,
+        _ => populated,
+    }
+}
+
 /// The journal bytes, `None` when no journal (or no records directory) was
 /// ever written. An unsafe directory or file is a refusal, not "absent".
 pub(crate) fn read_journal(records: &Path) -> Result<Option<Vec<u8>>, Blocked> {
-    match std::fs::symlink_metadata(records) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Blocked::Ambiguous),
-        Ok(_) => {}
+    if !super::super::spec::safe_absolute(records) {
+        return Err(Blocked::Ambiguous);
     }
-    let dir = owned::directory(records).map_err(|_| Blocked::Ambiguous)?;
+    // owned::directory deliberately erases ENOENT. Here absence is a
+    // decision-table input, so preserve it only below a trusted ancestor.
+    let mut dir =
+        fs::open("/", DIR | OFlags::NOFOLLOW, Mode::empty()).map_err(|_| Blocked::Ambiguous)?;
+    for component in records.components().skip(1) {
+        let st = fs::fstat(&dir).map_err(|_| Blocked::Ambiguous)?;
+        if st.st_uid != 0 || st.st_gid != 0 || st.st_mode & 0o022 != 0 {
+            return Err(Blocked::Ambiguous);
+        }
+        dir = match fs::openat(
+            &dir,
+            component.as_os_str(),
+            DIR | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(next) => next,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Blocked::Ambiguous),
+        };
+    }
+    let st = fs::fstat(&dir).map_err(|_| Blocked::Ambiguous)?;
+    if st.st_uid != 0 || st.st_gid != 0 || st.st_mode & 0o7777 != 0o700 {
+        return Err(Blocked::Ambiguous);
+    }
     let fd = match rustix::fs::openat(
         &dir,
         JOURNAL,
@@ -287,6 +324,8 @@ pub(crate) fn read_journal(records: &Path) -> Result<Option<Vec<u8>>, Blocked> {
 #[derive(serde::Deserialize)]
 struct Header {
     primary_exit_id: String,
+    base_network: Option<owned::Identity>,
+    owner_network: Option<owned::Identity>,
     owner_epoch: Option<OwnerDomainRecord>,
     entries: Vec<Member>,
 }
@@ -297,6 +336,11 @@ struct Member {
     data_name: String,
     transport_name: String,
     phase: String,
+    data: Option<owned::Identity>,
+    transport: Option<owned::Identity>,
+    links: Option<serde::de::IgnoredAny>,
+    producer: Option<serde::de::IgnoredAny>,
+    preparation: Option<serde::de::IgnoredAny>,
     attempt: Option<Attempt>,
     terminal: Option<Terminal>,
 }
@@ -328,12 +372,23 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
     if header.primary_exit_id != primary.exit_id || header.entries.len() > record.exits.len() {
         return Err(Blocked::Ambiguous);
     }
+    if header.base_network.is_none()
+        && (header.owner_network.is_none() || header.owner_epoch.is_none())
+        || [header.base_network, header.owner_network]
+            .into_iter()
+            .flatten()
+            .any(|id| id.ino == 0)
+    {
+        return Err(Blocked::Ambiguous);
+    }
     if let Some(epoch) = &header.owner_epoch {
         let domains = Domains::from_record(record, &primary.exit_id, &"0".repeat(64))
             .map_err(|_| Blocked::Ambiguous)?;
         epoch.validate(&domains).map_err(|_| Blocked::Ambiguous)?;
     }
     let mut placed = Placements::new();
+    let mut namespaces = std::collections::BTreeSet::new();
+    let mut needs_custody_validation = false;
     for member in &header.entries {
         let exit = record
             .exits
@@ -343,9 +398,25 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
         if member.data_name != exit.data_namespace
             || member.transport_name != exit.transport_namespace
             || member.phase == "creating"
+            || member.data.is_none()
+            || member.transport.is_none()
+            || (member.exit_id == primary.exit_id) != (member.data == header.base_network)
+            || member.transport == header.base_network
+            || member.phase == "bootstrap" && (member.producer.is_none() || member.links.is_none())
         {
             return Err(Blocked::Ambiguous);
         }
+        for namespace in [member.data, member.transport].into_iter().flatten() {
+            if namespace.ino == 0 || !namespaces.insert((namespace.dev, namespace.ino)) {
+                return Err(Blocked::Ambiguous);
+            }
+        }
+        needs_custody_validation |= member.phase != "offline"
+            || member.links.is_some()
+            || member.producer.is_some()
+            || member.preparation.is_some()
+            || member.attempt.is_some()
+            || member.terminal.is_some();
         if let Some(attempt) = &member.attempt {
             let domains = Domains::from_record(record, &member.exit_id, &attempt.lifecycle)
                 .map_err(|_| Blocked::Ambiguous)?;
@@ -363,10 +434,13 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
             {
                 return Err(Blocked::Ambiguous);
             }
-            if let Some(group) = attempt.guard_group {
-                if group.ino == 0 || placed.insert(scopes[0].clone(), Some(group)).is_some() {
-                    return Err(Blocked::Ambiguous);
-                }
+            if let Some(group) = attempt.guard_group
+                && (group.ino == 0
+                    || placed
+                        .insert(scopes[0].clone(), Placement::Guard(group))
+                        .is_some())
+            {
+                return Err(Blocked::Ambiguous);
             }
         }
         if let Some(terminal) = &member.terminal {
@@ -387,13 +461,13 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
                     .scopes
                     .get(1 + usize::from(executor.scope))
                     .ok_or(Blocked::Ambiguous)?;
-                if placed.insert(name.clone(), None).is_some() {
+                if placed.insert(name.clone(), Placement::Executor).is_some() {
                     return Err(Blocked::Ambiguous);
                 }
             }
         }
     }
-    let members = record
+    let mut members: Vec<_> = record
         .exits
         .iter()
         .map(
@@ -403,7 +477,19 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
             },
         )
         .collect::<Result<_, _>>()?;
-    Ok(History { members, placed })
+    if header.entries.is_empty()
+        && let Some(epoch) = header.owner_epoch
+    {
+        members.push(Replayed::Live {
+            boot: epoch.boot,
+            scopes: Vec::new(),
+        });
+    }
+    Ok(History {
+        members,
+        placed,
+        needs_custody_validation,
+    })
 }
 
 /// Step 6 end to end for one deployment.
@@ -419,32 +505,35 @@ pub(crate) fn replay(
     let bytes = read_journal(&primary.state_dir)?;
     let boot = super::status::boot_id().map_err(|_| Blocked::Ambiguous)?;
     let history = members(record, bytes.as_deref())?;
-    let inputs = observed(&history, scope_parent, &boot, container);
+    let inputs = observed(record, &history, scope_parent, &boot, container);
     // A staged spec identifies the container but does not attest that it is
     // stopped. Step 6b accepts Docker's 304 for an already-running process.
     // Until it can prove a new DATA netns, retain quarantine at that seam.
-    if matches!(
-        super::reconcile::reconcile(inputs),
-        super::reconcile::Outcome::RestartContainer | super::reconcile::Outcome::TerminalByReboot
-    ) && container != Container::Absent
-    {
-        return Err(Unavailable(Seam::Lifecycle).blocked());
-    }
-    if !matches!(
-        super::reconcile::reconcile(inputs),
-        super::reconcile::Outcome::WaitOldScopes { .. }
-    ) {
-        return Ok(inputs);
+    match reconcile(inputs) {
+        Outcome::RestartContainer | Outcome::TerminalByReboot if container != Container::Absent => {
+            return Err(Unavailable(Seam::Lifecycle).blocked());
+        }
+        Outcome::WaitOldScopes { .. } => (),
+        _ => return Ok(inputs),
     }
     let digest = vprouter_core::status_document::deployment_digest(&record.deployment_id);
     let dir = super::dir::RuntimeDir::product(&digest).map_err(|_| Blocked::Ambiguous)?;
     time_wait(&dir, inputs, &history.members, &boot)
 }
 
-fn observed(history: &History, parent: &str, boot: &str, container: Container) -> Inputs {
+fn observed(
+    record: &AllocationRecord,
+    history: &History,
+    parent: &str,
+    boot: &str,
+    container: Container,
+) -> Inputs {
     let mut inputs = fold(&history.members, boot, Scopes::Absent, container);
     if inputs.journal != Journal::Ambiguous {
-        inputs.scopes = observe_scopes(parent, history, inputs.boot == Boot::Same);
+        inputs.scopes = observe_scopes(record, parent, history, inputs.boot == Boot::Same);
+        if history.needs_custody_validation && inputs.scopes != Scopes::Populated {
+            inputs.journal = Journal::Ambiguous;
+        }
     }
     inputs
 }
@@ -467,14 +556,38 @@ fn time_wait(
     Ok(inputs)
 }
 
-fn observe_scopes(parent: &str, history: &History, same_boot: bool) -> Scopes {
+fn observe_scopes(
+    record: &AllocationRecord,
+    parent: &str,
+    history: &History,
+    same_boot: bool,
+) -> Scopes {
     let names = recorded_scopes(&history.members);
-    if names.is_empty() {
-        return Scopes::Absent;
-    }
     let Some(dir) = scope_parent(parent) else {
         return Scopes::Unreadable;
     };
+    let Ok(bytes) = serde_json::to_vec(record) else {
+        return Scopes::Unreadable;
+    };
+    let prefix = format!(
+        "vprouter-v2-{}-",
+        vprouter_worker::bootstrap::digest(&bytes)
+    );
+    let Ok(entries) = fs::Dir::read_from(&dir) else {
+        return Scopes::Unreadable;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Scopes::Unreadable;
+        };
+        let name = entry.file_name().to_bytes();
+        // system.slice is shared across deployments. A runit parent only
+        // contains this deployment's leaves. A name can veto startup, but
+        // can never prove ownership or authorize a signal.
+        if unrecorded_scope(parent, &prefix, name, &names) {
+            return Scopes::Unreadable;
+        }
+    }
     let observed: Vec<_> = names
         .iter()
         .map(|name| observe_scope(dir.as_fd(), name, history.placed.get(name), same_boot))
@@ -482,9 +595,17 @@ fn observe_scopes(parent: &str, history: &History, same_boot: bool) -> Scopes {
     fold_scopes(&observed)
 }
 
+fn unrecorded_scope(parent: &str, prefix: &str, name: &[u8], known: &[String]) -> bool {
+    name.starts_with(if parent == "system.slice" {
+        prefix.as_bytes()
+    } else {
+        b"vprouter-v2-"
+    }) && name.ends_with(b".scope")
+        && !known.iter().any(|s| s.as_bytes() == name)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::reconcile::{Outcome, reconcile};
     use super::*;
 
     const NOW: &str = "11111111-1111-1111-1111-111111111111";
@@ -611,10 +732,12 @@ mod tests {
         // A forged record cannot make the owner read outside the parent.
         assert_eq!(
             observe_scopes(
+                &super::super::super::tests::record(),
                 "not-a-manager-parent",
                 &History {
                     members: vec![live(NOW)],
-                    placed: Placements::new()
+                    placed: Placements::new(),
+                    ..History::default()
                 },
                 true
             ),
@@ -622,6 +745,45 @@ mod tests {
         );
         let both = recorded_scopes(&[terminal(NOW), live(NOW), Replayed::Ambiguous]);
         assert_eq!(both, vec!["vprouter-v2-a-b-guard.scope".to_owned()]);
+    }
+
+    #[test]
+    fn unrecorded_scopes_veto_replay_in_both_manager_layouts() {
+        let own = "vprouter-v2-aaa-";
+        let name = "vprouter-v2-aaa-bbb-guard.scope";
+        for parent in ["system.slice", "vprouter-v2/deployment"] {
+            assert!(unrecorded_scope(parent, own, name.as_bytes(), &[]));
+            assert!(!unrecorded_scope(
+                parent,
+                own,
+                name.as_bytes(),
+                &[name.to_owned()]
+            ));
+            assert!(!unrecorded_scope(parent, own, b"other.service", &[]));
+        }
+        let other = b"vprouter-v2-bbb-ccc-guard.scope";
+        assert!(!unrecorded_scope("system.slice", own, other, &[]));
+        assert!(unrecorded_scope("vprouter-v2/deployment", own, other, &[]));
+    }
+
+    #[test]
+    fn identity_must_match_again_at_readback() {
+        let old = owned::Identity { dev: 7, ino: 11 };
+        let replacement = owned::Identity { dev: 7, ino: 12 };
+        let guard = Some(Placement::Guard(old));
+        for live in [false, true] {
+            assert!(attributed_population(guard.as_ref(), old, true, live));
+            assert!(!attributed_population(
+                guard.as_ref(),
+                replacement,
+                true,
+                live
+            ));
+        }
+        for placement in [None, Some(Placement::Executor)] {
+            assert!(!attributed_population(placement.as_ref(), old, true, false));
+            assert!(attributed_population(placement.as_ref(), old, true, true));
+        }
     }
 
     #[test]

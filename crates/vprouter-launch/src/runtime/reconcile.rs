@@ -15,7 +15,7 @@
 //! | none      | *        | absent/quiet| *         | Fresh                           |
 //! | terminal/live | previous | populated | *       | Blocked (contradiction)         |
 //! | terminal/live | previous | absent/quiet | *    | TerminalByReboot                |
-//! | terminal  | same     | populated   | *         | WaitOldScopes{kill after deadline} |
+//! | terminal  | same     | populated   | *         | WaitOldScopes; Blocked at deadline without proven drain |
 //! | live      | same     | populated   | *         | WaitOldScopes{no kill}; Blocked at deadline |
 //! | terminal/live | same | absent/quiet | stopped/running | RestartContainer         |
 //! | terminal/live | same | absent/quiet | absent  | Fresh                           |
@@ -34,7 +34,7 @@ pub(crate) const WAIT_OLD_SCOPES: Duration = Duration::from_secs(90);
 pub(crate) enum Journal {
     /// No durable record for this deployment.
     None,
-    /// The last record is terminal (clean stop or completed stop sequence).
+    /// A proven completed terminal sequence. BeginTerminal alone is live.
     Terminal,
     /// The last record is a live (non-terminal) generation.
     Live,
@@ -121,7 +121,10 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
         (journal, Boot::Same) => {
             if populated {
                 let kill = journal == Journal::Terminal;
-                if i.deadline_passed && !kill {
+                // A deadline and a history classification are never native stop
+                // authority. If an original scope is still populated at the
+                // deadline, refuse until a recovery stop can prove its drain.
+                if i.deadline_passed {
                     Blocked
                 } else {
                     WaitOldScopes {
@@ -155,6 +158,17 @@ pub(super) fn wait_elapsed(
         lifecycle_set: String,
         first_boottime: Duration,
     }
+    // Serialize the first observation even if two manager invocations
+    // overlap. A fresh open-file description releases the lock on return.
+    let lock = rustix::fs::openat(
+        dir.fd(),
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| Ambiguous)?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| Ambiguous)?;
     if let Some(bytes) = dir.read_small(FILE).map_err(|_| Ambiguous)? {
         let stamp: Stamp = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
         if !super::super::spec::digest(&stamp.lifecycle_set) {
@@ -242,7 +256,7 @@ mod tests {
         }
         if !quiet {
             return match (i.journal, i.deadline_passed) {
-                (Journal::Terminal, _) => WaitOldScopes {
+                (Journal::Terminal, false) => WaitOldScopes {
                     kill_at_deadline: true,
                 },
                 (_, false) => WaitOldScopes {
@@ -343,8 +357,8 @@ mod tests {
                 assert_eq!(i.journal, Journal::Terminal);
                 assert_eq!(i.boot, Boot::Same);
             }
-            // Bounded: past the deadline a live generation never waits again.
-            if i.deadline_passed && i.journal != Journal::Terminal {
+            // Bounded: no generation waits again at or after the deadline.
+            if i.deadline_passed {
                 assert!(!matches!(got, Outcome::WaitOldScopes { .. }), "{i:?}");
             }
             // Anything unreadable or foreign blocks.

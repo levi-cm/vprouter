@@ -439,8 +439,9 @@ impl GuardOwner {
     /// NotFound is `LaunchUnavailable`, never `UnsafeInput`). Until W4-A
     /// lands it refuses with `LaunchUnavailable`, which the guard reports as
     /// `Seam::OwnerCustody`.
-    pub fn staging(&self, _spec: &super::LaunchSpec) -> Result<super::StagingEvidence> {
-        Err(Error::LaunchUnavailable)
+    pub fn staging(&self, spec: &super::LaunchSpec) -> Result<super::StagingEvidence> {
+        let digest = vprouter_core::status_document::deployment_digest(self.domains.deployment());
+        super::runtime::staging::guard_evidence(&digest, self.domains.exit_id(), spec)
     }
     fn from_gate(channel: BorrowedFd<'_>, domains: super::supervision::Domains) -> Result<Self> {
         domains.verify_guard()?;

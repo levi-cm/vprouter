@@ -289,6 +289,102 @@ impl Structure for LinksStructure<'_> {
     }
 }
 
+/// Secret-free structural evidence over the A4 receipt (`BoundLinks`) and the
+/// confined DATA observer (`ObservedData`).
+///
+/// This is the product O1/O3 grammar. Every read it makes is on WP-D's
+/// secret-free path - `observe_metadata` for HOST and TRANSPORT, and for DATA
+/// an observer read plus one bounded `WireguardObserver` sample plus a second
+/// read, joined by `PublicSnapshot::with_observed_wireguard` - so a parent
+/// that audits through it stays `pristine()` and can still fork the confined
+/// roles every later sample needs. There is no GetDevice behind any of these
+/// calls: `BoundLinks` holds the A4 baseline and the plan, and the identity
+/// check is `Plan::check_public_wireguard`, which has no socket to use.
+///
+/// `samples` is the only knob: an audit joins one DATA observation, a daemon
+/// pin needs two agreeing ones so a transitional shape cannot become the
+/// retained baseline.
+pub(super) struct BoundStructure<'g> {
+    authority: &'g AuditAuthority,
+    host: &'g mut vprouter_network::NativeNetwork,
+    transport: &'g mut vprouter_network::NativeNetwork,
+    observed: &'g mut vprouter_network::ObservedData,
+    bound: &'g vprouter_network::BoundLinks,
+}
+impl<'g> BoundStructure<'g> {
+    pub(super) fn new(
+        authority: &'g AuditAuthority,
+        host: &'g mut vprouter_network::NativeNetwork,
+        transport: &'g mut vprouter_network::NativeNetwork,
+        observed: &'g mut vprouter_network::ObservedData,
+        bound: &'g vprouter_network::BoundLinks,
+    ) -> Self {
+        Self {
+            authority,
+            host,
+            transport,
+            observed,
+            bound,
+        }
+    }
+    /// One evidence set. A remote owner proves HOST through its independent
+    /// host-audit peer, so the local host model is not re-audited here; the
+    /// local authority audits all three scopes.
+    fn evidence(
+        &mut self,
+        stage: &'static str,
+        samples: usize,
+    ) -> Result<vprouter_network::PublicEvidence> {
+        let host = self.authority.is_local().then_some(&mut *self.host);
+        network(
+            stage,
+            self.bound
+                .observe(host, self.transport, self.observed, samples),
+        )
+    }
+}
+impl Structure for BoundStructure<'_> {
+    fn namespace_identities(&self) -> Result<[(u64, u64); 3]> {
+        Ok(self.bound.namespaces())
+    }
+    fn link_indices(&self) -> Result<(u32, u32, u32)> {
+        Ok(self.bound.indices())
+    }
+    fn audit(&mut self) -> Result<()> {
+        let evidence = self.evidence("three_scope_structure", 1)?;
+        network(
+            "three_scope_structure",
+            self.bound.audit_observed(&evidence).map(|_| ()),
+        )
+    }
+    fn pin(&mut self, declaration: Option<vprouter_network::DaemonDeclaration>) -> Result<Shape> {
+        let evidence = self.evidence("pin_actual_daemon_shape", 2)?;
+        let links = network(
+            "pin_actual_daemon_shape",
+            self.bound.pin_daemon_observed(&evidence, declaration),
+        )?;
+        Ok(Shape::Links(links))
+    }
+    fn verify(&mut self, shape: &Shape) -> Result<()> {
+        let daemon = shape.links()?;
+        let evidence = self.evidence("audit_actual_daemon_shape", 1)?;
+        network(
+            "audit_actual_daemon_shape",
+            self.bound
+                .audit_daemon_observed(&evidence, daemon)
+                .map(|_| ()),
+        )
+    }
+    fn health(&mut self, shape: &Shape) -> Result<(f64, f64)> {
+        let daemon = shape.links()?;
+        let evidence = self.evidence("operational_structure", 1)?;
+        network(
+            "operational_structure",
+            self.bound.audit_daemon_observed_health(&evidence, daemon),
+        )
+    }
+}
+
 /// Secret-free structural evidence from the activation continuation's public
 /// receipts (`attachment/operational/activation.rs` A4/A5).
 ///
@@ -349,13 +445,25 @@ impl<D: super::attachment::operational::activation::Driver> Structure for Public
         self.fresh().map(|_| ())
     }
     fn pin(&mut self, _declaration: Option<vprouter_network::DaemonDeclaration>) -> Result<Shape> {
-        // INTEGRATION GAP (reported, not worked around): a daemon shape pin
-        // needs the DATA namespace's `PublicSnapshot` joined with its
-        // `PublicWireguard` (`with_observed_wireguard`) and a snapshot-taking
-        // `ActiveLinks::pin_daemon_observed`. Today A5 hands back only a digest
-        // and `ActiveLinks` only has dumping variants, so there is no
-        // secret-free way to mint this receipt. Refuse rather than fall back to
-        // `pin_daemon_metadata`, which would taint the operational parent.
+        // INTEGRATION GAP (reported, not worked around). The grammar now
+        // exists and is secret-free: [`BoundStructure`] mints this receipt from
+        // `BoundLinks::pin_daemon_observed` over two agreeing DATA
+        // observations, and the operational stage holds exactly the inputs it
+        // needs - except that they live inside this owner's custody, and the
+        // only thing that crosses the `Driver` seam is `PublicAudit`, a digest
+        // and a timestamp.
+        //
+        // Closing it needs ONE additive change outside WP-N's ownership
+        // (reported in full): `kernel/activation.rs` `PublicAudit` carries the
+        // `vprouter_network::PublicEvidence` that `audit_public` already
+        // collects, and `ActivatedOwner::audit`/`reaudit` clone it instead of
+        // copying it. `Structure`, `Driver` and `ActiveAudit::over_receipts`
+        // all keep their signatures.
+        //
+        // Until then: refuse. Falling back to `pin_daemon_metadata` would
+        // issue a GetDevice and taint the operational parent for life, which
+        // ends every later confined sample - a far worse outcome than a typed
+        // `Unavailable`.
         self.fresh()?;
         Err(Error::LaunchUnavailable)
     }
@@ -444,6 +552,40 @@ impl<'g> ActiveAudit<'g> {
             namespaces,
             Box::new(LinksStructure::new(
                 authority, host, transport, data, active,
+            )),
+            enforcement,
+            plan,
+            stage,
+        )
+    }
+    /// Secret-free construction over the A4 receipt and the DATA observer.
+    ///
+    /// This is the product structural source for O1-O5: the caller holds
+    /// `BoundLinks` plus the `ObservedData` A5 adopted, and never a keyed DATA
+    /// handle, so it keeps the audit on WP-D's secret-free path for life.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn over_bound(
+        authority: &'g AuditAuthority,
+        spec: &'g LaunchSpec,
+        producer: &'g ProducerGroup,
+        transaction: &'g Transaction,
+        namespaces: &'g OwnedNamespaces,
+        host: &'g mut vprouter_network::NativeNetwork,
+        transport: &'g mut vprouter_network::NativeNetwork,
+        observed: &'g mut vprouter_network::ObservedData,
+        enforcement: &'g mut Enforcement,
+        bound: &'g vprouter_network::BoundLinks,
+        plan: &'g Plan,
+        stage: Stage,
+    ) -> Self {
+        Self::new(
+            authority,
+            spec,
+            producer,
+            transaction,
+            namespaces,
+            Box::new(BoundStructure::new(
+                authority, host, transport, observed, bound,
             )),
             enforcement,
             plan,

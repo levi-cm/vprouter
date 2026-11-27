@@ -418,6 +418,35 @@ impl<'a> GuardTransport<'a> {
                 },
                 (pair.host().index(), pair.transport().index(), wg.index()),
             )?;
+            // WP-N request 3: these two steps cannot move to `activate_bound` +
+            // `BoundLinks::*_public` + `ObservedData` from here, and the reason
+            // is this function's signature, not its call sites.
+            //
+            // `activate` takes `profile: &Profile` and births WireGuard in this
+            // process (the birth call above - not named here, because the
+            // taint inventory counts its name): `Profile::parse` calls
+            // `secret_boundary::mark_ingress` (vprouter-core/src/profile.rs:133,
+            // :146) and the device write path calls it again (network
+            // native.rs:549 `device_reply`). The process is therefore tainted
+            // before the first link exists, and a tainted process can neither
+            // fork a confined role (`vprouter-native-role` linux.rs
+            // `preflight`) nor adopt an `ObservedData`
+            // (guarded/activation.rs:582). `BoundLinks::*_public` needs exactly
+            // that adoption, so it is unreachable here by construction - the
+            // taint inventory records this seam as `TAINTED_PARENT`
+            // (vprouter-network/src/public.rs:483).
+            //
+            // Porting even the activation half is not a call-site move either:
+            // `BoundReceipts::from_moves` is reachable, but `BoundLinks` has no
+            // `prepare_host_removal` / `cleanup_native` / `cleanup`, which the
+            // retirement methods above (`cleanup_links_native`,
+            // `prepare_host_removal`, `cleanup`) and their callers in
+            // owned.rs / expiry.rs / kernel/cleanup.rs still need. Making this
+            // component secret-free means moving its WireGuard birth into the
+            // confined role (WP-M's `secret_role` provision/movement pipeline),
+            // which is out of WP-N's scope. Until then both calls fail closed:
+            // `activate_quarantined` and every `ActiveLinks` audit return
+            // `Error::Foreign` (vprouter-network/src/guarded.rs:1221, :872).
             let active = network(
                 "activate_quarantined",
                 NativeNetwork::activate_quarantined(

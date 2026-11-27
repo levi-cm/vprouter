@@ -180,6 +180,10 @@ pub struct BoundLinks {
     host_authority: HostAuthority,
     transport_expected: Snapshot,
     data_expected: Snapshot,
+    /// The plan all three scopes were proved to share by A4. Retained so the
+    /// public grammar (`Plan::check_public_wireguard`, `bootstrap_structure`)
+    /// can be applied to pre-joined evidence with no live socket in reach.
+    plan: crate::Plan,
 }
 impl std::fmt::Debug for BoundLinks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -243,8 +247,7 @@ impl BoundLinks {
         transport: &mut NativeNetwork,
         data: &mut ObservedData,
     ) -> Result<PublicWireguard> {
-        self.audit_host(host)?;
-        self.audit_namespaces_public(transport, data)
+        self.audit_observed(&self.observe(Some(host), transport, data, 1)?)
     }
     /// A5, namespace scopes only (does NOT prove the host). Transport by
     /// metadata; DATA by observer read + one bounded confined sample + read,
@@ -256,16 +259,7 @@ impl BoundLinks {
         transport: &mut NativeNetwork,
         data: &mut ObservedData,
     ) -> Result<PublicWireguard> {
-        self.bind_public(transport, data)?;
-        exact(&metadata(transport)?, &self.transport_expected)
-            .map_err(|_| Error::TransportDrift)?;
-        let (d, observed) = data.snapshot()?;
-        exact(&d, &self.data_expected).map_err(|_| Error::DataDrift)?;
-        self.wireguard_identity(transport, &observed)?;
-        transport
-            .plan
-            .bootstrap_structure(&d, self.wireguard.index)?;
-        Ok(observed)
+        self.audit_observed(&self.observe(None, transport, data, 1)?)
     }
     /// Pin the daemon TUN as retained metadata after two agreeing DATA reads.
     pub fn pin_daemon_namespaces_public(
@@ -274,27 +268,7 @@ impl BoundLinks {
         data: &mut ObservedData,
         declaration: Option<DaemonDeclaration>,
     ) -> Result<DaemonLinks> {
-        self.bind_public(transport, data)?;
-        exact(&metadata(transport)?, &self.transport_expected)
-            .map_err(|_| Error::TransportDrift)?;
-        let (first, _) = data.snapshot()?;
-        let tun = daemon_data_authorized(&first, &self.data_expected, None, declaration.as_ref())?;
-        // Transitional DOWN or changing shapes cannot become the baseline.
-        let (second, observed) = data.snapshot()?;
-        daemon_data_authorized(
-            &second,
-            &self.data_expected,
-            Some(&tun),
-            declaration.as_ref(),
-        )?;
-        self.wireguard_identity(transport, &observed)?;
-        Ok(DaemonLinks {
-            namespace: data.namespace,
-            wg_index: self.wireguard.index,
-            alias: self.wireguard.alias.clone(),
-            tun,
-            declaration,
-        })
+        self.pin_daemon_observed(&self.observe(None, transport, data, 2)?, declaration)
     }
     pub fn audit_daemon_namespaces_public(
         &self,
@@ -302,24 +276,7 @@ impl BoundLinks {
         data: &mut ObservedData,
         daemon: &DaemonLinks,
     ) -> Result<PublicWireguard> {
-        self.bind_public(transport, data)?;
-        if daemon.namespace != data.namespace
-            || daemon.wg_index != self.wireguard.index
-            || daemon.alias != self.wireguard.alias
-        {
-            return Err(Error::NamespaceUnverified);
-        }
-        exact(&metadata(transport)?, &self.transport_expected)
-            .map_err(|_| Error::TransportDrift)?;
-        let (d, observed) = data.snapshot()?;
-        daemon_data_authorized(
-            &d,
-            &self.data_expected,
-            Some(&daemon.tun),
-            daemon.declaration.as_ref(),
-        )?;
-        self.wireguard_identity(transport, &observed)?;
-        Ok(observed)
+        self.audit_daemon_observed(&self.observe(None, transport, data, 1)?, daemon)
     }
     /// (check start, last-handshake age) from the observer's public projection;
     /// the original check start stays the age anchor.
@@ -329,14 +286,131 @@ impl BoundLinks {
         data: &mut ObservedData,
         daemon: &DaemonLinks,
     ) -> Result<(f64, f64)> {
-        let checked_at = vprouter_core::health::boot_seconds();
-        let observed = self.audit_daemon_namespaces_public(transport, data, daemon)?;
-        Ok((checked_at, handshake_age(&observed.device)?))
+        self.audit_daemon_observed_health(&self.observe(None, transport, data, 1)?, daemon)
+    }
+
+    /// Collect one [`PublicEvidence`] set: the only step that needs live
+    /// sockets, and the only step that can taint nothing. `samples` is 1 for an
+    /// audit and 2 for a pin, which must see two agreeing DATA shapes before a
+    /// transitional one becomes the retained baseline.
+    ///
+    /// `host` present means the live host model was audited here, by the bound
+    /// `HostAuthority`; the host verdict cannot be re-derived from a snapshot,
+    /// because the model lives with the authority and not in the evidence.
+    pub fn observe(
+        &self,
+        host: Option<&mut NativeNetwork>,
+        transport: &mut NativeNetwork,
+        data: &mut ObservedData,
+        samples: usize,
+    ) -> Result<PublicEvidence> {
+        let observed_at = vprouter_core::health::boot_seconds();
+        if samples == 0 || samples > MAX_EVIDENCE_SAMPLES || !observed_at.is_finite() {
+            return Err(Error::InvalidInput);
+        }
+        let host = match host {
+            Some(host) => {
+                self.audit_host(host)?;
+                Some(metadata(host)?)
+            }
+            None => None,
+        };
+        self.bind_public(transport, data)?;
+        let transport = metadata(transport)?;
+        let mut rows = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            rows.push(data.snapshot()?);
+        }
+        let evidence = PublicEvidence {
+            host,
+            transport,
+            data: rows,
+            observed_at,
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+    /// A5 over pre-joined evidence. Identical verdict to `audit_public` /
+    /// `audit_namespaces_public`, with no read of its own.
+    pub fn audit_observed(&self, e: &PublicEvidence) -> Result<PublicWireguard> {
+        e.validate()?;
+        exact(&e.transport, &self.transport_expected).map_err(|_| Error::TransportDrift)?;
+        let (shape, observed) = e.newest()?;
+        exact(shape, &self.data_expected).map_err(|_| Error::DataDrift)?;
+        self.observed_identity(observed)?;
+        self.plan.bootstrap_structure(shape, self.wireguard.index)?;
+        Ok(observed.clone())
+    }
+    /// The operational pin over pre-joined evidence: exactly two agreeing DATA
+    /// observations, the second checked against the TUN the first proposed.
+    pub fn pin_daemon_observed(
+        &self,
+        e: &PublicEvidence,
+        declaration: Option<DaemonDeclaration>,
+    ) -> Result<DaemonLinks> {
+        e.validate()?;
+        if e.data.len() != MAX_EVIDENCE_SAMPLES {
+            return Err(Error::InvalidInput);
+        }
+        exact(&e.transport, &self.transport_expected).map_err(|_| Error::TransportDrift)?;
+        let (first, _) = &e.data[0];
+        let tun = daemon_data_authorized(first, &self.data_expected, None, declaration.as_ref())?;
+        // Transitional DOWN or changing shapes cannot become the baseline.
+        let (second, observed) = &e.data[1];
+        daemon_data_authorized(
+            second,
+            &self.data_expected,
+            Some(&tun),
+            declaration.as_ref(),
+        )?;
+        self.observed_identity(observed)?;
+        Ok(DaemonLinks {
+            namespace: self.namespaces[2],
+            wg_index: self.wireguard.index,
+            alias: self.wireguard.alias.clone(),
+            tun,
+            declaration,
+        })
+    }
+    /// Re-audit of a pinned daemon shape over pre-joined evidence.
+    pub fn audit_daemon_observed(
+        &self,
+        e: &PublicEvidence,
+        daemon: &DaemonLinks,
+    ) -> Result<PublicWireguard> {
+        e.validate()?;
+        if daemon.namespace != self.namespaces[2]
+            || daemon.wg_index != self.wireguard.index
+            || daemon.alias != self.wireguard.alias
+        {
+            return Err(Error::NamespaceUnverified);
+        }
+        exact(&e.transport, &self.transport_expected).map_err(|_| Error::TransportDrift)?;
+        let (shape, observed) = e.newest()?;
+        daemon_data_authorized(
+            shape,
+            &self.data_expected,
+            Some(&daemon.tun),
+            daemon.declaration.as_ref(),
+        )?;
+        self.observed_identity(observed)?;
+        Ok(observed.clone())
+    }
+    /// (check start, last-handshake age) over pre-joined evidence. The anchor
+    /// is the evidence's own collection start, never a later clock read.
+    pub fn audit_daemon_observed_health(
+        &self,
+        e: &PublicEvidence,
+        daemon: &DaemonLinks,
+    ) -> Result<(f64, f64)> {
+        let observed = self.audit_daemon_observed(e, daemon)?;
+        Ok((e.observed_at, handshake_age(&observed.device)?))
     }
     fn bind_public(&self, transport: &NativeNetwork, data: &ObservedData) -> Result<()> {
         if transport.namespace != self.namespaces[1]
             || data.namespace != self.namespaces[2]
             || transport.plan != data.plan
+            || transport.plan != self.plan
             || data.observer.link()?.index != self.wireguard.index
             || data.observer.link()?.name != self.wireguard.name
         {
@@ -344,10 +418,127 @@ impl BoundLinks {
         }
         Ok(())
     }
-    /// Planned public identity of the observed device. `bind_public` proved
-    /// the transport scope carries the same plan as DATA, so its plan decides.
-    fn wireguard_identity(&self, same_plan: &NativeNetwork, w: &PublicWireguard) -> Result<()> {
-        same_plan.check_public_wireguard(&w.device, self.wireguard.index)
+    /// Planned public identity of the observed device, against the plan A4
+    /// proved all three scopes share. Socket-free: see
+    /// `Plan::check_public_wireguard`.
+    fn observed_identity(&self, w: &PublicWireguard) -> Result<()> {
+        self.plan
+            .check_public_wireguard(&w.device, self.wireguard.index)
+    }
+}
+
+/// Upper bound on DATA observations in one evidence set: an audit needs one,
+/// a pin needs two, and nothing in this crate needs a third.
+pub const MAX_EVIDENCE_SAMPLES: usize = 2;
+/// Upper bound on rows per table in one evidence snapshot. A report from a
+/// confined child and a dump of a namespace a daemon writes to are both
+/// foreign input; an audit refuses an oversized one instead of walking it.
+pub const MAX_EVIDENCE_ROWS: usize = 4096;
+
+/// Pre-joined secret-free evidence for one audit of an activated chain.
+///
+/// Every row here came from a read that cannot taint its process:
+/// `observe_metadata` for HOST and TRANSPORT, and for DATA the observer's
+/// `observe_public` joined with one confined child's `PublicWireguard`
+/// (`ObservedData::snapshot`). Collecting it is the only step that needs live
+/// sockets, so every audit over it is a pure function of public facts - which
+/// is what lets the daemon-shape grammar be tested without a kernel.
+///
+/// Holding one is not a verdict. `BoundLinks::{audit_observed,
+/// pin_daemon_observed, audit_daemon_observed, audit_daemon_observed_health}`
+/// still have to accept it against the baseline A4 retained.
+#[derive(Clone, Debug)]
+pub struct PublicEvidence {
+    /// Present only when the live host model was audited at collection.
+    host: Option<Snapshot>,
+    transport: Snapshot,
+    /// One or two DATA observations, oldest first.
+    data: Vec<(Snapshot, PublicWireguard)>,
+    observed_at: f64,
+}
+impl PublicEvidence {
+    /// BOOTTIME seconds at the start of collection: the age anchor, taken
+    /// before the first read rather than after the last.
+    pub fn observed_at(&self) -> f64 {
+        self.observed_at
+    }
+    pub fn samples(&self) -> usize {
+        self.data.len()
+    }
+    /// Whether this set carries a host scope whose model was audited live.
+    pub fn audited_host(&self) -> bool {
+        self.host.is_some()
+    }
+    /// The newest DATA observation's public device projection.
+    pub fn wireguard(&self) -> Result<&PublicWireguard> {
+        Ok(self.newest()?.1)
+    }
+    fn newest(&self) -> Result<(&Snapshot, &PublicWireguard)> {
+        let (shape, observed) = self.data.last().ok_or(Error::Absent)?;
+        Ok((shape, observed))
+    }
+    /// Bounded, internally consistent and actually joined, or a refusal. Every
+    /// audit calls this first, including on evidence it collected itself.
+    fn validate(&self) -> Result<()> {
+        fn bounded(s: &Snapshot) -> Result<()> {
+            if s.links.len() > MAX_EVIDENCE_ROWS
+                || s.addresses.len() > MAX_EVIDENCE_ROWS
+                || s.routes.len() > MAX_EVIDENCE_ROWS
+                || s.rules.len() > MAX_EVIDENCE_ROWS
+            {
+                return Err(Error::Oversized);
+            }
+            Ok(())
+        }
+        if !self.observed_at.is_finite()
+            || self.observed_at < 0.
+            || self.data.is_empty()
+            || self.data.len() > MAX_EVIDENCE_SAMPLES
+        {
+            return Err(Error::InvalidInput);
+        }
+        if let Some(host) = &self.host {
+            bounded(host)?;
+            if host.wireguard.is_some() {
+                // A host snapshot carrying a device could only have come from
+                // a tainting read; it is never evidence this crate produced.
+                return Err(Error::Foreign);
+            }
+        }
+        bounded(&self.transport)?;
+        if self.transport.wireguard.is_some() {
+            return Err(Error::Foreign);
+        }
+        let mut index = None;
+        for (shape, observed) in &self.data {
+            bounded(shape)?;
+            observed.validate()?;
+            // The join must have happened, and against this exact projection.
+            if shape.wireguard.as_ref() != Some(&observed.device) {
+                return Err(Error::Drifted);
+            }
+            if *index.get_or_insert(observed.device.index) != observed.device.index {
+                return Err(Error::Drifted);
+            }
+        }
+        Ok(())
+    }
+    /// Evidence assembled from already-public values, for tests and labs that
+    /// must drive the grammar without a live namespace. It mints no verdict:
+    /// every audit still validates and compares it against the A4 baseline.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn from_public_parts(
+        host: Option<Snapshot>,
+        transport: Snapshot,
+        data: Vec<(Snapshot, PublicWireguard)>,
+        observed_at: f64,
+    ) -> Self {
+        Self {
+            host,
+            transport,
+            data,
+            observed_at,
+        }
     }
 }
 
@@ -600,6 +791,7 @@ fn activate(
         host_authority: authority.clone(),
         transport_expected: ts,
         data_expected: ds,
+        plan: host.plan.clone(),
     })
 }
 

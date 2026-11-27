@@ -423,6 +423,29 @@ impl NativeNetwork {
         self.route.bind_cleanup_deadline(deadline, timer.clone())?;
         self.generic.bind_cleanup_deadline(deadline, timer)
     }
+    /// Bind a window that a renewal may later extend. Only the secret-free
+    /// observer uses this; every other binding stays unextendable for life.
+    pub(crate) fn bind_renewable_cleanup_deadline(
+        &mut self,
+        end: f64,
+        timer: std::sync::Arc<OwnedFd>,
+    ) -> Result<()> {
+        self.route
+            .bind_renewable_cleanup_deadline(end, timer.clone())?;
+        self.generic.bind_renewable_cleanup_deadline(end, timer)
+    }
+    /// Move both sockets' renewable window forward to the end a renewal has
+    /// already been accepted for. The route socket is extended first; a failure
+    /// on the generic socket leaves the shorter of the two bounds in force on
+    /// it, so nothing is usable past a window this network never fully adopted.
+    pub(crate) fn extend_cleanup_deadline(
+        &mut self,
+        end: f64,
+        timer: &std::sync::Arc<OwnedFd>,
+    ) -> Result<()> {
+        self.route.extend_cleanup_deadline(end, timer)?;
+        self.generic.extend_cleanup_deadline(end, timer)
+    }
     /// Borrowed original sockets for a fixed native retirement role. These are
     /// descriptor identities, not namespace or resource admission capabilities.
     pub fn descriptors(&self) -> [BorrowedFd<'_>; 2] {
@@ -867,21 +890,10 @@ impl NativeNetwork {
         Ok(w)
     }
     pub(crate) fn check_public_wireguard(&self, w: &crate::Wireguard, index: u32) -> Result<()> {
-        if w.index != index
-            || w.name != self.plan.wireguard_name()
-            || w.public_key != self.plan.public_key
-            || w.peers.len() != 1
-        {
-            return Err(Error::Drifted);
-        }
-        let p = &w.peers[0];
-        if p.public_key != self.plan.peer
-            || p.endpoint != self.plan.endpoint.into()
-            || p.allowed_ips != [(Ipv4Addr::UNSPECIFIED.into(), 0)]
-        {
-            return Err(Error::Drifted);
-        }
-        Ok(())
+        // One grammar, two callers: the tainting `checked_wireguard` here and
+        // the secret-free `BoundLinks::*_observed` audits, which hold only a
+        // `Plan` (WP-N request 1).
+        self.plan.check_public_wireguard(w, index)
     }
     /// The public projection of this plan's device, checked against the plan
     /// exactly as `checked_wireguard` checks the tainting one. Confined

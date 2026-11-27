@@ -34,6 +34,10 @@ pub(crate) struct Socket {
     active_read: Option<u32>,
     origin: std::sync::Arc<()>,
     boot_deadline: Option<vprouter_netfilter::BootDeadline>,
+    /// The absolute BOOTTIME end `boot_deadline` was built from, kept only so a
+    /// renewal can prove it moves that end strictly forward. A binding that
+    /// never recorded its end is never extendable.
+    boot_end: Option<f64>,
     timer: Option<std::sync::Arc<OwnedFd>>,
 }
 enum Descriptor {
@@ -78,6 +82,7 @@ impl Socket {
             active_read: None,
             origin: std::sync::Arc::new(()),
             boot_deadline: None,
+            boot_end: None,
             timer: None,
         })
     }
@@ -135,6 +140,7 @@ impl Socket {
                 vprouter_netfilter::BootDeadline::at(role.deadline())
                     .map_err(|_| Error::Deadline)?,
             ),
+            boot_end: Some(role.deadline()),
             timer: Some(role.timer_owner().map_err(|_| Error::Deadline)?),
         })
     }
@@ -166,6 +172,7 @@ impl Socket {
                 vprouter_netfilter::BootDeadline::at(role.deadline())
                     .map_err(|_| Error::Deadline)?,
             ),
+            boot_end: Some(role.deadline()),
             timer: Some(role.timer_owner().map_err(|_| Error::Deadline)?),
         })
     }
@@ -197,6 +204,7 @@ impl Socket {
                 vprouter_netfilter::BootDeadline::at(role.deadline())
                     .map_err(|_| Error::Deadline)?,
             ),
+            boot_end: Some(role.deadline()),
             timer: Some(role.timer_owner().map_err(|_| Error::Deadline)?),
         })
     }
@@ -281,6 +289,7 @@ impl Socket {
         self.check_boot_deadline()?;
         // The completed receipt retains the original armed timer, untouched.
         self.boot_deadline = None;
+        self.boot_end = None;
         self.timer = None;
         Ok(())
     }
@@ -313,6 +322,7 @@ impl Socket {
             deadline.check().map_err(|_| Error::Deadline)?;
             // No native call or usable unbounded state between these stores.
             self.boot_deadline = Some(deadline);
+            self.boot_end = None;
             self.timer = Some(timer);
             self.check_boot_deadline()
         })();
@@ -347,6 +357,7 @@ impl Socket {
             deadline.check().map_err(|_| Error::Deadline)?;
             // No native call or usable unbounded state between these stores.
             self.boot_deadline = Some(deadline);
+            self.boot_end = None;
             self.timer = Some(timer);
             self.check_boot_deadline()
         })();
@@ -366,6 +377,47 @@ impl Socket {
         deadline.check().map_err(|_| Error::Deadline)?;
         self.boot_deadline = Some(deadline);
         self.timer = Some(timer);
+        Ok(())
+    }
+    /// Bind a cleanup deadline that a renewal may later move forward. It is a
+    /// plain `bind_cleanup_deadline` that also records the absolute end, which
+    /// is the only thing a later extension can compare against.
+    pub(crate) fn bind_renewable_cleanup_deadline(
+        &mut self,
+        end: f64,
+        timer: std::sync::Arc<OwnedFd>,
+    ) -> Result<()> {
+        let deadline = vprouter_netfilter::BootDeadline::at(end).map_err(|_| Error::Deadline)?;
+        self.bind_cleanup_deadline(deadline, timer)?;
+        self.boot_end = Some(end);
+        Ok(())
+    }
+    /// Move a renewable binding's end strictly forward, keeping the same armed
+    /// timer. The old bound must still be open: an expired window is never
+    /// reopened, so a renewal that arrives late cannot resurrect these sockets.
+    pub(crate) fn extend_cleanup_deadline(
+        &mut self,
+        end: f64,
+        timer: &std::sync::Arc<OwnedFd>,
+    ) -> Result<()> {
+        let previous = self.boot_end.ok_or(Error::InvalidInput)?;
+        if self.active_read.is_some()
+            || self.boot_deadline.is_none()
+            || !end.is_finite()
+            || end <= previous
+            || self
+                .timer
+                .as_ref()
+                .is_none_or(|t| !std::sync::Arc::ptr_eq(t, timer))
+        {
+            return Err(Error::InvalidInput);
+        }
+        let deadline = vprouter_netfilter::BootDeadline::at(end).map_err(|_| Error::Deadline)?;
+        self.check_boot_deadline()?;
+        deadline.check().map_err(|_| Error::Deadline)?;
+        // No native call or usable unbounded state between these stores.
+        self.boot_deadline = Some(deadline);
+        self.boot_end = Some(end);
         Ok(())
     }
     fn check_boot_deadline(&self) -> Result<()> {
@@ -388,6 +440,7 @@ impl Socket {
             active_read: None,
             origin: std::sync::Arc::new(()),
             boot_deadline: None,
+            boot_end: None,
             timer: None,
         }
     }
@@ -418,6 +471,7 @@ impl Socket {
             active_read: None,
             origin: std::sync::Arc::new(()),
             boot_deadline: None,
+            boot_end: None,
             timer: None,
         })
     }
@@ -962,6 +1016,7 @@ mod tests {
             active_read: Some(1),
             origin: std::sync::Arc::new(()),
             boot_deadline: None,
+            boot_end: None,
             timer: None,
         };
         // Exact retained receive phase, with no packet available. This exercises
@@ -1089,6 +1144,7 @@ mod tests {
             active_read: None,
             origin: std::sync::Arc::new(()),
             boot_deadline: None,
+            boot_end: None,
             timer: None,
         };
         let timer = Arc::new(
@@ -1142,6 +1198,88 @@ mod tests {
         assert_eq!(
             net::recv(&peer, &mut byte, RecvFlags::DONTWAIT),
             Err(Errno::AGAIN)
+        );
+    }
+
+    #[test]
+    fn a_renewable_cleanup_binding_moves_forward_only_with_its_own_timer() {
+        use rustix::time::{ClockId, TimerfdClockId, TimerfdFlags, clock_gettime, timerfd_create};
+        use std::sync::Arc;
+        let timerfd = || {
+            Arc::new(
+                timerfd_create(
+                    TimerfdClockId::Boottime,
+                    TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+                )
+                .unwrap(),
+            )
+        };
+        let (timer, foreign) = (timerfd(), timerfd());
+        let now = {
+            let t = clock_gettime(ClockId::Boottime);
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        // Nothing to extend: this socket never had a renewable window.
+        let mut unbound = Socket::unavailable_for_test();
+        assert_eq!(
+            unbound.extend_cleanup_deadline(now + 1., &timer),
+            Err(Error::InvalidInput)
+        );
+        // A plain binding records no absolute end, so it is not renewable
+        // either: only the window a renewal can be compared against is.
+        let mut plain = Socket::unavailable_for_test();
+        plain
+            .bind_cleanup_deadline(
+                vprouter_netfilter::BootDeadline::at(now + 1.).unwrap(),
+                timer.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            plain.extend_cleanup_deadline(now + 2., &timer),
+            Err(Error::InvalidInput)
+        );
+
+        let mut socket = Socket::unavailable_for_test();
+        socket
+            .bind_renewable_cleanup_deadline(now + 1., timer.clone())
+            .unwrap();
+        // One binding per operation; a second never replaces the first.
+        assert_eq!(
+            socket.bind_renewable_cleanup_deadline(now + 2., timer.clone()),
+            Err(Error::InvalidInput)
+        );
+        for refused in [now + 1., now - 1., f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                socket.extend_cleanup_deadline(refused, &timer),
+                Err(Error::InvalidInput),
+                "{refused}"
+            );
+        }
+        // A sound end carried by a timer this binding does not own is refused:
+        // an extension is only ever the window that armed timer enforces.
+        assert_eq!(
+            socket.extend_cleanup_deadline(now + 2., &foreign),
+            Err(Error::InvalidInput)
+        );
+        socket.extend_cleanup_deadline(now + 2., &timer).unwrap();
+        assert_eq!(socket.boot_end, Some(now + 2.));
+        // Never under an operation that is mid-read.
+        socket.active_read = Some(1);
+        assert_eq!(
+            socket.extend_cleanup_deadline(now + 3., &timer),
+            Err(Error::InvalidInput)
+        );
+
+        // A window that has already closed is never reopened, however sound
+        // the new end is: a late renewal cannot resurrect these sockets.
+        let mut expired = Socket::unavailable_for_test();
+        expired
+            .bind_renewable_cleanup_deadline(now + 0.03, timer.clone())
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(
+            expired.extend_cleanup_deadline(now + 2., &timer),
+            Err(Error::Deadline)
         );
     }
 

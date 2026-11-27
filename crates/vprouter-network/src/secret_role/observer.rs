@@ -32,6 +32,19 @@ use vprouter_native_role::{
 /// `linux::deadline`; this leaves headroom on a contended host while keeping a
 /// stuck sample from holding the namespace's sockets for the whole cap.
 pub const SAMPLE_WINDOW: f64 = 1.5;
+/// What one renewal buys, measured from the moment it is sent. It is a new
+/// deadline, so the same 2 s cap applies to it as to the first window: a
+/// renewed sample never holds a window longer than an unrenewed one.
+pub const RENEWAL_WINDOW: f64 = 1.5;
+/// Total life of one sample, renewals included, measured from preparation.
+///
+/// It is deliberately below the provider check cadence
+/// (`vprouter_core::state::PROVIDER_CADENCE_SECONDS`, 5 s): a sample that has
+/// to be renewed to the horizon still finishes, or dies, inside the cadence
+/// that consumes it, so renewal can never silently relax the operational
+/// timings. The handshake horizon (180 s) is the separate absolute ceiling
+/// `vprouter_native_role` enforces on any renewed role.
+pub const SAMPLE_HORIZON: f64 = 4.5;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,8 +247,11 @@ impl WireguardObserver {
                     return Ok(observed);
                 }
                 // The child owns the device query; there is nothing to do here
-                // but let it run. Every poll re-checks the window's absolute
-                // BOOTTIME end, so this loop terminates.
+                // but let it run and keep its window alive while the horizon
+                // allows. Every poll re-checks the window's absolute BOOTTIME
+                // end and renewal stops at `SAMPLE_HORIZON`, so this loop
+                // terminates whether or not the child ever answers.
+                pending.renew_if_due(&mut release)?;
                 std::thread::yield_now();
             }
         })();
@@ -289,7 +305,9 @@ impl WireguardObserver {
                 creator: std::process::id(),
                 network,
                 link,
+                started: vprouter_core::health::boot_seconds(),
                 end,
+                timer: None,
                 prepared: Some(prepared),
                 child: None,
                 completed: None,
@@ -304,7 +322,13 @@ struct Sample {
     creator: u32,
     network: NativeNetwork,
     link: Link,
+    /// Preparation time. The sample's whole life, renewals included, is bounded
+    /// by `started + SAMPLE_HORIZON`.
+    started: f64,
     end: f64,
+    /// The role's own armed kill timer, retained from validation so a renewal
+    /// can prove it is extending the window that timer enforces.
+    timer: Option<std::sync::Arc<OwnedFd>>,
     prepared: Option<PreparedWireguard>,
     child: Option<WireguardChild>,
     completed: Option<Completed>,
@@ -352,14 +376,17 @@ impl PendingWireguardObservation<'_> {
             if s.validated || s.failure.is_some() || s.child.is_some() {
                 return Err(Error::Interrupted);
             }
-            s.network.bind_cleanup_deadline(
-                vprouter_netfilter::BootDeadline::at(s.end).map_err(|_| Error::Deadline)?,
-                s.prepared
-                    .as_ref()
-                    .ok_or(Error::Interrupted)?
-                    .timer_owner()
-                    .map_err(mapped)?,
-            )?;
+            let timer = s
+                .prepared
+                .as_ref()
+                .ok_or(Error::Interrupted)?
+                .timer_owner()
+                .map_err(mapped)?;
+            // Renewable, because this sample's window is the one a renewal
+            // moves forward; the timer stays the same object throughout.
+            s.network
+                .bind_renewable_cleanup_deadline(s.end, timer.clone())?;
+            s.timer = Some(timer);
             end_instant(s.end)?;
             s.validated = true;
             Ok(())
@@ -445,6 +472,92 @@ impl PendingWireguardObservation<'_> {
             s.fail(error);
         }
     }
+    /// Lab-only: collect the child's own exit status without failing the
+    /// sample.
+    ///
+    /// It is how an isolated scenario proves that a child whose renewal was
+    /// missed died on the timer its creator armed, rather than by a later
+    /// cancellation from this side. No product path needs it: `poll` already
+    /// refuses any child that exited non-zero.
+    #[cfg(feature = "lab")]
+    pub fn lab_child_status(&mut self) -> Result<Option<i32>> {
+        let s = self.inner.as_mut().ok_or(Error::Interrupted)?;
+        s.creator()?;
+        s.child
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .collect()
+            .map_err(mapped)
+    }
+    /// The end this sample is currently running under.
+    pub fn deadline(&self) -> Result<f64> {
+        Ok(self.get()?.end)
+    }
+    /// Extend this sample's whole window by one bounded renewal: the child's
+    /// timer and deadline through its gate, then this side's socket binding.
+    ///
+    /// `gate` is the release endpoint of the gate this sample was started with;
+    /// nothing else can renew it, because the child only adopts an end that
+    /// arrives with its own pre-birth request identity. A sample can be renewed
+    /// only after birth: before it, the only window that exists is the armed
+    /// one in the prepared role, and a caller that needs a longer one prepares
+    /// a new sample instead. Every renewal is capped at `RENEWAL_WINDOW` and
+    /// refused past `SAMPLE_HORIZON`, so the sample's total life stays inside
+    /// the provider cadence that consumes it. A refused or failed renewal fails
+    /// the sample, which kills the child and poisons the observer: a window
+    /// this side could not extend is never one the child may keep using.
+    pub fn renew(&mut self, gate: &mut vprouter_native_role::WireguardReleaseGate) -> Result<f64> {
+        let s = self.inner.as_mut().ok_or(Error::Interrupted)?;
+        s.creator()?;
+        let result = (|| {
+            if s.failure.is_some() || !s.validated {
+                return Err(Error::Interrupted);
+            }
+            let now = vprouter_core::health::boot_seconds();
+            let end = now + RENEWAL_WINDOW;
+            if !now.is_finite() || !end.is_finite() || end > s.started + SAMPLE_HORIZON {
+                return Err(Error::Deadline);
+            }
+            // The same per-interval cap the first window was built under.
+            end_instant(end)?;
+            let timer = s.timer.clone().ok_or(Error::Interrupted)?;
+            let granted = s
+                .child
+                .as_mut()
+                .ok_or(Error::Interrupted)?
+                .renew(gate, end)
+                .map_err(mapped)?;
+            if granted != end {
+                return Err(Error::Deadline);
+            }
+            s.network.extend_cleanup_deadline(end, &timer)?;
+            s.end = end;
+            Ok(end)
+        })();
+        if let Err(error) = result {
+            s.fail(error);
+        }
+        result
+    }
+    /// Renew only when this sample's window is nearly spent and the horizon
+    /// still allows it. Returns the end now in force, unchanged when nothing
+    /// was due: a sample that cannot be renewed any further simply runs out.
+    pub fn renew_if_due(
+        &mut self,
+        gate: &mut vprouter_native_role::WireguardReleaseGate,
+    ) -> Result<f64> {
+        let s = self.get()?;
+        let (started, end, born) = (s.started, s.end, s.child.is_some());
+        let now = vprouter_core::health::boot_seconds();
+        if !born
+            || !now.is_finite()
+            || end - now > RENEWAL_WINDOW / 3.
+            || now + RENEWAL_WINDOW > started + SAMPLE_HORIZON
+        {
+            return Ok(end);
+        }
+        self.renew(gate)
+    }
     /// One non-blocking step. `Ok(None)` means the child has not finished.
     ///
     /// Acceptance is the only path that returns the namespace's sockets to the
@@ -526,16 +639,40 @@ impl Drop for PendingWireguardObservation<'_> {
             self.observer
                 .poisoned
                 .get_or_insert(s.failure.unwrap_or(Error::Interrupted));
-            RETAINED.with(|r| {
-                r.borrow_mut().push(Abandoned {
-                    creator: s.creator,
-                    _network: s.network,
-                    child: s.child.take(),
-                    _completed: s.completed.take(),
-                })
+            let mut held = Some(Abandoned {
+                creator: s.creator,
+                _network: s.network,
+                child: s.child.take(),
+                _completed: s.completed.take(),
             });
+            // `try_with`, because a destructor that runs at thread teardown may
+            // find this list already gone. Then the resources are leaked
+            // outright, which is the same outcome as retaining them and never
+            // the one a panic in a destructor would give: an abort.
+            let _ = RETAINED.try_with(|r| r.borrow_mut().extend(held.take()));
+            std::mem::forget(held);
         }
     }
+}
+
+/// One renewal checkpoint inside the child: adopt whatever the creator has
+/// queued on the gate, extend this child's own socket window to the end it now
+/// runs under, and return the instant its next step must finish by.
+///
+/// No renewal is not a failure: the child keeps working under the end it has,
+/// and if that end passes mid-step its sockets, its deadline check and its
+/// armed timer each stop it. The child cannot touch the timer at all.
+fn renewed(
+    role: &ConfinedWireguard,
+    network: &mut NativeNetwork,
+    timer: &std::sync::Arc<OwnedFd>,
+) -> Result<std::time::Instant> {
+    let before = role.deadline();
+    let end = role.renew().map_err(mapped)?;
+    if end > before {
+        network.extend_cleanup_deadline(end, timer)?;
+    }
+    end_instant(end)
 }
 
 /// The confined child. It reads the link, the device and the link again, then
@@ -545,9 +682,12 @@ impl Drop for PendingWireguardObservation<'_> {
 fn run_observation(original: &Sample, role: ConfinedWireguard) -> ! {
     let result = (|| {
         let mut network = original.network.confined(&role)?;
-        let end = end_instant(role.deadline())?;
+        let timer = role.timer_owner().map_err(mapped)?;
+        let mut end = end_instant(role.deadline())?;
         let before = network.same_link(&original.link, end)?;
+        end = renewed(&role, &mut network, &timer)?;
         let wireguard = network.checked_public_wireguard(original.link.index, end)?;
+        end = renewed(&role, &mut network, &timer)?;
         let after = network.same_link(&original.link, end)?;
         if before != after {
             return Err(Error::Drifted);
@@ -695,5 +835,35 @@ mod tests {
         assert!(crate::retained_secret_children_reaped());
         assert!(vprouter_core::secret_boundary::pristine());
         // `Device::drop` deletes the link it created.
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    /// The renewal arithmetic. These are not restatements of the constants:
+    /// each one is an operational timing that a future widening of a window
+    /// would silently relax, which is exactly what the brief forbids.
+    #[test]
+    fn renewal_windows_stay_inside_the_operational_timings() {
+        // Every window, first or renewed, is at most one role interval, which
+        // is what `vprouter_native_role::linux::deadline` enforces per
+        // renewal. A missed renewal therefore leaves at most this much time.
+        for window in [SAMPLE_WINDOW, RENEWAL_WINDOW] {
+            assert!(window > 0. && window <= 2., "{window}");
+        }
+        // One sample's whole renewed life stays strictly inside the provider
+        // check cadence that consumes its observations, and inside the
+        // handshake horizon that is the role machinery's absolute ceiling.
+        assert!(SAMPLE_HORIZON < vprouter_core::state::PROVIDER_CADENCE_SECONDS as f64);
+        const { assert!(SAMPLE_HORIZON < vprouter_core::state::HANDSHAKE_MAX_SECONDS) };
+        // The horizon must buy at least one renewal beyond the first window,
+        // or `renew` could never succeed at all.
+        const { assert!(SAMPLE_WINDOW + RENEWAL_WINDOW <= SAMPLE_HORIZON) };
+        // `renew_if_due` fires with a third of a window left, so a renewal is
+        // always attempted while the current window is still open, and the
+        // attempt itself is bounded by that same remaining window.
+        const { assert!(RENEWAL_WINDOW / 3. > 0. && RENEWAL_WINDOW / 3. < RENEWAL_WINDOW) };
     }
 }

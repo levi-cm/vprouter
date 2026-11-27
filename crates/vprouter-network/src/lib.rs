@@ -17,7 +17,8 @@ pub use audit::{Audit, Snapshot};
 #[cfg(feature = "lab")]
 pub use guarded::activation_lab;
 pub use guarded::{
-    ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, ObservedData, OfflineWitness,
+    ActivationStep, BoundLinks, BoundReceipts, EnforcementOffline, MAX_EVIDENCE_ROWS,
+    MAX_EVIDENCE_SAMPLES, ObservedData, OfflineWitness, PublicEvidence,
 };
 pub use guarded::{
     ActiveLinks, DaemonDeclaration, DaemonLinks, DaemonPeer, HostAdditionPlan, HostAuditTicket,

@@ -15,6 +15,29 @@ use std::{
 const MAX_REPORT: usize = 16 * 1024;
 const HEADER: usize = 40;
 
+/// Arm the role's own BOOTTIME kill timer at an absolute end. Only the creator
+/// ever calls this: the child's seccomp policy has no `timerfd_settime`, so a
+/// confined role can neither postpone nor disarm the timer that kills it.
+fn arm(timer: BorrowedFd<'_>, end: f64) -> Result<()> {
+    let at = Duration::try_from_secs_f64(end)
+        .map_err(|_| Error::Deadline)?
+        .checked_sub(Duration::from_nanos(1))
+        .ok_or(Error::Deadline)?;
+    rustix::time::timerfd_settime(
+        timer,
+        rustix::time::TimerfdTimerFlags::ABSTIME,
+        &rustix::time::Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec::try_from(at).map_err(|_| Error::Deadline)?,
+        },
+    )
+    .map_err(|_| Error::Descriptor)?;
+    Ok(())
+}
+
 /// Diagnostic only; exposed only after the exact original child failed.
 #[cfg(feature = "lab")]
 #[derive(Clone, Copy, Debug)]
@@ -486,22 +509,7 @@ impl PreparedWireguard {
             rustix::time::TimerfdFlags::CLOEXEC | rustix::time::TimerfdFlags::NONBLOCK,
         )
         .map_err(|_| Error::Descriptor)?;
-        let at = Duration::try_from_secs_f64(end)
-            .map_err(|_| Error::Deadline)?
-            .checked_sub(Duration::from_nanos(1))
-            .ok_or(Error::Deadline)?;
-        rustix::time::timerfd_settime(
-            &timer,
-            rustix::time::TimerfdTimerFlags::ABSTIME,
-            &rustix::time::Itimerspec {
-                it_interval: Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: Timespec::try_from(at).map_err(|_| Error::Deadline)?,
-            },
-        )
-        .map_err(|_| Error::Descriptor)?;
+        arm(timer.as_fd(), end)?;
         let producer = producer.map(ProducerPins::prepare).transpose()?;
         let ancestry = ancestry
             .map(crate::producer_bootstrap::Ancestry::prepare)
@@ -649,7 +657,8 @@ impl PreparedWireguard {
                     channel: Some(p.child),
                     gate: Some(p.child_gate),
                     digest: p.digest,
-                    end: p.end,
+                    end: Cell::new(p.end),
+                    released: Cell::new(false),
                 };
                 role.require()?;
                 role.wait_gate()?;
@@ -714,7 +723,14 @@ pub struct ConfinedWireguard {
     channel: Option<OwnedFd>,
     gate: Option<OwnedFd>,
     digest: [u8; 32],
-    end: f64,
+    /// The deadline this role is running under. Only an authenticated renewal
+    /// from the creator over the gate moves it, and only forward within one
+    /// `linux::INTERVAL`; the role itself cannot touch the timer that enforces
+    /// it, so a renewal the creator stops sending is simply fatal.
+    end: Cell<f64>,
+    /// The one release this role may ever observe, latched when it is read so a
+    /// drain that was looking for a renewal cannot swallow it.
+    released: Cell<bool>,
 }
 impl Drop for ConfinedWireguard {
     fn drop(&mut self) {
@@ -759,7 +775,7 @@ impl ConfinedWireguard {
             producer.fds[0].clone(),
             producer.fds[1].clone(),
             selected.namespace_id,
-            self.end,
+            self.end.get(),
         ))
     }
     pub(crate) fn require_producer_ancestry(&self) -> Result<()> {
@@ -785,11 +801,61 @@ impl ConfinedWireguard {
         if self.creator != std::process::id() || self.creator == self.parent {
             return Err(Error::Creator);
         }
-        linux::deadline(self.end)?;
+        linux::deadline(self.end.get())?;
         self.selected.as_ref().ok_or(Error::Descriptor)?.verify()
     }
     pub fn deadline(&self) -> f64 {
-        self.end
+        self.end.get()
+    }
+    /// Adopt every renewal the creator has already queued on the gate and
+    /// return the deadline this role now runs under.
+    ///
+    /// Non-blocking: no queued renewal is not an error, so a role calls this at
+    /// its own checkpoints and keeps working under the end it has. A role that
+    /// is already past its end is refused before anything is read, so a late
+    /// renewal cannot resurrect it. Every adopted end is re-checked against
+    /// `linux::deadline`, which is the per-renewal cap: a creator cannot hand a
+    /// confined role an unbounded life in one message.
+    pub fn renew(&self) -> Result<f64> {
+        self.require()?;
+        self.drain_gate()?;
+        self.require()?;
+        Ok(self.end.get())
+    }
+    /// One non-blocking pass over every queued gate message. A release latches;
+    /// a renewal moves `end` forward. Anything else, including a short, long,
+    /// truncated or foreign-digest packet, is fatal: this endpoint's only
+    /// writer is the creator's own release gate.
+    fn drain_gate(&self) -> Result<()> {
+        let gate = self.gate.as_ref().ok_or(Error::Descriptor)?;
+        loop {
+            let mut bytes = [0u8; crate::gate::RENEWAL_PACKET];
+            match net::recv(gate, &mut bytes, RecvFlags::DONTWAIT | RecvFlags::TRUNC) {
+                Err(rustix::io::Errno::AGAIN) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return Err(Error::Protocol),
+                Ok((1, 1)) if bytes[0] == crate::gate::RELEASE => {
+                    if self.released.replace(true) {
+                        return Err(Error::Protocol);
+                    }
+                }
+                Ok((n, total))
+                    if n == crate::gate::RENEWAL_PACKET
+                        && total == n
+                        && bytes[0] == crate::gate::RENEWAL
+                        && bytes[1..33] == self.digest =>
+                {
+                    let end =
+                        f64::from_le_bytes(bytes[33..].try_into().map_err(|_| Error::Protocol)?);
+                    if !end.is_finite() || end <= self.end.get() {
+                        return Err(Error::Protocol);
+                    }
+                    linux::deadline(end)?;
+                    self.end.set(end);
+                }
+                _ => return Err(Error::Protocol),
+            }
+        }
     }
     pub fn profile_descriptors(&self) -> Result<Vec<BorrowedFd<'_>>> {
         self.require()?;
@@ -861,8 +927,9 @@ impl ConfinedWireguard {
     }
     fn wait(&self, fd: BorrowedFd<'_>, flags: PollFlags) -> Result<()> {
         self.require()?;
-        let remain = Duration::try_from_secs_f64(self.end - vprouter_core::health::boot_seconds())
-            .map_err(|_| Error::Deadline)?;
+        let remain =
+            Duration::try_from_secs_f64(self.end.get() - vprouter_core::health::boot_seconds())
+                .map_err(|_| Error::Deadline)?;
         let mut fds = [
             PollFd::new(&fd, flags),
             PollFd::new(
@@ -885,22 +952,20 @@ impl ConfinedWireguard {
         }
         Ok(())
     }
+    /// Wait for the one release. A renewal that arrives first is adopted and
+    /// the wait continues under the longer end, so a creator that needs more
+    /// time to register this child's birth can buy it without ever being able
+    /// to release it twice.
     fn wait_gate(&self) -> Result<()> {
         loop {
+            self.drain_gate()?;
+            if self.released.get() {
+                return self.require();
+            }
             self.wait(
                 self.gate.as_ref().ok_or(Error::Descriptor)?.as_fd(),
                 PollFlags::IN,
             )?;
-            let mut byte = [0u8; 1];
-            match net::recv(
-                self.gate.as_ref().ok_or(Error::Descriptor)?,
-                &mut byte,
-                RecvFlags::DONTWAIT | RecvFlags::TRUNC,
-            ) {
-                Ok((1, 1)) if byte == [1] => return self.require(),
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
-                _ => return Err(Error::Protocol),
-            }
         }
     }
     /// Fixed network code supplies only its bounded public projection. This
@@ -1104,7 +1169,11 @@ pub(crate) fn add_capacity() {
     LIVE.with(|live| live.set((std::process::id(), live_count() + 1)));
 }
 pub(crate) fn remove_capacity() {
-    LIVE.with(|live| {
+    // `try_with`, because this runs from destructors: at thread teardown the
+    // charge is being released by the same teardown that already dropped this
+    // thread local, and a panic there aborts the process instead of letting
+    // the retained descriptors simply leak, which is the safe outcome.
+    let _ = LIVE.try_with(|live| {
         live.set((
             std::process::id(),
             live_count()
@@ -1229,9 +1298,20 @@ impl Drop for WireguardChild {
                 return;
             }
             n.cancel(Error::Interrupted);
-            RETAINED.with(|r| r.borrow_mut().push(n));
+            retain(n);
         }
     }
+}
+/// Retain an unaccepted child's resources for the life of the process.
+///
+/// If this thread's retention list is already gone, the process is tearing
+/// down and the resources are leaked outright instead: nothing a child may
+/// still be using is ever closed, and a panic in a destructor at teardown
+/// would abort rather than leak.
+fn retain(n: Guarded) {
+    let mut held = Some(n);
+    let _ = RETAINED.try_with(|r| r.borrow_mut().extend(held.take()));
+    std::mem::forget(held);
 }
 impl WireguardChild {
     fn get(&self) -> Result<&Native> {
@@ -1284,6 +1364,44 @@ impl WireguardChild {
         if let Some(n) = self.native.as_mut() {
             n.cancel(error);
         }
+    }
+    /// Move this child's whole deadline forward by one bounded interval: its
+    /// own kill timer first, then the authenticated renewal over the gate, then
+    /// this handle's copy of the end.
+    ///
+    /// The timer is re-armed before the child is told, so the child never holds
+    /// an end its timer would cut short. A refused renewal changes nothing and
+    /// a failed send shuts the gate down: either way the child dies at the end
+    /// it already had, which is what makes a missed renewal fatal rather than
+    /// merely late. `gate` must be this child's own release endpoint; the
+    /// origin identity, not a caller-supplied scalar, is what proves that.
+    pub fn renew(&mut self, gate: &mut crate::WireguardReleaseGate, end: f64) -> Result<f64> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        n.creator()?;
+        if n.failed.is_some() || n.reap.status.get().is_some() || end <= n.end {
+            return Err(Error::Interrupted);
+        }
+        linux::deadline(n.end)?;
+        linux::deadline(end)?;
+        n.selected.verify()?;
+        let result = (|| {
+            arm(n.selected.timer.as_fd(), end)?;
+            gate.renew(&n.origin, n.digest, end)?;
+            if gate.current_end() != end {
+                return Err(Error::Protocol);
+            }
+            n.end = end;
+            Ok(end)
+        })();
+        if result.is_err() {
+            // The child was handed at most an end this handle never adopted.
+            n.cancel(Error::Deadline);
+        }
+        result
+    }
+    /// The end this child is currently running under.
+    pub fn deadline(&self) -> Result<f64> {
+        Ok(self.get()?.end)
     }
     pub fn collect(&mut self) -> Result<Option<i32>> {
         self.native.as_mut().ok_or(Error::Interrupted)?.collect()
@@ -1515,7 +1633,9 @@ mod diagnostic_tests {
             origin: Rc::new(crate::gate::Origin {
                 creator: std::process::id(),
                 request: [1; 32],
-                end: 3.,
+                end: Cell::new(3.),
+                created_at: 1.,
+                renewals: Cell::new(0),
                 reap: RefCell::new(None),
                 released: Cell::new(false),
             }),
@@ -1670,5 +1790,124 @@ mod diagnostic_tests {
             assert!(n.eof);
             assert!(n.reap.status.get().is_none());
         }
+    }
+}
+
+/// Child-side renewal grammar. Not in `diagnostic_tests`: none of it needs
+/// the lab feature, so it runs in an ordinary `cargo test --lib`.
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    use std::cell::Cell;
+    /// A confined role holding nothing but a gate. `drain_gate` touches no
+    /// other field, so the whole child-side renewal grammar is testable
+    /// without forking a role, which no libtest process may do at all
+    /// (`linux::preflight`). Dropping a role calls `linux::die`, so every role
+    /// built here is forgotten rather than dropped.
+    fn confined(gate: OwnedFd, end: f64) -> ConfinedWireguard {
+        ConfinedWireguard {
+            creator: std::process::id(),
+            parent: 0,
+            selected: None,
+            channel: None,
+            gate: Some(gate),
+            digest: [7; 32],
+            end: Cell::new(end),
+            released: Cell::new(false),
+        }
+    }
+    fn gate_pair() -> (OwnedFd, OwnedFd) {
+        net::socketpair(
+            net::AddressFamily::UNIX,
+            net::SocketType::SEQPACKET,
+            net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap()
+    }
+    fn renewal(digest: [u8; 32], end: f64) -> Vec<u8> {
+        let mut p = vec![0u8; crate::gate::RENEWAL_PACKET];
+        p[0] = crate::gate::RENEWAL;
+        p[1..33].copy_from_slice(&digest);
+        p[33..].copy_from_slice(&end.to_le_bytes());
+        p
+    }
+    #[test]
+    fn a_role_adopts_only_an_authenticated_forward_bounded_renewal() {
+        let now = vprouter_core::health::boot_seconds();
+        let good = now + 1.5;
+        for fault in 0..8 {
+            let (creator, gate) = gate_pair();
+            let role = confined(gate, now + 1.);
+            let mut packet = renewal([7; 32], good);
+            match fault {
+                1 => packet[0] = crate::gate::RELEASE, // release tag, renewal length
+                2 => packet[1] = 0,                    // foreign request identity
+                3 => packet[33..].copy_from_slice(&(now + 0.5).to_le_bytes()), // backwards
+                4 => packet[33..].copy_from_slice(&f64::NAN.to_le_bytes()),
+                5 => packet[33..].copy_from_slice(&(now + 9.).to_le_bytes()), // past one interval
+                6 => packet.truncate(40),                                     // short
+                7 => packet.push(0),                                          // long
+                _ => (),
+            }
+            net::send(&creator, &packet, SendFlags::DONTWAIT | SendFlags::NOSIGNAL).unwrap();
+            let drained = role.drain_gate();
+            if fault == 0 {
+                assert_eq!(drained, Ok(()));
+                assert_eq!(role.end.get(), good);
+            } else {
+                let expected = if fault == 5 {
+                    Error::Deadline
+                } else {
+                    Error::Protocol
+                };
+                assert_eq!(drained, Err(expected), "fault {fault}");
+                // A refused renewal never moves the end the role is running
+                // under, so its own armed timer still ends it on time.
+                assert_eq!(role.end.get(), now + 1., "fault {fault}");
+            }
+            assert!(!role.released.get(), "fault {fault}");
+            std::mem::forget(role);
+        }
+    }
+    #[test]
+    fn a_release_latches_once_and_never_swallows_a_renewal() {
+        let now = vprouter_core::health::boot_seconds();
+        let end = now + 1.5;
+        let (creator, gate) = gate_pair();
+        let role = confined(gate, now + 1.);
+        // A renewal queued ahead of the release is adopted, and the release
+        // behind it is still the one release this role ever observes.
+        for message in [renewal([7; 32], end), vec![crate::gate::RELEASE]] {
+            net::send(
+                &creator,
+                &message,
+                SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+            )
+            .unwrap();
+        }
+        role.drain_gate().unwrap();
+        assert_eq!(role.end.get(), end);
+        assert!(role.released.get());
+        // Authority is never reminted: a second release is fatal.
+        net::send(
+            &creator,
+            &[crate::gate::RELEASE],
+            SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
+        )
+        .unwrap();
+        assert_eq!(role.drain_gate(), Err(Error::Protocol));
+        std::mem::forget(role);
+
+        // An empty gate is not an error: that is what makes a renewal
+        // checkpoint free when the creator has nothing queued.
+        let (creator, gate) = gate_pair();
+        let quiet = confined(gate, now + 1.);
+        assert_eq!(quiet.drain_gate(), Ok(()));
+        assert_eq!(quiet.end.get(), now + 1.);
+        // A creator endpoint that is gone can never renew or release again.
+        drop(creator);
+        assert_eq!(quiet.drain_gate(), Err(Error::Protocol));
+        std::mem::forget(quiet);
     }
 }

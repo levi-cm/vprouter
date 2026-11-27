@@ -67,22 +67,41 @@ chain, so the product reports `Blocked{Activation, activation_pending}`.
   netfilter readbacks), `a5_public_audit` (2 bounded samples),
   `a5_drift_detected`, `a6_bootstrap`, `cleanup`.
 
-## Guard seam (WP-Q)
+## Guard seam (WP-Q, W4-C)
 
-The product guard reaches activation through `Chain::activation`
-(`guard_lifecycle/product.rs:280`). The product `OwnerChain` answers
-`Unavailable(Custody)` -> `Blocked{Activation, activation_pending}`: nothing in
-launch calls `RetainedCustody::new` (it needs verified veth/WireGuard moves,
-an `Enforcement` and a `HostAuthority` outside `host_admission`, refused on
-this host), and the guard has no spine entry to an `ActivatedOwner`. When
-both exist, `Chain::activation` builds
+The product guard reaches activation through `Chain::activation`. The product
+chain is now `guard_lifecycle::chain::ProductChain` (W4-C;
+guard-lifecycle.md, "The product chain").
+
+Its Bootstrap runs the guard-side spine and stops at the custody entry with
+the store lock held, `Blocked{Bootstrap, guard_unavailable}`. Activation
+therefore still answers `Unavailable(Custody)`, which reports as
+`Blocked{Activation, activation_pending}`, because no `BootstrappedOwner`
+reaches the guard.
+
+The three `RetainedCustody::new` inputs that were missing now exist. None has
+a product caller yet:
+
+- `Verified::take_move` on `kernel::host_link` and `kernel::wireguard_role`
+  hands over the `VerifiedVethHostMove` / `VerifiedWireguardMove` exactly once,
+  after acknowledgement. Both moves still retain the resource on their own
+  `Drop`. The Verified records are held in `attachment/host_addition` and
+  `attachment/movement`, which W4-C does not own (request G2).
+- `vprouter_netfilter::Enforcement::adopt` (netfilter.md, "Restart and
+  adoption").
+- `HostAuthority::admit_member` (network.md, "Guard custody inputs").
+
+The network `activation_lab` drives A1-A6 with `admit_member` and adopts the
+Bootstrap stage afterwards. When the spine entry (request G1) and the move
+handover (G2/G3) land, `Chain::activation` builds
 `PendingActivation::new(slot, RetainedCustody)` and polls it to A6.
 
 ## NOT_TESTED
 
-- `RetainedCustody` against a live chain. It exists (WP-M) but no product
-  path hands the guard the moves, `Enforcement` and `HostAuthority`, so the
-  launch producers have never run against a live chain. The lab drives the
+- `RetainedCustody` against a live chain. It exists (WP-M), and its three
+  inputs now have constructors (W4-C), but no product path hands them to the
+  guard (requests G1-G3 in guard-lifecycle.md), so the launch producers have
+  never run against a live chain. The lab drives the
   same network calls directly.
 - The launch `admit_forwarding` producer in a live namespace. Its verdict
   mapping is unit-tested; the lab's A3 is an equivalent read-only procfs

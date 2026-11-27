@@ -488,6 +488,39 @@ The launch-side consumer of `ladder_chain` is the `ladder_lab` target described
 in `operational.md`; it supplies the TUN hook from its own crate root and
 re-judges each pair through `PublicAudit`.
 
+### Guard custody inputs (W4-C)
+
+`RetainedCustody::new` needs a `HostAuthority` and an `Enforcement` that the
+guard builds itself. It cannot borrow them from `host_admission`'s poll, which
+this host refuses (`host_firewall_legacy_unsupported`, intended).
+
+- **`HostAuthority::admit_member(host, record, declared, member)`**
+  (`guarded.rs:675`). Admission for a process that did not create the HOST
+  link. It runs the same protected-declaration and allocation checks as
+  `admit_declared`, and adds checks on the baseline and the member:
+  - The baseline has no deployment-prefixed alias and does not collide with
+    the member by index or name.
+  - `member` is in `host.namespace`, has a nonzero index, carries the plan's
+    ownership alias, is a down veth, and has a nonzero peer index.
+  - Two `observe_with_wireguard()` reads must both equal baseline+member
+    exactly. Otherwise the result is `HostDrift`.
+
+  Nothing is created and nothing is learned from the observation. The
+  secret-free read declaration for `guarded.rs` on "host" is therefore 9
+  (`public.rs:409`, `activation/tests.rs:664`).
+- **`vprouter_netfilter::Enforcement::adopt`** (netfilter.md, "Restart and
+  adoption").
+
+`activation_lab` uses both. The chain's HOST authority is now
+`admit_member` (case `admit_member`), not a struct literal. After
+`a6_bootstrap`, fresh actuators adopt the Bootstrap stage the chain installed
+(`adopt_bootstrap`, then `verify(Bootstrap)`). An Offline adoption over the
+same Bootstrap tables is refused `Drifted` (`adopt_offline_refused`, run
+last because a refusal re-quarantines). Recorded 2026-11-27 in a disposable
+netns: every case passed, `ActivationEvidence { offline_readbacks: 18,
+audits: 2, bootstrap: true, ladder_micros: [1309184] }`, and host
+`ip -br link` was unchanged (`lo enp3s0 tailscale0 docker0`).
+
 ## Transport, dependencies and secret handling
 
 Maintained rust-netlink codecs are exact pinned: netlink-packet-core0.9.0,

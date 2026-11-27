@@ -350,19 +350,42 @@ with a typed snake_case reason, even when `--json` was not requested.
 
 ### What remains NOT_TESTED
 
-- No live supervision of either manager has been run. No unit or service
-  directory was installed, enabled, started or stopped on a real host, and
-  `./check`, `./finish`, `sd_notify` readiness and the 90 s watchdog have never
-  been exercised by systemd or runsv. `preflight()` keeps
-  `runit_native_cgroup_watchdog_readiness` blocked; it is lifted only after R1
-  live evidence, never on the strength of these templates.
-- `vprouter-owner` and `vprouter-worker-enroll` are declared in `BINARIES` but
-  are built by other work packages, so the generated templates currently name
-  binaries that do not exist.
+- Live supervision has now been run in the KVM live lab on both managers
+  (2026-11-27, WP-T: see [`deploy.md`](deploy.md) for the runs and numbers).
+  What that evidence does and does not cover:
+  - **R1 (runit):** the service directory was installed, started, observed,
+    `kill -9`-crashed and restarted by runsv, stopped with `sv down`, and both
+    `check` and `finish` were run. The owner publishes `blocked
+    guard_unavailable`, feeds its watchdog at the 15 s cadence, and at
+    `READINESS_BOUND` exits 1 with `failed stop_quarantine_unverified`.
+    `check` returns 1 (`NotSupervised`) and `finish` returns 1
+    (`unverified (StopVerifier)`).
+  - **R2 (systemd):** the unit was installed and started, but the owner exits
+    ≈24 ms in at `Manager::probe_removal` and publishes nothing, so
+    `sd_notify` readiness and the 90 s watchdog are still **NOT_TESTED** on
+    systemd. Two product changes are needed before that step is reachable
+    (the deployment cgroup subtree is never created on the systemd path, and
+    the sd_notify socket is not registered in the descriptor inventory).
+  - **SUPERVISED has never been observed on either manager**, and no readiness
+    or containment claim follows from these runs. `preflight()` keeps
+    `runit_native_cgroup_watchdog_readiness` blocked: R1 evidence of a *typed
+    refusal* is not evidence of runit readiness parity.
+- The gateway container has never been started: the lab loads and identifies
+  the image only. A pin record built on a containerd image store does not
+  describe the same image to a classic-store daemon (measured on R2), so a pin
+  record has to be produced by the daemon that will run the image.
+- `vprouter-owner` and `vprouter-worker-enroll` are declared in `BINARIES`.
+  They now build and were installed into the live lab from a locally built
+  bundle marked `LAB_DEPLOYMENT_ONLY` (one target, rustc 1.99.0, glibc-static
+  instead of the two pinned musl targets on 1.97.0), which is a deviation
+  record and not a release.
 - Every per-exit field of `status.json` is `not_tested` until a live owner
   verifies it. This bare host runs iptables 1.8.11 in legacy mode and is refused
   with `host_firewall_legacy_unsupported`, so no READY document has ever been
-  observed here.
+  observed here. In the lab guests (nf_tables) the confined admission probe does
+  return `Admitted` on R1, and the document that follows is still
+  `blocked guard_unavailable` with every per-exit field `not_tested`: no READY
+  document has been observed anywhere.
 - Release artifacts remain unsigned and the ELF packaging is fixture-only;
   nothing here certifies a reproducible build, ARM support or release readiness.
 

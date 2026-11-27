@@ -1,6 +1,8 @@
 # KVM live lab (WP-J)
 
-Status: scaffolding in place and exercised with a secret-less dry run on 2026-11-18.
+Status: scaffolding in place and exercised with a secret-less dry run on
+2026-11-18; since 2026-11-27 it also installs and measures a real v2
+deployment on R1 and R2 (`deploy`, see [`deploy.md`](deploy.md)).
 Sources: `plans/runtime-plan.md` §4 (binding rules), P55 §6 and §5 WP10, P5 §6.
 
 The live lab boots disposable KVM guests whose **only** network is QEMU user-mode
@@ -20,7 +22,7 @@ host (untouched)            QEMU process (user vprlab-qemu, KVM)
 | guest | image | role | ssh |
 | --- | --- | --- | --- |
 | R1 | Void glibc, runit, Docker 29.8 (cgroupfs driver, cgroup v2), iptables 1.8.13 (nf_tables), kernel `linux6.18-6.18.64_1`; built with `xbps-install -r` + `mkfs.ext4 -d`, direct kernel boot | runit router | 127.0.0.1:22041 |
-| R2 | Debian 13 genericcloud (pin from `lab-image.json`) + apt from a fixed snapshot.debian.org timestamp; Docker with the systemd cgroup driver | systemd router | 127.0.0.1:22042 |
+| R2 | Debian 13 genericcloud (pin from `lab-image.json`) + apt from a fixed snapshot.debian.org timestamp; built and booted for the first time on 2026-11-27: Debian 13 trixie, kernel `6.12.113+deb13-cloud-amd64`, systemd 257 (257.13-1~deb13u1), Docker 26.1.5+dfsg1 (systemd cgroup driver, **classic** image store), iptables 1.8.11 (nf_tables), nftables 1.1.3, 2 vCPU | systemd router | 127.0.0.1:22042 |
 | C1 | Debian 13 genericcloud, the same pin, a fresh overlay on every boot | client | 127.0.0.1:22043 |
 
 Code lives in `tools/live-lab/`, stdlib Python only, always run as `python3 -I -B`:
@@ -35,6 +37,7 @@ Code lives in `tools/live-lab/`, stdlib Python only, always run as `python3 -I -
 | `ll_pcap.py` | pcap reader, frame classifier, control and protected verdicts |
 | `ll_markers.py` | nonce markers `MKR-<32 hex>` and the ledger, including never-sent canaries |
 | `ll_faults.py` | validated guest-side fault templates: kill-process, drop-wg, block-handshake, reboot |
+| `ll_deploy.py` | installs one built bundle + gateway image into a guest, starts, observes, crashes, stops and verifies it |
 | `ll_report.py` | redacted JSON + Markdown run report |
 | `manifest.json`, `void-lock.json` | pins: packages, sha256 of every one of the 142 `.xbps` files, guest specs |
 | `test_live_lab.py` | unit tests (no root, no QEMU, no network) |
@@ -54,9 +57,11 @@ python3 -I -B tools/live-lab/lab.py control r1 fault block-handshake --param net
         --param endpoint_ip=IP --param endpoint_port=P [--revert] [--dry-run]
 python3 -I -B tools/live-lab/lab.py capture r1 [--endpoint IP:PORT ...]
 python3 -I -B tools/live-lab/lab.py snapshot
+python3 -I -B tools/live-lab/lab.py --run ID deploy r1|r2 --bundle DIR \
+        --image gateway.tar --pin pin.json [--load N] [--observe S] [--keep]
 python3 -I -B tools/live-lab/lab.py down r1|all
 python3 -I -B tools/live-lab/lab.py report [--forbid-file PATH]
-python3 -I -B -m unittest discover -s tools/live-lab     # 59 tests
+python3 -I -B -m unittest discover -s tools/live-lab     # 147 tests
 ```
 
 The lab root defaults to `/var/lib/vprlab-live`; `--lab-root` or `VPRLAB_LIVE_ROOT`
@@ -203,6 +208,25 @@ Exact sequence: `tools/live-lab/dod-dry-run.sh`. Every step ran under the guard,
 | faults on R1 (run-dod-2) | block-handshake in netns `vprlab-t`: apply → table present → revert → none left; reboot back after 50.8 s; kill-process dry-run |
 | `down all` | both powered off from inside the guest (17 s total); no `vprlab-qemu` process left |
 
+## Product deployment (2026-11-27, WP-T)
+
+Full detail, with every measurement and its provenance, is in
+[`deploy.md`](deploy.md). In short, on this host:
+
+| run | guest | result |
+| --- | --- | --- |
+| `run-wpt-r1-idle3` | R1 (runit) | `BLOCKED_AS_EXPECTED`. Admission result 0.27 s, `blocked guard_unavailable`, watchdog fed at 15 s, `failed stop_quarantine_unverified` + exit 1 at 60.51 s, runsv restart at 65.46 s. `kill -9` → replacement pid in 11 ms, new invocation 5.14 s later |
+| `run-wpt-r1-load3` | R1, `--load 2` (loadavg 1.90) | identical shape: admission 0.28 s, failed 60.57 s, restart 65.48 s, crash restart 23 ms |
+| `run-wpt-r2-idle5` | R2 (systemd), first ever boot and deployment | `NO_ADMISSION_RESULT`. The owner publishes nothing: it exits ≈24 ms in with `probe_removal: UnsupportedPlatform`, 3 times 5 s apart, then `StartLimitBurst=3` |
+| `run-wpt-r2-load4` | R2, `--load 2` (loadavg 1.99) | identical |
+
+Both guests ran the stop sequence, both verifiers (`check` 1, `finish` 1 with
+`unverified (StopVerifier)`), and the guard was **CLEAN** before and after every
+run. `SUPERVISED` was never reached on either manager, so no readiness or
+containment claim comes out of these runs. Two product changes are needed for
+R2 to get past its first step; they are requests in the WP-T report, not edits,
+because every Rust crate is read-only to this WP.
+
 ## Deviations from the plan
 
 - **Table-52 churn tolerance** (above). Without it, the guard would abort
@@ -213,15 +237,26 @@ Exact sequence: `tools/live-lab/dod-dry-run.sh`. Every step ran under the guard,
   with an unprivileged QEMU user instead.
 - **R2 Docker cgroup driver:** R2 uses the systemd driver (the Debian default
   with systemd), so R1 (cgroupfs) and R2 (systemd) cover both.
+- **Deployed bundle is not a release** (`status: LAB_DEPLOYMENT_ONLY`): one
+  target and rustc 1.99.0 on this host instead of both pinned musl targets on
+  1.97.0. Recorded as a deviation record, never as a pass.
+- **The gateway image pin is store-specific.** R1 (containerd image store)
+  resolves the pinned manifest digest; R2 (classic store) knows the loaded
+  image only by its config digest and has no repo digest, so the pinned
+  reference does not exist there and `deploy` records a run problem. A pin
+  record has to be produced by the daemon that will run the image.
+- **`systemctl reset-failed` before the measured start**, so an earlier
+  burst-limited failure is not recorded as this run's startup behaviour. The
+  limit itself is untouched.
 
 ## NOT_TESTED
 
-- `build r2` / `up r2`: the code exists. It needs online apt through
-  snapshot.debian.org (about 10 to 30 min) and has not been run.
+- `drop-wg` and a live `kill-process` fault: still no tunnel in the guests.
+  (`deploy`'s own crash step does kill a live owner on R1; see
+  [`deploy.md`](deploy.md).)
 - Capturing the WAN across a QEMU restart. Each `up` starts a new
   `<guest>-wan-N.pcap`; captures continue across in-guest reboots, which
   were tested.
-- `drop-wg` and a live `kill-process`: there is no product runtime in the guests yet.
 - `--http` positive-control variant, `--shred-source`, `protected_verdict` with
   a real tunnel endpoint.
 - Boot-time tuning: R1's generic (`--no-hostonly`) initrd spends about 25 s

@@ -4,11 +4,12 @@
 mod launch;
 
 fn main() {
-    if std::env::args_os().skip(1).collect::<Vec<_>>() != ["--ignored"] {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--ignored") {
         println!("fault_matrix_lab: ignored (run with --ignored)");
         return;
     }
-    if let Err(err) = launch::runtime::replay::fault_matrix::run() {
+    if let Err(err) = launch::runtime::replay::fault_matrix::run(&args.collect::<Vec<_>>()) {
         eprintln!("fault_matrix_lab: {err}");
         std::process::exit(1);
     }

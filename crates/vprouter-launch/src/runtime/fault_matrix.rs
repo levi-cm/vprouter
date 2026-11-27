@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "fault_data.rs"]
+mod data;
+
 type Lab<T> = Result<T, Box<dyn std::error::Error>>;
 const BOUND: Duration = Duration::from_secs(30);
 
@@ -34,9 +37,9 @@ fn process(body: impl FnOnce() -> Lab<()>) -> Lab<child::Child> {
     })?)
 }
 
-fn exited(child: &mut child::Child) -> Lab<()> {
+fn exited(child: &mut child::Child, bound: Duration) -> Lab<()> {
     require(
-        child.wait_bounded(BOUND)? == child::Ended::Exited(0),
+        child.wait_bounded(bound)? == child::Ended::Exited(0),
         "child did not exit 0",
     )
 }
@@ -81,6 +84,7 @@ enum Case {
     AfterQuarantine,
     AfterReplay,
     DuringWait,
+    LiveDeadline,
     TermDuringWait,
     SimulatedReboot,
 }
@@ -92,16 +96,21 @@ impl Drop for Scratch {
     }
 }
 
-struct Leaf(PathBuf);
+struct Leaf(PathBuf, file::File);
 impl Leaf {
     fn create(path: PathBuf) -> Lab<Self> {
         file::create_dir(&path)?;
-        Ok(Self(path))
+        let pin = file::File::open(&path)?;
+        Ok(Self(path, pin))
     }
 }
 impl Drop for Leaf {
     fn drop(&mut self) {
-        let _ = file::remove_dir(&self.0);
+        if let (Ok(pin), Ok(named)) = (self.1.metadata(), file::symlink_metadata(&self.0))
+            && (pin.dev(), pin.ino()) == (named.dev(), named.ino())
+        {
+            let _ = file::remove_dir(&self.0);
+        }
     }
 }
 
@@ -129,7 +138,7 @@ fn host_links() -> Lab<String> {
 }
 
 // A historical offline record with synthetic durable namespace identities.
-// The simulated current boot is supplied only by this test target.
+// Only this test target can supply the simulated journal boot.
 fn reboot_record(record: &AllocationRecord, boot: &str) -> Lab<Vec<u8>> {
     let exit = &record.exits[0];
     let domains = Domains::from_record(record, &exit.exit_id, &"9".repeat(64))?;
@@ -144,7 +153,14 @@ fn reboot_record(record: &AllocationRecord, boot: &str) -> Lab<Vec<u8>> {
     }))?)
 }
 
-fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
+fn scenario(
+    case: Case,
+    dir: &Path,
+    nonce: &str,
+    scope: &str,
+    wait: bool,
+    bound: Duration,
+) -> Lab<()> {
     let host = file::metadata("/proc/self/ns/net")?.ino();
     super::super::pristine_single_threaded()?;
     #[allow(unsafe_code)]
@@ -159,23 +175,10 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
     file::write(dir.join("netns"), netns.to_string())?;
     let record = allocation(dir)?;
     let boot = status::boot_id()?;
-    let wait = matches!(case, Case::DuringWait | Case::TermDuringWait);
-    let scope =
-        Domains::from_record(&record, &record.exits[0].exit_id, &"7".repeat(64))?.unit(Role::Guard);
     let group = Path::new("/sys/fs/cgroup").join(nonce);
-    let _parent = if wait {
-        Some(Leaf::create(group.clone())?)
-    } else {
-        None
-    };
-    let _leaf = if wait {
-        Some(Leaf::create(group.join(&scope))?)
-    } else {
-        None
-    };
     let mut holder = if wait {
         let task = process(|| {
-            let end = Instant::now() + BOUND;
+            let end = Instant::now() + bound;
             while no_entry(&dir.join("release")) {
                 require(Instant::now() < end, "holder was not released")?;
                 std::thread::sleep(Duration::from_millis(10));
@@ -183,7 +186,7 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
             Ok(())
         })?;
         file::write(
-            group.join(&scope).join("cgroup.procs"),
+            group.join(scope).join("cgroup.procs"),
             task.pid().to_string(),
         )?;
         require(
@@ -198,14 +201,15 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
     let mut history = History {
         members: vec![Replayed::Live {
             boot: boot.clone(),
-            scopes: vec![scope.clone()],
+            scopes: vec![scope.into()],
         }],
         placed: Placements::new(),
+        ..History::default()
     };
     if wait {
         history.placed.insert(
-            scope.clone(),
-            Some(owned::Identity::of(file::File::open(group.join(&scope))?)?),
+            scope.into(),
+            Placement::Guard(owned::Identity::of(file::File::open(group.join(scope))?)?),
         );
     }
     let runtime_dir = || {
@@ -215,7 +219,7 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
         )
     };
     let wait_poll = || -> Lab<Outcome> {
-        let inputs = observed(&history, nonce, &boot, Container::Absent);
+        let inputs = observed(&record, &history, nonce, &boot, Container::Absent);
         let outcome = reconcile(inputs);
         if matches!(outcome, Outcome::WaitOldScopes { .. }) {
             return Ok(reconcile(
@@ -231,6 +235,8 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
     let ready = dir.join("checkpoint");
     let mut old = process(|| {
         let signals = OwnerSignals::new()?;
+        let store = vprouter_core::allocation::AllocationStore::open(dir, &record.deployment_id)?;
+        let record = super::super::staging::commit_allocation(&store, |_| Ok(record.clone()))?;
         quarantine(quarantine::Mode::Install, &record)?;
         match case {
             Case::AfterQuarantine => (),
@@ -242,7 +248,7 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
                     "pre-crash replay",
                 )?;
             }
-            Case::DuringWait | Case::TermDuringWait => {
+            Case::DuringWait | Case::TermDuringWait | Case::LiveDeadline => {
                 require(wait_poll()? == waiting, "expected populated old scope")?
             }
             Case::SimulatedReboot => {
@@ -252,7 +258,9 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
                     .create_new(true)
                     .mode(0o600)
                     .open(dir.join(JOURNAL))?;
-                journal.write_all(&reboot_record(&record, &boot)?)?;
+                let previous_boot = "00000000-0000-4000-8000-000000000001";
+                require(previous_boot != boot, "simulation needs distinct boot ids")?;
+                journal.write_all(&reboot_record(&record, previous_boot)?)?;
                 journal.sync_all()?;
             }
         }
@@ -282,7 +290,7 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
     if case == Case::TermDuringWait {
         let pid = Pid::from_raw(old.pid() as i32).ok_or("invalid child pid")?;
         pidfd_send_signal(pidfd_open(pid, PidfdFlags::empty())?, Signal::TERM)?;
-        exited(&mut old)?;
+        exited(&mut old, BOUND)?;
     } else {
         require(
             old.kill()? == child::Ended::Signalled,
@@ -294,22 +302,51 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
         "original child still exists",
     )?;
     let mut next = process(|| {
+        let store = vprouter_core::allocation::AllocationStore::open(dir, &record.deployment_id)?;
+        let record = super::super::staging::stored_allocation(&store, |_| Ok(record.clone()))?
+            .ok_or("commit lost on restart")?;
         quarantine(quarantine::Mode::Verify, &record)?;
         if wait {
             require(
                 wait_poll()? == waiting && stamp()? == first,
                 "recovery renewed the wait or lost its holder",
             )?;
+            if case == Case::LiveDeadline {
+                let end = Instant::now() + bound;
+                loop {
+                    match wait_poll()? {
+                        Outcome::Blocked => break,
+                        result if result == waiting && Instant::now() < end => {
+                            std::thread::sleep(Duration::from_millis(250))
+                        }
+                        _ => return Err("live deadline did not block".into()),
+                    }
+                }
+                let inputs = observed(&record, &history, nonce, &boot, Container::Absent);
+                let tick = time_wait(&runtime_dir()?, inputs, &history.members, &boot)
+                    .map_err(|b| format!("{b:?}"))?;
+                require(
+                    tick.scopes == Scopes::Populated && tick.deadline_passed && stamp()? == first,
+                    "live deadline unproven",
+                )?;
+                let saved: serde_json::Value =
+                    serde_json::from_slice(first.as_deref().ok_or("no original stamp")?)?;
+                let began: Duration = serde_json::from_value(saved["first_boottime"].clone())?;
+                let now = Duration::try_from(rustix::time::clock_gettime(
+                    rustix::time::ClockId::Boottime,
+                ))?;
+                require(
+                    now.checked_sub(began)
+                        .is_some_and(|age| age >= super::super::reconcile::WAIT_OLD_SCOPES),
+                    "live wait expired early",
+                )?;
+            }
         } else if case == Case::SimulatedReboot {
-            let bytes = read_journal(dir)
-                .map_err(|b| format!("{b:?}"))?
-                .ok_or("lost reboot journal")?;
-            let members = members(&record, Some(&bytes)).map_err(|b| format!("{b:?}"))?;
-            let simulated_boot = "00000000-0000-4000-8000-000000000001";
-            require(simulated_boot != boot, "simulation needs distinct boot ids")?;
+            // The product samples the actual kernel boot UUID. Only the
+            // historical boot in the lab writer was overridden.
+            let inputs = replay(&record, nonce, Container::Absent).map_err(|b| format!("{b:?}"))?;
             require(
-                reconcile(observed(&members, nonce, simulated_boot, Container::Absent))
-                    == Outcome::TerminalByReboot,
+                inputs.boot == Boot::Previous && reconcile(inputs) == Outcome::TerminalByReboot,
                 "reboot did not terminalize",
             )?;
         } else {
@@ -319,19 +356,54 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
                 "recovery did not reach Fresh",
             )?;
         }
+        if case == Case::AfterReplay {
+            use std::io::Write;
+            let valid = reboot_record(&record, &boot)?;
+            let mut foreign: serde_json::Value = serde_json::from_slice(&valid)?;
+            foreign["allocation"]["generation"] = 2.into();
+            for bytes in [
+                b"malformed".to_vec(),
+                valid[..valid.len() - 1].to_vec(),
+                serde_json::to_vec(&foreign)?,
+            ] {
+                let path = dir.join(JOURNAL);
+                let mut journal = file::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)?;
+                journal.write_all(&bytes)?;
+                journal.sync_all()?;
+                require(
+                    replay(&record, nonce, Container::Absent) == Err(Blocked::Ambiguous),
+                    "invalid journal permitted recovery",
+                )?;
+                quarantine(quarantine::Mode::Verify, &record)?;
+                file::remove_file(path)?;
+            }
+        }
         Ok(())
     })?;
     pids.push(next.pid());
-    exited(&mut next)?;
+    exited(&mut next, bound)?;
     if let Some(holder) = &mut holder {
         require(
             holder.try_wait()?.is_none(),
             "old holder exited before lab release",
         )?;
         file::write(dir.join("release"), b"release")?;
-        exited(holder)?;
+        exited(holder, BOUND)?;
         pids.push(holder.pid());
         require(wait_poll()? == Outcome::Fresh, "scope did not drain")?;
+        let original = file::File::open(group.join(scope))?;
+        file::remove_dir(group.join(scope))?;
+        let _replacement = Leaf::create(group.join(scope))?;
+        require(
+            owned::Identity::of(&original)?
+                != owned::Identity::of(file::File::open(group.join(scope))?)?
+                && wait_poll()? == Outcome::Blocked,
+            "replacement scope accepted",
+        )?;
     }
     quarantine(quarantine::Mode::Verify, &record)?;
     file::write(dir.join("pids.json"), serde_json::to_vec(&pids)?)?;
@@ -339,13 +411,26 @@ fn scenario(case: Case, dir: &Path, nonce: &str) -> Lab<()> {
     Ok(())
 }
 
-pub(crate) fn run() -> Lab<()> {
+pub(crate) fn run(args: &[String]) -> Lab<()> {
+    match args {
+        [mode, digest, exit] if mode == "data-before" => return data::run(digest, exit, None),
+        [mode, digest, exit, file] if mode == "data-after" => {
+            return data::run(digest, exit, Some(Path::new(file)));
+        }
+        [] => (),
+        _ => {
+            return Err(
+                "expected data-before DIGEST EXIT or data-after DIGEST EXIT BEFORE_FILE".into(),
+            );
+        }
+    }
     require(rustix::process::geteuid().is_root(), "root required")?;
     let initial_links = host_links()?;
     for case in [
         Case::AfterQuarantine,
         Case::AfterReplay,
         Case::DuringWait,
+        Case::LiveDeadline,
         Case::TermDuringWait,
         Case::SimulatedReboot,
     ] {
@@ -353,8 +438,27 @@ pub(crate) fn run() -> Lab<()> {
         let path = Path::new("/run").join(&nonce);
         DirBuilder::new().mode(0o700).create(&path)?;
         let scratch = Scratch(path.clone());
-        let mut worker = process(|| scenario(case, &path, &nonce))?;
-        let result = exited(&mut worker);
+        let wait = matches!(
+            case,
+            Case::DuringWait | Case::TermDuringWait | Case::LiveDeadline
+        );
+        let bound = if case == Case::LiveDeadline {
+            super::super::reconcile::WAIT_OLD_SCOPES + BOUND
+        } else {
+            BOUND
+        };
+        let record = allocation(&path)?;
+        let scope = Domains::from_record(&record, &record.exits[0].exit_id, &"7".repeat(64))?
+            .unit(Role::Guard);
+        let group = Path::new("/sys/fs/cgroup").join(&nonce);
+        let parent = Leaf::create(group.clone())?;
+        let leaf = if wait {
+            Some(Leaf::create(group.join(&scope))?)
+        } else {
+            None
+        };
+        let mut worker = process(|| scenario(case, &path, &nonce, &scope, wait, bound))?;
+        let result = exited(&mut worker, bound);
         let evidence = (|| -> Lab<_> {
             let netns: u64 = file::read_to_string(path.join("netns"))?.parse()?;
             let pids: Vec<u32> = serde_json::from_slice(&file::read(path.join("pids.json"))?)?;
@@ -379,6 +483,8 @@ pub(crate) fn run() -> Lab<()> {
             )?;
             Ok(ms)
         })();
+        drop(leaf);
+        drop(parent);
         drop(scratch);
         let links = host_links()?;
         require(
@@ -394,6 +500,9 @@ pub(crate) fn run() -> Lab<()> {
                 "SIGKILL -> fresh owner component -> Fresh"
             }
             Case::DuringWait => "SIGKILL -> original wait deadline -> holder drained -> Fresh",
+            Case::LiveDeadline => {
+                "SIGKILL -> resumed 90s live deadline -> Blocked, holder preserved"
+            }
             Case::TermDuringWait => {
                 "SIGTERM -> owner stop latch -> holder preserved -> lab release"
             }

@@ -59,9 +59,10 @@ python3 -I -B tools/live-lab/lab.py capture r1 [--endpoint IP:PORT ...]
 python3 -I -B tools/live-lab/lab.py snapshot
 python3 -I -B tools/live-lab/lab.py --run ID deploy r1|r2 --bundle DIR \
         --image gateway.tar --pin pin.json [--load N] [--observe S] [--keep]
+python3 -I -B tools/live-lab/lab.py measure [RUN_ID] [--guest r1|r2]
 python3 -I -B tools/live-lab/lab.py down r1|all
 python3 -I -B tools/live-lab/lab.py report [--forbid-file PATH]
-python3 -I -B -m unittest discover -s tools/live-lab     # 147 tests
+python3 -I -B -m unittest discover -s tools/live-lab     # 201 tests
 ```
 
 The lab root defaults to `/var/lib/vprlab-live`; `--lab-root` or `VPRLAB_LIVE_ROOT`

@@ -2081,6 +2081,55 @@ class DeployCrashSafetyTests(unittest.TestCase):
         self.assertIn("systime() + 40", ll_deploy.crash_script("runit", DEPLOY_DIGEST))
         self.assertIn("systime() + 5", ll_deploy.crash_script("runit", DEPLOY_DIGEST, 5))
 
+    def test_the_invocation_is_read_where_each_manager_actually_writes_it(self):
+        # `invocation` and `supervision.json` are runit-only: under systemd the
+        # id exists only inside the published document. Reading the file there
+        # makes every systemd invocation `none`, so a restart can never be
+        # shown to be a new owner lifecycle.
+        paths = ll_deploy.runtime_paths(DEPLOY_DIGEST)
+        runit = ll_deploy.invocation_reader("runit", DEPLOY_DIGEST)
+        self.assertIn(paths["invocation"], runit)
+        systemd = ll_deploy.invocation_reader("systemd", DEPLOY_DIGEST)
+        self.assertIn(paths["status"], systemd)
+        self.assertNotIn(paths["invocation"], systemd)
+        for manager, reader in (("runit", runit), ("systemd", systemd)):
+            with self.subTest(manager=manager):
+                self.assertIn(reader, ll_deploy.crash_script(manager, DEPLOY_DIGEST))
+
+    def test_the_systemd_invocation_reader_extracts_the_id_from_a_document(self):
+        document = ('{"schema":1,"deployment":"' + DEPLOY_DIGEST + '",'
+                    '"invocation":"95aa121228c4449184d3f4d4bab80a58",'
+                    '"boot_id":"fc5f863a-1082-473b-8a10-07a386c370ef"}')
+        reader = ll_deploy.invocation_reader("systemd", DEPLOY_DIGEST)
+        with tempfile.TemporaryDirectory() as tmp:
+            status = pathlib.Path(tmp) / "status.json"
+            status.write_text(document + "\n")
+            script = reader.replace(
+                ll_deploy.runtime_paths(DEPLOY_DIGEST)["status"], str(status))
+            out = subprocess.run(["/bin/sh", "-c", f"printf '%s' \"$({script})\""],
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout, "95aa121228c4449184d3f4d4bab80a58")
+
+    def test_it_waits_for_a_live_owner_rather_than_killing_a_stale_pid(self):
+        # An owner that fails the readiness bound is restarted, so the
+        # manager's recorded main pid is briefly a process that has exited.
+        # Reporting that as `pid-is-not-the-owner` would silently drop the
+        # crash step on exactly the manager that restarts most.
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.crash_script(manager, DEPLOY_DIGEST)
+            with self.subTest(manager=manager):
+                wait = script.index(
+                    f'while [ "$waited" -lt {ll_deploy.WAIT_FOR_OWNER_TICKS} ]')
+                self.assertLess(wait, script.index("kill -9"))
+                self.assertIn(f"sleep {ll_deploy.WAIT_FOR_OWNER_TICK_S}", script)
+                self.assertIn('[ "$comm" = vprouter-owner ] && break', script)
+                self.assertIn("crash_waited_s=", script)
+
+    def test_the_wait_for_a_live_owner_is_bounded_well_under_the_step(self):
+        budget = ll_deploy.WAIT_FOR_OWNER_TICKS * ll_deploy.WAIT_FOR_OWNER_TICK_S
+        self.assertGreater(budget, ll_deploy.RESTART_DELAY_SECONDS)
+        self.assertLess(budget, ll_deploy.READINESS_BOUND_SECONDS)
+
 
 class DeploySyntheticProfileTests(unittest.TestCase):
     """The synthetic Mullvad exit (integrator decision D9).
@@ -2443,6 +2492,22 @@ class DeployMeasureTests(unittest.TestCase):
                        "problems", "after kill -9"):
             self.assertIn(needle, text)
         self.assertTrue(text.endswith("\n"))
+
+    def test_a_skipped_crash_reads_as_not_measured_and_names_the_reason(self):
+        # R2's unit MainPID is not the owner process, so there is nothing to
+        # kill; printing `None` seconds would read as a measurement.
+        m = self.record(crash={"before_pid": 3067, "restarted": False,
+                               "crash_skipped": "pid-is-not-the-owner"})
+        self.assertEqual(m["manager_restart"]["skipped"], "pid-is-not-the-owner")
+        self.assertIsNone(m["manager_restart"]["replacement_pid_s"])
+        text = ll_deploy.measure_text(m)
+        self.assertIn("after kill -9: NOT MEASURED (pid-is-not-the-owner)", text)
+        self.assertNotIn("Nones", text)
+
+    def test_a_measured_crash_prints_both_intervals(self):
+        text = ll_deploy.measure_text(self.record())
+        self.assertIn("after kill -9: replacement pid in 6.200s, "
+                      "new invocation in 7.400s", text)
 
     def test_a_record_that_never_collected_anything_is_measured_as_unproven(self):
         # A run that died at the installer still gets a measurement; it is all

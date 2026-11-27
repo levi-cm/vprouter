@@ -151,6 +151,10 @@ WATCHDOG_SECONDS = 90
 HEARTBEAT_SECONDS = 45
 FEED_SECONDS = 15
 READINESS_BOUND_SECONDS = 60
+#: Both managers wait this long before respawning a failed owner:
+#: `RestartSec=5` in the generated systemd unit and runsv's own 5s
+#: respawn delay. Mirrored for assertions only.
+RESTART_DELAY_SECONDS = 5
 #: `release.OWNER_START_TIMEOUT_SECONDS`, re-read so the two cannot drift.
 START_TIMEOUT_SECONDS = release.OWNER_START_TIMEOUT_SECONDS
 #: Default observation window. Long enough to pass `READINESS_BOUND` plus one
@@ -179,6 +183,27 @@ def runtime_paths(digest):
     return {"dir": base, "status": f"{base}/status.json",
             "supervision": f"{base}/supervision.json",
             "invocation": f"{base}/invocation", "control": f"{base}/control.sock"}
+
+
+def invocation_reader(manager, digest):
+    """A shell expression that prints this owner's invocation id.
+
+    `/run/vprouter-v2/<digest>/invocation` and `supervision.json` are written
+    by the **runit** supervision module only
+    (`crates/vprouter-launch/src/supervision/runit.rs:37-38`); under systemd
+    the invocation comes from the `OwnerDomain` record
+    (`crates/vprouter-launch/src/runtime/manager.rs:468-474`) and no file is
+    written. The published document carries the id on both managers, so that
+    is where the systemd reader looks. Reading the wrong one makes every
+    systemd invocation read as `none`, and a restart can then never be shown
+    to be a new owner lifecycle rather than a reused runtime directory.
+    """
+    paths = runtime_paths(digest)
+    if manager == "runit":
+        return f"cat {shlex.quote(paths['invocation'])} 2>/dev/null | tr -d '\\n'"
+    expr = r's/.*"invocation":"\([0-9a-f]\{8,64\}\)".*/\1/p'
+    return (f"sed -n {shlex.quote(expr)} {shlex.quote(paths['status'])} "
+            f"2>/dev/null | head -n 1 | tr -d '\\n'")
 
 
 def log_dir(digest):
@@ -1316,6 +1341,15 @@ def parse_sections(text):
     return sections
 
 
+#: How long the crash step waits for a *live* owner process before giving up.
+#: An owner that fails the 60s readiness bound is restarted, so the manager's
+#: recorded main pid is briefly a pid that no longer exists; 0.5s x 60 covers
+#: runit's 5s respawn delay and systemd's `RestartSec` with room to spare, and
+#: is still far below the step's own budget.
+WAIT_FOR_OWNER_TICK_S = 0.5
+WAIT_FOR_OWNER_TICKS = 60
+
+
 def crash_script(manager, digest, seconds=40):
     """SIGKILL the owner and watch the manager bring it back.
 
@@ -1325,6 +1359,7 @@ def crash_script(manager, digest, seconds=40):
     pattern match across the process table.
     """
     paths = runtime_paths(digest)
+    invocation = invocation_reader(manager, digest)
     unit = service_name(manager, digest)
     if manager == "systemd":
         pid = f"systemctl show -p ExecMainPID --value {shlex.quote(unit)}"
@@ -1336,9 +1371,28 @@ def crash_script(manager, digest, seconds=40):
     return (
         "#!/bin/sh\n"
         "set -u\n"
-        f"before=$({pid})\n"
-        f"inv_before=$(cat {shlex.quote(paths['invocation'])} 2>/dev/null | tr -d '\\n')\n"
+        # An owner that fails its readiness bound is restarted, so at any one
+        # moment the manager may be between invocations and its recorded main
+        # pid may name a process that has already exited. Wait - bounded, and
+        # for a live process whose `comm` really is the owner - rather than
+        # reporting the stale pid as "not the owner".
+        "before=\n"
+        "comm=none\n"
+        "waited=0\n"
+        f"while [ \"$waited\" -lt {WAIT_FOR_OWNER_TICKS} ]; do\n"
+        f"  before=$({pid})\n"
+        "  case \"${before:-0}\" in\n"
+        "    ''|0|*[!0-9]*) comm=none ;;\n"
+        "    *) comm=$(cat /proc/\"$before\"/comm 2>/dev/null || echo none) ;;\n"
+        "  esac\n"
+        "  [ \"$comm\" = vprouter-owner ] && break\n"
+        f"  waited=$((waited + 1)); sleep {WAIT_FOR_OWNER_TICK_S}\n"
+        "done\n"
+        f"printf 'crash_waited_s=%s\\n' "
+        f"\"$(awk \"BEGIN{{printf \\\"%.1f\\\", $waited * {WAIT_FOR_OWNER_TICK_S}}}\")\"\n"
+        f"inv_before=$({invocation})\n"
         "printf 'before_pid=%s\\n' \"${before:-none}\"\n"
+        "printf 'before_comm=%s\\n' \"$comm\"\n"
         "printf 'before_invocation=%s\\n' \"${inv_before:-none}\"\n"
         "case \"${before:-0}\" in\n"
         "  ''|0) echo 'crash_skipped=owner-not-running'; exit 0 ;;\n"
@@ -1347,8 +1401,6 @@ def crash_script(manager, digest, seconds=40):
         # Only ever SIGKILL a process that is the owner. Other sessions and
         # services run in this guest, and a pid read from a manager can be
         # stale by the time it is used.
-        "comm=$(cat /proc/\"$before\"/comm 2>/dev/null || echo none)\n"
-        "printf 'before_comm=%s\\n' \"$comm\"\n"
         "if [ \"$comm\" != vprouter-owner ]; then\n"
         "  echo 'crash_skipped=pid-is-not-the-owner'; exit 0\n"
         "fi\n"
@@ -1367,8 +1419,7 @@ def crash_script(manager, digest, seconds=40):
         # a new owner lifecycle rather than a reused runtime directory.
         f"       inv_end=$(awk 'BEGIN{{printf \"%d\", systime() + 30}}')\n"
         "       while [ \"$(date +%s)\" -le \"$inv_end\" ]; do\n"
-        f"         inv_after=$(cat {shlex.quote(paths['invocation'])} 2>/dev/null"
-        " | tr -d '\\n')\n"
+        f"         inv_after=$({invocation})\n"
         "         if [ -n \"$inv_after\" ] && "
         "[ \"$inv_after\" != \"${inv_before:-}\" ]; then\n"
         "           printf 'new_invocation_at=%s\\n' \"$(date +%s.%N)\"\n"
@@ -1713,8 +1764,17 @@ def measure_text(measurement):
                f"(feed {feed.get('feed_interval_s')}s, heartbeat "
                f"{feed.get('heartbeat_bound_s')}s)")
     restart = m.get("manager_restart") or {}
-    out.append(f"  after kill -9: replacement pid in {restart.get('replacement_pid_s')}s, "
-               f"new invocation in {restart.get('new_invocation_s')}s")
+    # A skipped crash must read as skipped, not as a measurement: on a manager
+    # whose MainPID is not the owner itself there is nothing to kill, so the
+    # two numbers are absent and saying so is the honest rendering.
+    if restart.get("skipped") or restart.get("replacement_pid_s") is None:
+        out.append("  after kill -9: NOT MEASURED"
+                   + (f" ({restart['skipped']})" if restart.get("skipped") else ""))
+    else:
+        out.append(f"  after kill -9: replacement pid in "
+                   f"{restart['replacement_pid_s']:.3f}s, new invocation in "
+                   + ("-" if restart.get("new_invocation_s") is None
+                      else f"{restart['new_invocation_s']:.3f}s"))
     problems = m.get("problems") or []
     out.append("  problems: none" if not problems else
                "\n".join([f"  PROBLEM: {p}" for p in problems]))

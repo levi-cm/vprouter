@@ -333,10 +333,11 @@ fn parse(bytes: &[u8], request: &Request, echo: &[u8; ECHO]) -> Result<Outcome> 
 }
 
 /// Pre-connected Docker sockets with a pinned listener origin, exactly as the
-/// query child receives them. Two are needed: the compatibility probe and the
-/// write itself (`fixed::SOCKETS`).
-struct Sockets {
-    fds: Vec<OwnedFd>,
+/// query child receives them. A write needs two: the compatibility probe and
+/// the write itself (`fixed::SOCKETS`). The confined inspect child
+/// (`docker_inspect`) reuses the same pinning for its four or six GETs.
+pub(super) struct Sockets {
+    pub(super) fds: Vec<OwnedFd>,
     _inventory: Vec<super::super::inventory::Registration>,
     metadata: vprouter_linux::storage::Metadata,
     listener_pins: Vec<OwnedFd>,
@@ -345,6 +346,14 @@ struct Sockets {
 }
 impl Sockets {
     fn connect(end: f64) -> Result<Self> {
+        Self::connect_n(end, SOCKETS)
+    }
+    /// `count` pinned sockets for one request. Every socket is checked against
+    /// the same listener credential and endpoint inode as the first.
+    pub(super) fn connect_n(end: f64, count: usize) -> Result<Self> {
+        if count == 0 || count > 8 {
+            return Err(Error::DescriptorPolicy);
+        }
         let metadata = vprouter_linux::storage::metadata(
             Path::new("/run/docker.sock"),
             vprouter_linux::storage::Kind::DockerSocket,
@@ -358,7 +367,7 @@ impl Sockets {
             _listener_inventory: Vec::new(),
             listener_credentials: None,
         };
-        for _ in 0..SOCKETS {
+        for _ in 0..count {
             check(end)?;
             let fd = net::socket_with(
                 net::AddressFamily::UNIX,
@@ -420,7 +429,7 @@ impl Sockets {
     /// Re-read the endpoint and every pin. A socket that was swapped, a
     /// listener that exited, or a peer credential that changed invalidates the
     /// whole request.
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         if self.fds.is_empty() {
             // The child took ownership; the parent has nothing left to check.
             return Ok(());

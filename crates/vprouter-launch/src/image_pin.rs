@@ -190,6 +190,31 @@ pub(crate) fn verify_local_pin(
     })
 }
 
+/// The same comparison as `verify_local_pin`, with a record the caller has
+/// already read through `read_record`. The confined inspect child cannot open
+/// a file (its filter admits only its Docker sockets and its channel), so the
+/// owner reads the record before the fork and the child applies this pure
+/// policy to the live image it fetched.
+pub(crate) fn verify_record(
+    spec: &LaunchSpec,
+    stage: &StagingEvidence,
+    image: &LaunchImage,
+    record: &PinRecord,
+) -> Result<()> {
+    verify(spec, stage, image, record)
+}
+
+/// The root-owned record for `content_id`, read and validated. `NotFound` is
+/// kept apart so a host with no local pin refuses as such, not as unsafe.
+pub(crate) fn read_record(content_id: &str) -> Result<Option<PinRecord>> {
+    let path = path(content_id)?;
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Error::UnsafeInput),
+        Ok(_) => PinRecord::parse(&read_bytes(&path)?).map(Some),
+    }
+}
+
 /// The whole comparison, with the record supplied by the caller. Separated so
 /// that the policy is testable without a root-owned filesystem.
 fn verify(

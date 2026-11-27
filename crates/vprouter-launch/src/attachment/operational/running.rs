@@ -772,5 +772,10 @@ fn retain<D: Driver>(native: Option<Box<Native<'_, D>>>) {
     drop(n);
 }
 
+/// The ladder's four stop verbs: `STOP_ORDER` minus the container stage, which
+/// belongs to the guard. Separate file, because the stop half is its own
+/// algorithm with its own budget (WP-Q request R1).
+pub(crate) mod stop;
+
 #[cfg(test)]
 mod tests;

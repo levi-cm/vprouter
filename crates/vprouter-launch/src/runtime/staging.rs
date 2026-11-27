@@ -163,6 +163,20 @@ pub(crate) fn commit_allocation(
     }
 }
 
+/// Read-only counterpart of [`commit_allocation`] for `finish`: the stored
+/// record if it still equals the public configuration's derivation, `None`
+/// if nothing was ever committed. Never writes.
+pub(crate) fn stored_allocation(
+    store: &AllocationStore,
+    derive: impl Fn(u64) -> std::result::Result<AllocationRecord, Error>,
+) -> Result<Option<AllocationRecord>> {
+    match store.read().map_err(|_| Error::AllocationMismatch)? {
+        Some(stored) if same(&stored, &derive(stored.generation)?) => Ok(Some(stored)),
+        Some(_) => Err(Error::AllocationMismatch),
+        None => Ok(None),
+    }
+}
+
 fn ensure_directory(parent: &OwnedFd, name: &str, mode: u32) -> Result<OwnedFd> {
     match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(mode)) {
         Ok(()) | Err(Errno::EXIST) => {}

@@ -443,6 +443,8 @@ fn term_stops_the_guard_first_and_retains_quarantine() -> Result<(), String> {
         guard: Some(&mut slot),
         guard_wait: super::guard::STOP_WAIT,
         notify: &mut notify,
+        container: None,
+        guard_stopped: None,
     });
     order.extend(report.steps.iter().map(|(s, _)| *s));
     require(order == super::stop::SEQUENCE, "fixed order")?;

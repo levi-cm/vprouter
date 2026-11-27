@@ -195,7 +195,7 @@ impl ProductStart {
             record: None,
         }
     }
-    fn allocation(&self) -> std::result::Result<AllocationRecord, Blocked> {
+    fn store(&self) -> std::result::Result<vprouter_core::allocation::AllocationStore, Blocked> {
         let primary = self
             .derived
             .exits
@@ -203,24 +203,33 @@ impl ProductStart {
             .ok_or(Unavailable(Seam::HostQuarantine).blocked())?;
         // The records directory is host provisioning; a missing or unsafe one
         // is the quarantine producer's typed refusal, never created here.
-        let store = vprouter_core::allocation::AllocationStore::open(
+        vprouter_core::allocation::AllocationStore::open(
             &primary.state_dir,
             &self.derived.deployment_id,
         )
-        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?;
-        let derived = &self.derived;
-        staging::commit_allocation(&store, |generation| {
-            let mut record = derived.clone();
-            record.generation = generation;
-            record
-                .validate(&derived.deployment_id, &[])
-                .map_err(|_| Error::AllocationMismatch)?;
-            Ok(record)
-        })
-        .map_err(|e| match e {
-            Error::AllocationMismatch => Blocked::Ambiguous,
-            _ => Unavailable(Seam::HostQuarantine).blocked(),
-        })
+        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())
+    }
+    fn derive(&self, generation: u64) -> Result<AllocationRecord> {
+        let mut record = self.derived.clone();
+        record.generation = generation;
+        record
+            .validate(&self.derived.deployment_id, &[])
+            .map_err(|_| Error::AllocationMismatch)?;
+        Ok(record)
+    }
+    fn allocation(&self) -> std::result::Result<AllocationRecord, Blocked> {
+        let store = self.store()?;
+        staging::commit_allocation(&store, |generation| self.derive(generation)).map_err(
+            |e| match e {
+                Error::AllocationMismatch => Blocked::Ambiguous,
+                _ => Unavailable(Seam::HostQuarantine).blocked(),
+            },
+        )
+    }
+    /// Read-only (`finish`): the committed record, never committing one.
+    fn stored(&self) -> std::result::Result<Option<AllocationRecord>, ()> {
+        let store = self.store().map_err(|_| ())?;
+        staging::stored_allocation(&store, |generation| self.derive(generation)).map_err(|_| ())
     }
 }
 impl Start for ProductStart {
@@ -654,7 +663,12 @@ pub(super) fn run(argv: &Argv) -> i32 {
             rustix::time::Timespec::try_from(TICK).ok().as_ref(),
         );
     }
-    let code = stop_sequence(&mut owner, &mut notify, lifecycle_started);
+    let code = stop_sequence(
+        &mut owner,
+        &mut notify,
+        lifecycle_started,
+        (&argv.deployment, domains.exit_id()),
+    );
     if guard_failed { 1 } else { code }
 }
 
@@ -667,7 +681,12 @@ fn guard_step(
     }
 }
 
-fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool) -> i32 {
+fn stop_sequence(
+    owner: &mut Owner,
+    notify: &mut Notify,
+    lifecycle_started: bool,
+    (digest, exit): (&str, &str),
+) -> i32 {
     // The slot (and every handle it retains) outlives the stop report.
     let mut guard = owner.guard.take();
     let mut latch = || {
@@ -675,12 +694,15 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
         owner.publish(Condition::Stopping).is_ok()
     };
     let mut notify_stop = || notify.send(Notification::Stopping).is_ok();
+    let mut container = || owner_container_stop(digest, exit);
     let report = stop::run(&mut stop::Product {
         lifecycle_started,
         latch: &mut latch,
         guard: guard.as_deref_mut().map(|g| g as &mut dyn Slot),
         guard_wait: guard::STOP_WAIT,
         notify: &mut notify_stop,
+        container: Some(&mut container),
+        guard_stopped: None,
     });
     owner.guard = guard;
     if let Ok(line) = serde_json::to_string(&report) {
@@ -688,6 +710,34 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
     }
     report.exit_code()
 }
+
+/// The engine's stop grace for the owner's fallback: the guard's own value,
+/// so a fallback stop is never gentler or harsher than the guard's.
+const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
+
+/// Stop step 8 when the guard could not: the owner stops the staged
+/// container itself, bounded by the verb's own budget. Without a staged spec
+/// there is no container identity to act on, so the step stays typed.
+fn owner_container_stop(digest: &str, exit: &str) -> stop::StepStatus {
+    let Ok(spec) = staging::load(digest, exit) else {
+        return stop::StepStatus::NotTested(Seam::Container);
+    };
+    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&spec.container_id) else {
+        return stop::StepStatus::Failed;
+    };
+    let request = super::super::kernel::docker_lifecycle::Request::Stop(id, OWNER_STOP_GRACE);
+    let Ok(budget) = request.budget() else {
+        return stop::StepStatus::Failed;
+    };
+    let end = vprouter_core::health::boot_seconds() + (budget + STOP_SLACK).as_secs_f64();
+    match super::super::kernel::docker_lifecycle::run(&request, end) {
+        Ok(outcome) if outcome.container.is_none() => stop::StepStatus::Verified,
+        _ => stop::StepStatus::Failed,
+    }
+}
+/// Transport slack on top of the stop verb's budget, so the reply never
+/// races the deadline `docker_lifecycle::run` checks.
+const STOP_SLACK: Duration = Duration::from_secs(1);
 
 /// Lab only: the product start for the synthetic test configuration.
 #[cfg(test)]
@@ -778,10 +828,20 @@ pub(super) fn finish(argv: &Argv, exit: Option<FinishArgs>) -> i32 {
         ManagerKind::Runit => runit_finish(&argv.deployment, exit.as_ref()),
         ManagerKind::Systemd => Duration::ZERO,
     };
-    // Host quarantine/veth/journal readers do not exist yet on either
-    // manager: the stop state is never proven, so the document says so.
+    // Host quarantine is read back, never removed. The veth and journal
+    // readers do not exist yet on either manager, so the stop state as a
+    // whole is still unproven and the document says so.
+    let retention = match load(argv) {
+        Ok(d) => {
+            let start = ProductStart::new(&argv.deployment, d.allocation, &d.domains);
+            quarantine::retention(start.stored(), |record| {
+                quarantine::run(quarantine::Mode::Verify, record)
+            })
+        }
+        Err(_) => quarantine::Retention::Unverified(None),
+    };
     eprintln!(
-        "vprouter-owner: finish: unverified ({:?})",
+        "vprouter-owner: finish: host_quarantine={retention:?} unverified ({:?})",
         Seam::StopVerifier
     );
     if let Ok(dir) = RuntimeDir::product(&argv.deployment) {

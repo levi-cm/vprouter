@@ -104,6 +104,42 @@ pub(crate) fn run_with(body: impl FnOnce() -> vprouter_netfilter::Result<()>) ->
     })
 }
 
+/// What `finish` proved about the retained host quarantine. Stop and
+/// `finish` only ever read it: no path in the owner removes a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retention {
+    /// Every exit's emergency + deny tables are still installed and ours.
+    Retained,
+    /// No allocation was ever committed for this deployment: start step 5
+    /// never ran, so nothing was installed and nothing is exposed by it.
+    NeverInstalled,
+    /// The committed record could not be read, the child could not run, or
+    /// the readback was anything but `Matching`.
+    Unverified(Option<Readback>),
+}
+impl Retention {
+    pub(crate) const fn proven(self) -> bool {
+        matches!(self, Self::Retained | Self::NeverInstalled)
+    }
+}
+
+/// Classify `finish`'s read-only quarantine check. `stored` is the committed
+/// record (never committed here); `verify` is [`run`] in `Mode::Verify`.
+pub(crate) fn retention(
+    stored: std::result::Result<Option<AllocationRecord>, ()>,
+    verify: impl FnOnce(&AllocationRecord) -> Result<Readback>,
+) -> Retention {
+    match stored {
+        Err(()) => Retention::Unverified(None),
+        Ok(None) => Retention::NeverInstalled,
+        Ok(Some(record)) => match verify(&record) {
+            Ok(Readback::Matching) => Retention::Retained,
+            Ok(other) => Retention::Unverified(Some(other)),
+            Err(_) => Retention::Unverified(None),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +178,32 @@ mod tests {
     fn fork_is_refused_under_libtest_threads() {
         assert!(run_with(|| Ok(())).is_err());
         assert!(vprouter_core::secret_boundary::pristine());
+    }
+
+    #[test]
+    fn finish_only_proves_retention_from_an_exact_readback() {
+        let record = super::super::super::tests::record();
+        assert_eq!(
+            retention(Ok(Some(record.clone())), |_| Ok(Readback::Matching)),
+            Retention::Retained
+        );
+        for other in [Readback::Foreign, Readback::Drifted, Readback::Unknown] {
+            let got = retention(Ok(Some(record.clone())), |_| Ok(other));
+            assert_eq!(got, Retention::Unverified(Some(other)));
+            assert!(!got.proven());
+        }
+        let refused = retention(Ok(Some(record)), |_| {
+            Err(super::super::super::Error::Deadline)
+        });
+        assert_eq!(refused, Retention::Unverified(None));
+        assert_eq!(
+            retention(Err(()), |_| unreachable!("no record, no child")),
+            Retention::Unverified(None)
+        );
+        let never = retention(Ok(None), |_| {
+            unreachable!("nothing committed, nothing to read")
+        });
+        assert_eq!(never, Retention::NeverInstalled);
+        assert!(never.proven());
     }
 }

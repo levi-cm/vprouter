@@ -3385,7 +3385,7 @@ struct JournalJob {
 /// native capability: role scope names and boot ids are durable history,
 /// which the owner only compares against what it observes now.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Replayed {
+pub(crate) enum Replayed {
     /// No journal, or no durable trace of this member.
     None,
     /// The member's last lifecycle reached a terminal record (or retired).
@@ -3396,7 +3396,7 @@ pub(super) enum Replayed {
     Ambiguous,
 }
 /// `bytes` is the journal file's content, `None` when it does not exist.
-pub(super) fn replay_member(
+pub(crate) fn replay_member(
     bytes: Option<&[u8]>,
     expected: &AllocationRecord,
     exit: &str,

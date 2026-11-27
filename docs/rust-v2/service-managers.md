@@ -24,8 +24,25 @@ Readiness always means **supervised and contained**. It never means the exit
 is READY. `Notification::Ready` requires a `SupervisedContained` proof. Only
 `SupervisedContained::attest(domains, owner_domain)` mints one: it re-verifies
 the owner domain and requires the removed-scope probe to have passed. The
-caller (WP-H) must attest only after guard/executor scopes and quarantine are
-verified.
+caller attests only after guard/executor scopes and quarantine are verified:
+`runtime::manager::attest_gate` refuses until steps 5 and 7 have read back,
+then reads back every leaf of `leaves(kind)` with `supervision::verify_leaf`
+(`/proc/<pid>/cgroup` membership plus the leaf's `cgroup.procs`) and
+`verify_executor`, and only then calls `attest` and sends
+`Notification::Ready`. The leaves are the same on both managers except that
+runit adds the `ManagerWatchdog` leaf (`RunitPaths::watchdog_cgroup`):
+
+| leaf | systemd | runit |
+|---|---|---|
+| owner domain (`OwnerDomain::verify`) | yes | yes |
+| guard scope (`<scope_parent>/<unit(Guard)>`) | yes | yes |
+| expiry host / transport / data scopes | yes | yes |
+| ManagerWatchdog leaf | no (`WatchdogSec=` is PID 1's) | yes |
+
+Both orders, and a missing or failing leaf on each, are unit-tested
+(`step8_attests_only_after_read_back_and_every_leaf_on_both_managers`);
+`READY=1` reaching a lab abstract `NOTIFY_SOCKET` only with its proof is
+`step8_ready_reaches_a_lab_notify_socket_only_with_its_proof`.
 
 Every scope check after placement is the same code for both managers: the
 pinned `cgroup.events`/`cgroup.procs`/parent descriptors, the `/proc/self/fd`
@@ -126,4 +143,6 @@ the owner unit must allow cgroupfs writes there (no `ProtectControlGroups=`).
   and one throwaway runit service `/etc/sv/vprouter-v2-test-<nonce>`.
 - **NOT_TESTED:** live systemd (transient scopes, `READY=1`/`WATCHDOG=1`
   against a real PID1, and the probe under the owner unit). WP-J R2 covers
-  these.
+  these. Step 8 over a real product guard and executors on either manager
+  is NOT exercised: the product fork does not exist yet
+  (`owner-runtime.md`, step 7).

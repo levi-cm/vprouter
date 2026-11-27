@@ -126,14 +126,35 @@ socket.
 7. `PendingOwner::fork_product` guard + three expiry executors. The guard
    closure is exactly
    `|owner| guard_lifecycle::run(owner, owner, GuardStart::new(digest))`.
-   The owner side is in place: `GuardOwner::launch_spec()` loads the staged
-   spec and checks it against the journal; `Forked::finish_terminal` drives
-   the executors to their terminal state. *Seam `GuardExecutors`: the
-   `GuardInputs` need a `GuardTransport`, which has no product producer.*
-8. Attest `SupervisedContained`, then `READY=1` (systemd) or the runit
-   supervised stamp. This happens only after steps 5 and 7 were read back.
-   A guard that is `Blocked` (for example at `enrollment_required`) is still
-   a ready service: the document says SUPERVISED with the typed reason.
+   The product `GuardInputs` are exactly `ProductGuardInputs{attempt}`
+   (`GuardInputs::product`, `inventory.rs`): the empty descriptor set, so a
+   stray descriptor is refused (D8: the guard's Bootstrap descriptors arrive
+   later as guard requests). `ProductStart::executors` first reads the
+   staged pair (D6, `ProductStart::staged`): nothing staged is seam
+   `GuardExecutors`; a spec for another allocation or generation, or a spec
+   without regular-file evidence beside it (torn pair), is
+   `ambiguous_resources`. The guard it would fork is handed to the loop
+   (`take_guard`) after `advance` settles, and the loop services it.
+   *Seam `GuardExecutors`: `fork_product` needs a `PlannedAttempt` plus an
+   owned `JournalServer`, and `owned.rs` plans an attempt only in
+   `Phase::Bootstrap`, whose links and producer the guard binds after the
+   fork (D8). So the step refuses typed after reading the pair; no guard or
+   executors are faked.*
+8. `attest_and_notify` (`manager.rs::attest_gate`), in this fixed order:
+   1. steps 5 and 7 have read back (`ReadBack::complete`; each flag is
+      cleared when its step is re-entered);
+   2. every leaf of `leaves(kind)` verifies, read back from
+      `/proc/<pid>/cgroup` and the leaf's `cgroup.procs`
+      (`supervision::verify_leaf`): the owner domain, the guard scope
+      (`Slot::verify_leaf`), the three expiry executor scopes
+      (`ExternalOwner::verify_leaf` → `verify_executor`), and on runit the
+      ManagerWatchdog leaf. systemd has five leaves, runit six;
+   3. `SupervisedContained::attest`;
+   4. `Notification::Ready(&proof)`: `READY=1` (systemd) or the runit
+      `supervised` stamp.
+   Any failure stops there and nothing is sent. A guard that is `Blocked`
+   (for example at `Staging` or `enrollment_required`) is still a ready
+   service: the document says SUPERVISED with the typed reason.
 9. Lifecycle driver (`lifecycle.rs`): container create-or-start, then
    `StagingProducer`, bootstrap spine, `PendingActivation`, and finally the
    WP-F seam `lifecycle::activate`. Any `Unavailable` keeps the owner
@@ -159,8 +180,9 @@ it. The bound is shorter than the 90 s watchdog, so a stuck start is the
 owner's own non-zero exit, never a hang or a watchdog kill. An admission
 refusal is not a start attempt: the owner stays BLOCKED with the host reason
 and re-probes. Time-to-SUPERVISED is measured from admission
-(`Readiness::admitted_at`); no product run reaches SUPERVISED yet, so there
-is no measurement.
+(`Readiness::admitted_at`). No product run reaches SUPERVISED yet (step 7's
+seam), so there is no measurement; the bound itself is unchanged. The labs
+ran at a host load average of about 19–20 (4 cores).
 
 ### Guard slot (`guard.rs`, `owner.rs`)
 
@@ -189,7 +211,11 @@ Reader-side codes, `exit_disabled` and `stopping` are narrowed to
 channel loss is terminal: the expiry executors fire and the owner publishes
 FAILED (P55 §2.4).
 
-What happens next is D3 (`guard::classify`):
+Step 8 asks the slot for the guard-side leaves (`Slot::verify_leaf`): the
+guard scope and each expiry executor scope. A terminal owner or a missing
+executor refuses, so a dead guard can never be attested.
+
+What happens next is D3 (`guard::classify`, then `manager::after_terminal`):
 
 | guard end                                   | next                                                      |
 |---------------------------------------------|-----------------------------------------------------------|
@@ -197,8 +223,10 @@ What happens next is D3 (`guard::classify`):
 | reaped exit 0, no `Failed` report (e.g. D2) | terminalize, fresh host audit, new lifecycle **now**      |
 | `Failed`, nonzero exit, signal, lost link   | terminalize, guard-death path, new lifecycle after backoff |
 
-Terminalize is `finish_terminal` (bounded by `STOP_WAIT`); if it fails the
-owner exits 1. A lifecycle is never resumed: the next one starts at
+Terminalize is `finish_terminal` (bounded by `STOP_WAIT`). Only `Verified`
+executors allow a new lifecycle (`AfterTerminal::NewLifecycle`, zero delay
+for exit 0, the admission backoff otherwise); anything else is
+`AfterTerminal::Unproven` and the owner exits 1. A lifecycle is never resumed: the next one starts at
 admission with a fresh guard. No new `guard_link` variant was added.
 
 ### Watchdog gating (`watchdog.rs`)
@@ -316,7 +344,8 @@ nice -n 10 env CARGO_BUILD_JOBS=2 cargo test -p vprouter-launch --test owner_run
 ```
 
 `owner_runtime_lab` is a `harness = false` single-threaded runner. libtest's
-thread would fail the fork gate. It runs 19 fork scenarios:
+thread would fail the fork gate. It runs 19 fork scenarios, plus 3 staged
+scenarios in the sudo form (22):
 - admission verdicts: admitted, each refusal, panic, and wedged-then-killed;
 - `NetAdminOnly` confinement;
 - reaping on drop;
@@ -336,19 +365,38 @@ thread would fail the fork gate. It runs 19 fork scenarios:
     backoff path;
   - D3: a guard exiting 0 is a new lifecycle now (an owner stop wins), exit
     3 is the backoff path;
+- W4-B staged pair (sudo form only, inside a private mount namespace with
+  a tmpfs over `/var/lib` and an overlay over `/etc` that holds the lab
+  configuration at `manager::CONFIG`; the host's `/etc` and `/var/lib` are
+  never written):
+  - step 7: nothing staged is seam `GuardExecutors`; after `staging::write`
+    the pair loads and binds the committed allocation, the fork still
+    refuses typed, nothing is read back, no guard is handed over, step 8
+    does not notify; removed evidence is `ambiguous_resources`;
+  - the product guard body over the staged pair gets past `Container` and
+    parks at `Blocked{Staging, guard_unavailable}` (D7). Unattested it is
+    BLOCKED, attested it would be SUPERVISED+BLOCKED. TERM runs the ten
+    steps in order with quarantine retained; the guard acknowledges Stop,
+    then its ContainerStop verb fails (`ChildFailed`: no reviewed role
+    image in the lab) and it exits 4, never a faked clean end;
+  - D3 over real ends: kill -9 is the guard-death path; the unverified stop
+    end (exit 4) also takes backoff; exit 0 is a new lifecycle now. Without
+    proven executors each is `Unproven`.
 - host quarantine, after the lab moves itself into a fresh network
   namespace (`unshare(CLONE_NEWNET)`): absent tables refused under Verify,
   install reads back `Matching` (twice: idempotent), `finish` retention
   proven, another generation's tables refused as `Foreign` under Verify and
   Install, ours still `Matching` afterwards.
 
-Run it in a user + network namespace:
+Run it in a user + network namespace (19 scenarios; the staged ones print
+`NOT exercised` because the host root is unmapped there):
 
 ```
 sudo unshare -Un --map-users=0:$(id -u):1 --map-groups=0:$(id -g):1 \
   --setgroups=allow -S 0 -G 0 target/debug/deps/owner_runtime_lab-<hash> --ignored < /dev/null
 ```
 
+or as root for all 22: `sudo -n target/debug/deps/owner_runtime_lab-<hash> --ignored < /dev/null`.
 It touches no host netns, cgroup, docker or runit state.
 
 ## NOT_TESTED
@@ -368,7 +416,15 @@ It touches no host netns, cgroup, docker or runit state.
   - WP-G enrollment;
   - the seven stop steps 2–8;
   - systemd finish verifier / stop-quarantine verification.
-- SUPERVISED for real, and therefore time-to-SUPERVISED.
+- SUPERVISED for real, and therefore time-to-SUPERVISED: the product fork
+  (step 7) needs `owned.rs` to plan an attempt outside `Phase::Bootstrap`.
+- Expiry executors firing on guard death; step 8 over real guard and
+  executor leaves; READY=1 or the runit stamp from a product run (step 8's
+  order and READY to a lab `NOTIFY_SOCKET` are unit-tested).
+- `Blocked{Staging}` → SUPERVISED+BLOCKED → READY end to end: the guard
+  parks at Staging over a real staged pair, but no attest happens without
+  step 7.
+- The guard's ContainerStop verb succeeding (needs a reviewed role image).
 - A privileged runit run of `vprouter-owner`. It is skipped because the
   product service path `/etc/sv/vprouter-v2-owner-<digest>` fails WP-A
   provenance under a `vprouter-v2-test-*` name, and because the run would

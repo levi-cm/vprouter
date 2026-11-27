@@ -881,6 +881,25 @@ BLOCKED_RUN = _transcript(
     views=[(2.0, "run: vprouter-v2-owner: (pid 900) 2s")])
 
 
+def _profile_transcript(profile=None) -> str:
+    """What a guest prints back after `profile_script` wrote the profile.
+
+    Built from the module's own template and redacted exactly as the guest's
+    `sed` does, so the fixture cannot drift from the thing it stands for - and
+    so the fixture itself carries no key either.
+    """
+    profile = profile or ll_deploy.PROFILE_PATH
+    return ("wg_version=wireguard-tools v1.0.20250521\n"
+            f"profile_path={profile}\n"
+            f"profile_stat=600 root:root 1 {ll_deploy.profile_bytes()}\n"
+            "profile_dir_stat=700 root:root\n"
+            "private_key_field=present\n"
+            "peer_public_key_field=present\n"
+            + ll_deploy.PROFILE_BEGIN + "\n" + ll_deploy.redacted_profile()
+            + ll_deploy.PROFILE_END + "\n"
+            "profile-complete\n")
+
+
 class FakeGuest:
     """A guest that answers the deploy scripts. Records every script it ran."""
 
@@ -892,6 +911,12 @@ class FakeGuest:
         self.hashes = {name: hashlib.sha256(_elf()).hexdigest() for name in ll_deploy.release.BINARIES}
         self.config_sha256 = None
         self.install_complete = True
+        self.profile_ok = True
+        self.profile_transcript = _profile_transcript()
+        #: Both host-scope quarantine tables present, as a mullvad exit that
+        #: reached start step 5 leaves them. Cleared to model a run that did
+        #: not get that far.
+        self.quarantine_installed = True
 
     # -- the GuestShell interface ------------------------------------------
     def sh(self, command, timeout=120.0):
@@ -915,6 +940,8 @@ class FakeGuest:
         self.scripts[name] = body
         if name == "install":
             return (0, "install-complete\n", "") if self.install_complete else (2, "", "boom")
+        if name == "profile":
+            return (0, self.profile_transcript, "") if self.profile_ok else (3, "wg_missing=1\n", "")
         if name == "verify":
             return 0, self._listing(), ""
         if name == "start-observe":
@@ -948,15 +975,39 @@ class FakeGuest:
                 lines.append(f"{entry['path']} {entry['mode']:o} root:root file {entry['sha256']}")
         lines.append(f"{ll_deploy.CONFIG_PATH} 644 root:root file {self.config_sha256}")
         lines.append(f"{ll_deploy.STATE_DIR} 700 root:root dir -")
+        lines.append(f"{ll_deploy.PROFILE_DIR} 700 root:root dir -")
+        # The profile is listed but never hashed: a digest of it is a digest of
+        # a secret, and the host has nothing to compare one against.
+        lines.append(f"{ll_deploy.PROFILE_PATH} 600 root:root file -")
         return "\n".join(lines) + "\n"
 
     def _collected(self) -> str:
         # Documents without a trailing newline, exactly as the guest writes
         # them, so the section headers have to stand on their own line.
+        alloc = ll_deploy.allocation_names()
+        tables = ["table inet filter"] + ([f"table inet {name}" for name in
+                                           alloc["host_quarantine_tables"]]
+                                          if self.quarantine_installed else [])
+        record = json.dumps({"generation": 1, "deployment_id": ll_deploy.DEPLOYMENT_ID,
+                             "exits": [{"exit_id": ll_deploy.EXIT_ID,
+                                        "nft_table": alloc["nft_table"]}]})
         return ("\n===== status-json\n{\"phase\": \"BLOCKED\"}"
                 "\n===== supervision-json\n{\"schema\": 1}"
                 "\n===== cli-status\n{\"phase\": \"BLOCKED\"}"
-                "\n===== cgroup-leaves\n# vprouter-v2/x/owner\n900\n")
+                "\n===== cgroup-leaves\n# vprouter-v2/x/owner\n900"
+                "\n===== nft-tables\n" + "\n".join(tables) +
+                "\n===== vprouter-nft-tables\n# " + alloc["host_quarantine_tables"][0] +
+                "\ntable inet " + alloc["host_quarantine_tables"][0] + " {\n}"
+                "\n===== allocation-record\n" + record +
+                # `ProductStart::container` refuses before anything is staged,
+                # so an empty directory is the expected evidence.
+                "\n===== staged-pair\ntotal 0"
+                "\n===== profile-shape\n" + ll_deploy.PROFILE_PATH +
+                " 600 root:root 1 " + str(ll_deploy.profile_bytes()) +
+                "\n# redacted\n" + ll_deploy.redacted_profile() +
+                "\n===== cli-validate\n"
+                '{"ok":false,"reason":"invalid_profile","activation_ready":false}'
+                "\n# rc=2\n")
 
 
 def _sh_n(body):
@@ -1049,9 +1100,9 @@ class DeployArgvTests(unittest.TestCase):
 
 
 class DeployConfigurationTests(unittest.TestCase):
-    """Configuration rendering: schema 2, one direct exit, no credential."""
+    """Configuration rendering: schema 2, one synthetic mullvad exit, no credential."""
 
-    def test_rendered_configuration_is_schema_2_and_direct(self):
+    def test_rendered_configuration_is_schema_2_with_one_mullvad_exit(self):
         document = ll_deploy.configuration(PINNED_IMAGE)
         self.assertEqual(document["schema_version"], 2)
         self.assertEqual(document["deployment_id"], ll_deploy.DEPLOYMENT_ID)
@@ -1060,18 +1111,60 @@ class DeployConfigurationTests(unittest.TestCase):
         self.assertEqual(document["client_policies"], [])
         self.assertEqual(len(document["exits"]), 1)
         exit_entry = document["exits"][0]
-        self.assertEqual(exit_entry["mode"], {"kind": "direct"})
+        # Integrator decision D9: no direct exits. `Policy::quarantine_only`
+        # also refuses `ExitMode::Direct`
+        # (crates/vprouter-netfilter/src/policy.rs), so a direct exit could
+        # never install the host quarantine this lab has to read back.
+        self.assertEqual(exit_entry["mode"],
+                         {"kind": "mullvad", "profile": ll_deploy.PROFILE_PATH,
+                          "expected_server": ll_deploy.EXPECTED_SERVER})
         self.assertTrue(exit_entry["enabled"])
         self.assertTrue(exit_entry["state_dir"].startswith("/var/lib/vprouter/"))
+
+    def test_the_expected_server_is_not_a_real_relay_and_is_well_formed(self):
+        # `config::server_name` grammar, and a country code that does not
+        # exist with a city that is not Mullvad's: it cannot collide with a
+        # real relay, and there is no catalog in the product to satisfy.
+        self.assertEqual(ll_deploy.EXPECTED_SERVER, "zz-lab-wg-001")
+        self.assertEqual(ll_deploy._server_name(ll_deploy.EXPECTED_SERVER),
+                         ll_deploy.EXPECTED_SERVER)
+        for bad in ("mullvad", "se-sto-wg", "se-stockholm-wg-001", "s-sto-wg-001",
+                    "se-sto-xx-001", "se-sto-wg-00001"):
+            with self.subTest(name=bad), self.assertRaises(LabError):
+                ll_deploy._server_name(bad)
+
+    def test_the_profile_path_is_the_shape_the_product_requires(self):
+        # `Kind::SecretFile`: 0600, root-owned, under a 0700 root-owned
+        # directory (crates/vprouter-linux/src/storage.rs). The stem is the
+        # expected server, which is what `Profile::parse` checks it against.
+        self.assertEqual(ll_deploy.PROFILE_DIR, ll_deploy.CONFIG_DIR + "/private")
+        self.assertEqual(ll_deploy.PROFILE_PATH,
+                         f"{ll_deploy.PROFILE_DIR}/{ll_deploy.EXPECTED_SERVER}.conf")
+        self.assertEqual((ll_deploy.PROFILE_MODE, ll_deploy.PROFILE_DIR_MODE), (0o600, 0o700))
 
     def test_configuration_names_no_credential_of_any_kind(self):
         document = ll_deploy.configuration(PINNED_IMAGE)
         text = json.dumps(document)
-        for forbidden in ("enrollment_key_file", "profile", "mullvad", "key", "secret",
-                          "token", "password"):
+        # A mullvad exit legitimately names a profile path and the mode's own
+        # kind, so the check is about credentials, not about the words: no
+        # enrollment key file, no account, no secret value of any shape.
+        for forbidden in ("enrollment_key_file", "auth_key", "authkey", "account",
+                          "secret", "token", "password"):
             self.assertNotIn(forbidden, text.lower(), forbidden)
         self.assertEqual(ll_deploy.secret_free(document), [])
         self.assertEqual(ll_deploy.secret_free(ll_deploy.configuration_bytes(document)), [])
+        # The one file the document names is the one the guest makes for itself.
+        self.assertEqual([value for value in document["exits"][0]["mode"].values()
+                          if isinstance(value, str) and value.startswith("/")],
+                         [ll_deploy.PROFILE_PATH])
+
+    def test_configuration_refuses_a_profile_path_or_server_it_would_have_to_forge(self):
+        for kwargs in ({"profile": "relative.conf"}, {"profile": "/etc/../profile"},
+                       {"profile": "/etc/vprouter/v2/private/"},
+                       {"expected_server": "se-sto-wg-001x"},
+                       {"expected_server": "mullvad-se-sto"}):
+            with self.subTest(**kwargs), self.assertRaises(LabError):
+                ll_deploy.configuration(PINNED_IMAGE, **kwargs)
 
     def test_configuration_bytes_round_trip_and_end_in_a_newline(self):
         document = ll_deploy.configuration(PINNED_IMAGE)
@@ -1092,12 +1185,27 @@ class DeployConfigurationTests(unittest.TestCase):
             ll_deploy.configuration(PINNED_IMAGE, deployment="Not An Id")
 
     def test_secret_shapes_are_detected_wherever_they_appear(self):
+        key = "A" * 43 + "="
         for text in ("-----BEGIN PRIVATE KEY-----", "tskey-auth-abcdefgh",
-                     "PrivateKey = aaa", "PresharedKey = bbb", "authkey: x",
-                     "mullvad account", "profile = home", "enrollment_key_file"):
+                     f"PrivateKey = {key}", f"PresharedKey = {key}", f"publickey={key}",
+                     f"some line with {key} in it", "authkey: x", "auth_key: x",
+                     "mullvad account", "Mullvad-Account: x", "enrollment_key_file"):
             with self.subTest(text=text):
                 self.assertTrue(ll_deploy.secret_free(text), text)
-        self.assertEqual(ll_deploy.secret_free("phase=blocked reason=host_quarantine"), [])
+
+    def test_the_artefacts_a_mullvad_deployment_produces_are_not_false_positives(self):
+        # The shapes are about values, not about words: a mullvad exit names a
+        # profile and a server in every artefact it produces, and none of that
+        # is a secret. A check that fired on the word `profile` would make the
+        # whole guarantee untestable on this deployment.
+        for text in ("phase=blocked reason=host_quarantine",
+                     "profile = /etc/vprouter/v2/private/zz-lab-wg-001.conf",
+                     '{"kind": "mullvad", "expected_server": "zz-lab-wg-001"}',
+                     ll_deploy.redacted_profile(), ll_deploy.profile_template(),
+                     ll_deploy.profile_script(), _profile_transcript(),
+                     json.dumps(ll_deploy.configuration(PINNED_IMAGE))):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(ll_deploy.secret_free(text), [])
 
     def test_installer_refuses_a_configuration_that_is_not_secret_free(self):
         with self.assertRaises(LabError):
@@ -1301,6 +1409,36 @@ class DeployVerificationTests(unittest.TestCase):
             self.assertNotIn(word, script, word)
         self.assertIn("sha256sum", script)
 
+    def test_the_profile_is_stated_but_never_hashed(self):
+        script = ll_deploy.verify_script("systemd", "lab-1", self.hashes)
+        # Two loops: everything else is hashed, the profile is only stat'd. A
+        # digest of the profile would be a digest of a secret, and there is
+        # nothing on the host to compare it against.
+        self.assertEqual(script.count("sha256sum"), 1)
+        before, _, after = script.partition("sha256sum")
+        self.assertNotIn(ll_deploy.PROFILE_PATH, before)
+        self.assertIn(ll_deploy.PROFILE_PATH, after)
+        self.assertIn("printf '%s %s file -", after)
+        # And the comparison asks for no digest either.
+        listing = self.guest._listing()
+        self.assertIn(f"{ll_deploy.PROFILE_PATH} 600 root:root file -", listing)
+        self.assertTrue(self.check(listing)["ok"], self.check(listing))
+
+    def test_a_profile_with_the_wrong_mode_or_owner_is_caught(self):
+        for wrong, needle in ((f"{ll_deploy.PROFILE_PATH} 644 root:root file -", "mode"),
+                              (f"{ll_deploy.PROFILE_PATH} 600 nobody:nogroup file -", "owner"),
+                              (f"{ll_deploy.PROFILE_PATH} 700 root:root dir -", "regular")):
+            listing = self.guest._listing().replace(
+                f"{ll_deploy.PROFILE_PATH} 600 root:root file -", wrong)
+            with self.subTest(needle=needle):
+                result = self.check(listing)
+                self.assertFalse(result["ok"])
+                self.assertTrue(any(needle in p for p in result["problems"]), result)
+
+    def test_no_hash_may_only_name_a_path_the_listing_covers(self):
+        with self.assertRaises(LabError):
+            ll_deploy.verify_script("systemd", "lab-1", self.hashes, no_hash=("/etc/shadow",))
+
 
 class DeployTimelineTests(unittest.TestCase):
     """What the sampled transcript proves about the owner."""
@@ -1386,10 +1524,37 @@ class DeployTimelineTests(unittest.TestCase):
 class DeployVerdictTests(unittest.TestCase):
     """A typed BLOCKED from an unlanded seam is today's pass."""
 
-    def verdict(self, transcript, install_ok=True):
-        return ll_deploy.verdict({"install": {"ok": install_ok, "problems": []},
-                                  "timeline": ll_deploy.parse_samples(transcript),
-                                  "problems": []})
+    def verdict(self, transcript, install_ok=True, quarantine=True):
+        record = {"install": {"ok": install_ok, "problems": []},
+                  "timeline": ll_deploy.parse_samples(transcript), "problems": []}
+        if quarantine is not None:
+            record["quarantine"] = {"installed": quarantine, "problems":
+                                    [] if quarantine else ["the host quarantine was not "
+                                                           "read back in the guest"]}
+        return ll_deploy.verdict(record)
+
+    def test_a_typed_block_without_the_quarantine_readback_is_not_a_pass(self):
+        # Steps 5 and 6b publish the same `guard_unavailable`, so a run that
+        # never installed the quarantine looks exactly like one that did. The
+        # installed tables are the only discriminator, and missing evidence is
+        # a failure: this verdict is outside lab.py's zero-exit set.
+        result = self.verdict(BLOCKED_RUN, quarantine=False)
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED_WITHOUT_QUARANTINE")
+        self.assertFalse(result["quarantine_installed"])
+        self.assertNotIn(result["verdict"], ("BLOCKED_AS_EXPECTED", "SUPERVISED"))
+
+    def test_a_supervised_run_without_the_quarantine_readback_is_not_a_pass_either(self):
+        result = self.verdict(_transcript([
+            (4.0, _status_document("supervised", None, "i", 1004.0, supervised=True))]),
+            quarantine=False)
+        self.assertEqual(result["verdict"], "SUPERVISED_WITHOUT_QUARANTINE")
+
+    def test_an_absent_quarantine_section_leaves_the_verdict_alone(self):
+        # A run that died before anything was collected has no evidence either
+        # way; its verdict comes from the phase it reached, not from a guess.
+        result = self.verdict(BLOCKED_RUN, quarantine=None)
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertIsNone(result["quarantine_installed"])
 
     def test_blocked_on_the_unlanded_seam_is_the_expected_result(self):
         result = self.verdict(BLOCKED_RUN)
@@ -1462,8 +1627,11 @@ class DeployDriveTests(unittest.TestCase):
         self.assertEqual(record["verdict"]["verdict"], "BLOCKED_AS_EXPECTED")
         self.assertEqual(record["manager"], "runit")
         self.assertEqual(sorted(self.guest.scripts),
-                         ["cleanup", "collect", "crash", "install", "start-observe", "stop",
-                          "verify"])
+                         ["cleanup", "collect", "crash", "install", "profile",
+                          "start-observe", "stop", "verify"])
+        self.assertTrue(record["profile"]["ok"], record["profile"])
+        self.assertTrue(record["quarantine"]["installed"], record["quarantine"])
+        self.assertFalse(record["staging"]["present"], record["staging"])
         self.assertTrue(record["crash"]["restarted"])
         self.assertEqual(record["stop"]["finish_code"], "1")
         self.assertEqual(record["stop"]["check_code"], "0")
@@ -1474,16 +1642,22 @@ class DeployDriveTests(unittest.TestCase):
         record = self.run_deploy()
         document = json.loads((self.run_dir / "r1-deploy.json").read_text())
         self.assertEqual(document["digest"], DEPLOY_DIGEST)
-        self.assertEqual(document["configuration"]["exits"][0]["mode"], {"kind": "direct"})
+        self.assertEqual(document["configuration"]["exits"][0]["mode"]["kind"], "mullvad")
         for path in (self.run_dir / "r1-deploy.json", self.run_dir / "r1-deploy-samples.txt",
+                     self.run_dir / "r1-profile-redacted.conf",
                      self.run_dir / "events.jsonl"):
             with self.subTest(path=path.name):
                 self.assertTrue(path.exists())
                 self.assertEqual(ll_deploy.secret_free(path.read_text()), [])
         phases = [json.loads(line)["phase"] for line in
                   (self.run_dir / "events.jsonl").read_text().splitlines()]
-        self.assertEqual(phases, ["facts", "install", "image", "observe", "collect", "crash",
-                                  "stop", "cleanup", "verdict"])
+        self.assertEqual(phases, ["facts", "profile", "install", "image", "observe",
+                                  "collect", "quarantine", "crash", "stop", "cleanup",
+                                  "verdict"])
+        # The whole record, the events and the one profile artefact: nothing
+        # the guest generated reached the host except the redacted shape.
+        self.assertEqual((self.run_dir / "r1-profile-redacted.conf").read_text(),
+                         ll_deploy.redacted_profile())
 
     def test_the_bundle_and_image_are_staged_before_anything_is_installed(self):
         self.run_deploy()
@@ -1497,6 +1671,30 @@ class DeployDriveTests(unittest.TestCase):
         record = self.run_deploy(keep=True)
         self.assertEqual(record["cleanup"], {"kept": True})
         self.assertNotIn("cleanup", self.guest.scripts)
+
+    def test_a_guest_without_wireguard_tools_stops_the_run_before_the_start(self):
+        # The configuration names a profile; without one the installation is
+        # incomplete, and starting the owner would measure the wrong failure.
+        self.guest.profile_ok = False
+        record = self.run_deploy()
+        self.assertFalse(record["install"]["ok"])
+        self.assertNotIn("start-observe", self.guest.scripts)
+        self.assertEqual(record["verdict"]["verdict"], "INSTALL_FAILED")
+        self.assertTrue(any("wireguard-tools" in p for p in record["problems"]),
+                        record["problems"])
+
+    def test_a_missing_quarantine_readback_fails_the_run(self):
+        self.guest.quarantine_installed = False
+        record = self.run_deploy()
+        self.assertEqual(record["verdict"]["verdict"],
+                         "BLOCKED_AS_EXPECTED_WITHOUT_QUARANTINE")
+        self.assertTrue(any("nft list tables" in p for p in record["problems"]),
+                        record["problems"])
+        self.assertFalse(record["measure"]["ok"])
+        quarantine = [s for s in record["measure"]["states"]
+                      if s["state"] == "host_quarantine"][0]
+        self.assertIsNone(quarantine["t_s"])
+        self.assertTrue(quarantine["evidence"].startswith("NOT PROVEN"))
 
     def test_a_failed_installer_stops_the_run_before_the_owner_is_started(self):
         self.guest.install_complete = False
@@ -1712,7 +1910,9 @@ class DeployCollectionTests(unittest.TestCase):
     def test_sections_split_even_when_a_document_has_no_trailing_newline(self):
         sections = ll_deploy.parse_sections(FakeGuest()._collected())
         self.assertEqual(sorted(sections),
-                         ["cgroup-leaves", "cli-status", "status-json", "supervision-json"])
+                         ["allocation-record", "cgroup-leaves", "cli-status", "cli-validate",
+                          "nft-tables", "profile-shape", "staged-pair", "status-json",
+                          "supervision-json", "vprouter-nft-tables"])
         self.assertEqual(sections["supervision-json"], '{"schema": 1}')
 
     def test_the_collector_prints_each_header_on_its_own_line(self):
@@ -1725,7 +1925,11 @@ class DeployCollectionTests(unittest.TestCase):
             script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")
             for needle in ("status.json", "supervision.json", "control.sock",
                            "vprouter status", "vprouter probe", "ps -eo",
-                           "cgroup.procs", "v1-enable-links"):
+                           "cgroup.procs", "v1-enable-links",
+                           # The brief's step-5 readback and the live record of
+                           # D9 meeting the product's profile validator.
+                           "nft list tables", "allocations.json", "vprouter validate",
+                           ll_deploy.allocation_names()["host_quarantine_tables"][0]):
                 with self.subTest(manager=manager, needle=needle):
                     self.assertIn(needle, script)
         self.assertIn("sv status", ll_deploy.collect_script("runit", DEPLOY_DIGEST, "lab-1"))
@@ -1876,3 +2080,541 @@ class DeployCrashSafetyTests(unittest.TestCase):
     def test_the_crash_window_is_bounded(self):
         self.assertIn("systime() + 40", ll_deploy.crash_script("runit", DEPLOY_DIGEST))
         self.assertIn("systime() + 5", ll_deploy.crash_script("runit", DEPLOY_DIGEST, 5))
+
+    def test_the_invocation_is_read_where_each_manager_actually_writes_it(self):
+        # `invocation` and `supervision.json` are runit-only: under systemd the
+        # id exists only inside the published document. Reading the file there
+        # makes every systemd invocation `none`, so a restart can never be
+        # shown to be a new owner lifecycle.
+        paths = ll_deploy.runtime_paths(DEPLOY_DIGEST)
+        runit = ll_deploy.invocation_reader("runit", DEPLOY_DIGEST)
+        self.assertIn(paths["invocation"], runit)
+        systemd = ll_deploy.invocation_reader("systemd", DEPLOY_DIGEST)
+        self.assertIn(paths["status"], systemd)
+        self.assertNotIn(paths["invocation"], systemd)
+        for manager, reader in (("runit", runit), ("systemd", systemd)):
+            with self.subTest(manager=manager):
+                self.assertIn(reader, ll_deploy.crash_script(manager, DEPLOY_DIGEST))
+
+    def test_the_systemd_invocation_reader_extracts_the_id_from_a_document(self):
+        document = ('{"schema":1,"deployment":"' + DEPLOY_DIGEST + '",'
+                    '"invocation":"95aa121228c4449184d3f4d4bab80a58",'
+                    '"boot_id":"fc5f863a-1082-473b-8a10-07a386c370ef"}')
+        reader = ll_deploy.invocation_reader("systemd", DEPLOY_DIGEST)
+        with tempfile.TemporaryDirectory() as tmp:
+            status = pathlib.Path(tmp) / "status.json"
+            status.write_text(document + "\n")
+            script = reader.replace(
+                ll_deploy.runtime_paths(DEPLOY_DIGEST)["status"], str(status))
+            out = subprocess.run(["/bin/sh", "-c", f"printf '%s' \"$({script})\""],
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout, "95aa121228c4449184d3f4d4bab80a58")
+
+    def test_it_waits_for_a_live_owner_rather_than_killing_a_stale_pid(self):
+        # An owner that fails the readiness bound is restarted, so the
+        # manager's recorded main pid is briefly a process that has exited.
+        # Reporting that as `pid-is-not-the-owner` would silently drop the
+        # crash step on exactly the manager that restarts most.
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.crash_script(manager, DEPLOY_DIGEST)
+            with self.subTest(manager=manager):
+                wait = script.index(
+                    f'while [ "$waited" -lt {ll_deploy.WAIT_FOR_OWNER_TICKS} ]')
+                self.assertLess(wait, script.index("kill -9"))
+                self.assertIn(f"sleep {ll_deploy.WAIT_FOR_OWNER_TICK_S}", script)
+                self.assertIn('[ "$comm" = vprouter-owner ] && break', script)
+                self.assertIn("crash_waited_s=", script)
+
+    def test_the_wait_for_a_live_owner_is_bounded_well_under_the_step(self):
+        budget = ll_deploy.WAIT_FOR_OWNER_TICKS * ll_deploy.WAIT_FOR_OWNER_TICK_S
+        self.assertGreater(budget, ll_deploy.RESTART_DELAY_SECONDS)
+        self.assertLess(budget, ll_deploy.READINESS_BOUND_SECONDS)
+
+
+class DeploySyntheticProfileTests(unittest.TestCase):
+    """The synthetic Mullvad exit (integrator decision D9).
+
+    The profile is the one artefact of this deployment that holds a secret, so
+    these tests are about two things at once: that the rendered file is the
+    shape `Profile::parse` reads, and that the key pair exists only inside the
+    guest.
+    """
+
+    def test_the_endpoint_is_a_documentation_range_and_nothing_else_is_accepted(self):
+        for endpoint in ("192.0.2.1:51820", "198.51.100.11:51820", "203.0.113.254:1"):
+            with self.subTest(endpoint=endpoint):
+                self.assertIn(f"Endpoint = {endpoint}",
+                              ll_deploy.profile_template(endpoint=endpoint))
+        for endpoint in (
+                "185.65.134.66:51820",   # a real Mullvad relay: never
+                "1.1.1.1:51820", "8.8.8.8:53", "192.0.3.1:51820", "198.51.101.1:51820",
+                "203.0.114.1:51820", "192.0.2.256:51820", "10.0.0.1:51820",
+                "198.51.100.11", "198.51.100.11:0", "198.51.100.11:65536",
+                "[2001:db8::1]:51820", "mullvad.net:51820"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(LabError):
+                ll_deploy.profile_template(endpoint=endpoint)
+
+    def test_the_default_endpoint_is_test_net_2(self):
+        # The default is what every unparameterised caller gets, so the
+        # guarantee has to hold there and not only under an explicit argument.
+        self.assertIn("Endpoint = 198.51.100.11:51820", ll_deploy.profile_template())
+        self.assertTrue(ipaddress.ip_address("198.51.100.11") in
+                        ipaddress.ip_network("198.51.100.0/24"))
+
+    def test_the_rendered_profile_is_the_shape_profile_parse_reads(self):
+        text = ll_deploy.profile_template()
+        # `Profile::parse` (crates/vprouter-core/src/profile.rs): the hint
+        # comment must equal the expected server, the v4 address must be a
+        # /32, AllowedIPs must carry the v4 default route, and the MTU must sit
+        # in 576..=9000.
+        self.assertIn(f"# Mullvad server: {ll_deploy.EXPECTED_SERVER}", text)
+        self.assertIn("Address = 10.64.0.2/32", text)
+        self.assertIn("AllowedIPs = 0.0.0.0/0, ::/0", text)
+        self.assertIn("MTU = 1380", text)
+        self.assertEqual(text.count("[Interface]"), 1)
+        self.assertEqual(text.count("[Peer]"), 1)
+        for bad in ("10.64.0.2/24", "10.64.0.2", "10.64.0.0/32x"):
+            with self.subTest(address=bad), self.assertRaises(LabError):
+                ll_deploy.profile_template(address=bad)
+        for bad in (575, 9001, 0, -1):
+            with self.subTest(mtu=bad), self.assertRaises(LabError):
+                ll_deploy.profile_template(mtu=bad)
+
+    def test_the_template_carries_a_parameter_and_never_a_key(self):
+        text = ll_deploy.profile_template()
+        self.assertIn("PrivateKey = $private_key", text)
+        self.assertIn("PublicKey = $peer_public_key", text)
+        self.assertEqual(ll_deploy.secret_free(text), [])
+
+    def test_nothing_but_the_two_keys_can_be_expanded_by_the_heredoc(self):
+        # The heredoc has to be unquoted for `$private_key` to expand, which
+        # makes every other `$`, backtick and backslash in the template a
+        # command the guest would run and write into the profile. An earlier
+        # version of this template said `wg genkey` in a comment and the guest
+        # dutifully substituted a live key into it. The generator refuses now.
+        self.assertNotIn("`", ll_deploy.profile_template())
+        # Every parameter is validated, so no caller can reach the gate
+        # through the public API any more - which is the point. The gate is
+        # the backstop for the next field someone adds, so it is tested
+        # directly, with a template the generator would otherwise accept.
+        original = ll_deploy.profile_template
+        try:
+            for injected in ("`date`", "$(id)", "$HOME", "\\"):
+                ll_deploy.profile_template = (
+                    lambda _i=injected, **kw: original(**kw).replace(
+                        "# destroyed with this file.", f"# destroyed {_i} with this file."))
+                with self.subTest(injected=injected), self.assertRaises(LabError) as caught:
+                    ll_deploy.profile_script()
+                self.assertIn("expanded by the heredoc", str(caught.exception))
+        finally:
+            ll_deploy.profile_template = original
+
+    def test_no_profile_field_can_carry_a_shell_metacharacter(self):
+        for kwargs in ({"dns": "10.64.0.1`date`"}, {"dns": "8.8.8.8"}, {"dns": "x"},
+                       {"address": "10.64.0.2/32$(id)"},
+                       {"endpoint": "198.51.100.11:51820;id"}):
+            with self.subTest(**kwargs), self.assertRaises(LabError):
+                ll_deploy.profile_template(**kwargs)
+
+    def test_the_key_pair_is_generated_in_the_guest_and_never_passed_in_argv(self):
+        script = ll_deploy.profile_script()
+        self.assertIn("umask 077", script)
+        self.assertIn("private_key=$(wg genkey)", script)
+        # `wg pubkey` reads the private key on stdin; a key on a command line
+        # would be readable in /proc for every process in the guest.
+        self.assertIn("wg genkey | wg pubkey", script)
+        self.assertNotIn("wg pubkey ", script.replace("wg genkey | wg pubkey", ""))
+        self.assertIn(f"chmod 0600 {ll_deploy.PROFILE_PATH}", script)
+        self.assertEqual(ll_deploy.secret_free(script), [])
+
+    def test_the_script_prints_the_shape_of_the_keys_and_not_the_keys(self):
+        script = ll_deploy.profile_script()
+        # Evidence that both fields hold a 44-character key, carried as the
+        # word `present`. `$private_key` is never echoed anywhere.
+        self.assertIn("private_key_field=", script)
+        self.assertIn("peer_public_key_field=", script)
+        self.assertNotIn("echo \"$private_key\"", script)
+        self.assertNotIn("printf '%s' \"$private_key\"", script)
+        body = script.split(ll_deploy.PROFILE_BEGIN, 1)[1]
+        self.assertIn(ll_deploy.PROFILE_REDACT, body)
+
+    def test_the_redacted_profile_is_the_template_with_both_keys_removed(self):
+        redacted = ll_deploy.redacted_profile()
+        self.assertIn("PrivateKey = <redacted>", redacted)
+        self.assertIn("PublicKey = <redacted>", redacted)
+        self.assertNotIn("$", redacted)
+        self.assertEqual(ll_deploy.secret_free(redacted), [])
+        # Same line count as the real file: the redaction replaces values, it
+        # does not drop lines, so a byte-for-byte comparison stays meaningful.
+        self.assertEqual(len(redacted.splitlines()),
+                         len(ll_deploy.profile_template().splitlines()))
+
+    def test_the_expected_byte_size_counts_two_real_keys(self):
+        template = ll_deploy.profile_template()
+        self.assertEqual(ll_deploy.profile_bytes(),
+                         len(template.encode()) + 2 * (44 - len("$private_key"))
+                         + (len("$private_key") - len("$peer_public_key")))
+
+    def test_a_good_guest_transcript_verifies(self):
+        result = ll_deploy.profile_evidence(_profile_transcript())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["path"], ll_deploy.PROFILE_PATH)
+        self.assertEqual(result["bytes"], ll_deploy.profile_bytes())
+        self.assertEqual(result["expected_server"], ll_deploy.EXPECTED_SERVER)
+        self.assertEqual(result["endpoint"], "198.51.100.11:51820")
+        self.assertEqual(result["redacted"], ll_deploy.redacted_profile())
+        self.assertEqual(ll_deploy.secret_free(result), [])
+
+    def test_every_way_the_guest_can_get_the_profile_wrong_is_caught(self):
+        good = _profile_transcript()
+        cases = {
+            "mode": good.replace("profile_stat=600", "profile_stat=640"),
+            "owner": good.replace("600 root:root", "600 nobody:nogroup"),
+            "link": good.replace(f"600 root:root 1 {ll_deploy.profile_bytes()}",
+                                 f"600 root:root 2 {ll_deploy.profile_bytes()}"),
+            "bytes": good.replace(f"1 {ll_deploy.profile_bytes()}", "1 12"),
+            "directory": good.replace("profile_dir_stat=700", "profile_dir_stat=755"),
+            "private_key_field": good.replace("private_key_field=present",
+                                              "private_key_field="),
+            "peer_public_key_field": good.replace("peer_public_key_field=present",
+                                                  "peer_public_key_field="),
+            "byte for byte": good.replace("MTU = 1380", "MTU = 1420"),
+            "did not finish": good.replace("profile-complete\n", ""),
+        }
+        for needle, output in cases.items():
+            with self.subTest(needle=needle):
+                result = ll_deploy.profile_evidence(output)
+                self.assertFalse(result["ok"], needle)
+                self.assertTrue(any(needle in p for p in result["problems"]),
+                                (needle, result["problems"]))
+
+    def test_a_guest_that_leaked_a_key_into_its_transcript_fails(self):
+        # The one check that matters most: if the guest ever prints a key, the
+        # evidence is a failure even though every other field is correct.
+        leaked = _profile_transcript().replace("private_key_field=present",
+                                               "private_key_field=" + "A" * 43 + "=")
+        result = ll_deploy.profile_evidence(leaked)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("secret" in p for p in result["problems"]), result["problems"])
+
+    def test_the_guest_without_wireguard_tools_says_so(self):
+        result = ll_deploy.profile_evidence("wg_missing=1\n")
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("wireguard-tools" in p for p in result["problems"]),
+                        result["problems"])
+
+
+class DeployAllocationNameTests(unittest.TestCase):
+    """The names start step 5 commits, mirrored so the lab can read them back."""
+
+    def test_stable_hash_is_fnv_1a_64_over_deployment_and_exit(self):
+        # crates/vprouter-netfilter/src/names.rs. Recomputed here from the
+        # definition rather than from the implementation under test.
+        for deployment, exit_id in (("vprlab-live", "mullvad-lab"), ("d", "e"), ("", "")):
+            h = 0xcbf29ce484222325
+            for byte in f"{deployment}\0{exit_id}".encode():
+                h = ((h ^ byte) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+            with self.subTest(deployment=deployment):
+                self.assertEqual(ll_deploy.stable_hash(deployment, exit_id), h)
+                self.assertEqual(ll_deploy.allocation_names(deployment, exit_id)["nft_table"],
+                                 f"vr_{h:016x}")
+
+    def test_the_table_names_are_the_ones_the_guest_will_show(self):
+        names = ll_deploy.allocation_names()
+        self.assertEqual(names["nft_table"], "vr_" + names["stable_hash"])
+        self.assertEqual(names["host_quarantine_tables"],
+                         [names["nft_table"] + "_hq", names["nft_table"] + "_hq_e"])
+        for key in ("data_namespace", "transport_namespace", "host_interface"):
+            self.assertIn(names["stable_hash"][-12:], names[key])
+        self.assertEqual(names["allocation_record"],
+                         ll_deploy.STATE_DIR + "/" + ll_deploy.ALLOCATION_RECORD)
+
+    def test_both_tables_read_back_in_the_guest_is_the_only_proof(self):
+        names = ll_deploy.allocation_names()
+        full = "\n".join(["table inet filter"] +
+                         [f"table inet {t}" for t in names["host_quarantine_tables"]])
+        record = json.dumps({"exits": [{"exit_id": ll_deploy.EXIT_ID}]})
+        good = ll_deploy.quarantine_evidence({"nft-tables": full,
+                                              "allocation-record": record})
+        self.assertTrue(good["installed"])
+        self.assertEqual(good["problems"], [])
+        self.assertEqual(good["tables_found"], names["host_quarantine_tables"])
+        self.assertTrue(good["allocation_committed"])
+        # One table, a near-miss name, no section at all, no record: each is a
+        # failure, because step 5 and step 6b publish the same reason and the
+        # tables are what tells them apart.
+        for label, sections in (
+                ("half", {"nft-tables": f"table inet {names['host_quarantine_tables'][0]}",
+                          "allocation-record": record}),
+                ("prefix", {"nft-tables": "table inet " +
+                            names["host_quarantine_tables"][1] + "xtra",
+                            "allocation-record": record}),
+                ("absent", {"allocation-record": record}),
+                ("record", {"nft-tables": full})):
+            with self.subTest(label=label):
+                result = ll_deploy.quarantine_evidence(sections)
+                self.assertFalse(result["installed"] and not result["problems"], label)
+                self.assertTrue(result["problems"], label)
+
+    def test_an_empty_staging_directory_is_the_expected_step_6b_evidence(self):
+        empty = ll_deploy.staging_evidence({"staged-pair": "total 0"}, "abc123")
+        self.assertFalse(empty["present"])
+        self.assertEqual(empty["staged"], [])
+        self.assertEqual(empty["root"], ll_deploy.STAGING_ROOT + "/abc123")
+        staged = ll_deploy.staging_evidence(
+            {"staged-pair": "total 8\n-rw------- 1 root root 20 mullvad-lab.launch.json\n"
+                            "-rw------- 1 root root 20 mullvad-lab.staging.json\n"}, "abc123")
+        self.assertTrue(staged["present"])
+        self.assertEqual(staged["staged"], ["mullvad-lab.launch.json",
+                                            "mullvad-lab.staging.json"])
+        self.assertIn("6b", staged["note"])
+
+
+class DeployMeasureTests(unittest.TestCase):
+    """`measure`: time to each owner state, from admission, or an honest null."""
+
+    def record(self, transcript=BLOCKED_RUN, quarantine=True, supervised=False, **extra):
+        guest = FakeGuest()
+        guest.quarantine_installed = quarantine
+        record = {"guest": "r1", "manager": "runit", "digest": DEPLOY_DIGEST,
+                  "release": "lab-1", "deployment": ll_deploy.DEPLOYMENT_ID,
+                  "configuration": ll_deploy.configuration(PINNED_IMAGE),
+                  "profile": ll_deploy.profile_evidence(_profile_transcript()),
+                  "collected": ll_deploy.parse_sections(guest._collected()),
+                  "timeline": ll_deploy.parse_samples(transcript),
+                  "crash": {"before_pid": 900, "after_pid": 1001, "killed_at": 1100.0,
+                            "restarted_at": 1106.2, "new_invocation_at": 1107.4},
+                  "problems": []}
+        record.update(extra)
+        record["verdict"] = ll_deploy.verdict(record)
+        return ll_deploy.measure(record)
+
+    def state(self, measurement, name):
+        return next(s for s in measurement["states"] if s["state"] == name)
+
+    def test_every_state_is_timed_from_the_admission_result(self):
+        m = self.record()
+        self.assertEqual(m["admission_result_s"], 2.0)
+        self.assertEqual(self.state(m, "first_status")["t_s"], 1.0)
+        self.assertEqual(self.state(m, "first_status")["from_admission_s"], -1.0)
+        self.assertEqual(self.state(m, "admitted")["from_admission_s"], 0.0)
+        self.assertEqual(self.state(m, "blocked")["t_s"], 2.0)
+        self.assertEqual(self.state(m, "blocked")["from_admission_s"], 0.0)
+        self.assertEqual(self.state(m, "blocked")["reasons"],
+                         ["host_quarantine_unavailable"])
+        self.assertEqual(self.state(m, "blocked")["typed_seams"],
+                         ["host_quarantine_unavailable"])
+
+    def test_the_quarantine_is_reported_as_an_upper_bound_with_its_readback(self):
+        quarantine = self.state(self.record(), "host_quarantine")
+        self.assertEqual(quarantine["bound"], "<=")
+        self.assertEqual(quarantine["t_s"], 2.0)
+        self.assertIn("nft list tables", quarantine["evidence"])
+        self.assertIn(ll_deploy.allocation_names()["host_quarantine_tables"][0],
+                      quarantine["evidence"])
+
+    def test_a_state_that_cannot_be_shown_is_null_and_a_problem(self):
+        m = self.record(quarantine=False)
+        self.assertIsNone(self.state(m, "host_quarantine")["t_s"])
+        self.assertTrue(self.state(m, "host_quarantine")["evidence"].startswith("NOT PROVEN"))
+        self.assertFalse(m["ok"])
+        self.assertTrue(m["problems"])
+
+    def test_supervised_is_not_reached_today_and_says_so_without_a_number(self):
+        supervised = self.state(self.record(), "supervised")
+        self.assertIsNone(supervised["t_s"])
+        self.assertIsNone(supervised["from_admission_s"])
+        self.assertTrue(supervised["evidence"].startswith("NOT REACHED"))
+        self.assertIn("host_quarantine_unavailable", supervised["evidence"])
+
+    def test_a_run_that_reaches_supervised_is_timed_with_no_change_to_this_tool(self):
+        # What the integrator will rerun on the merged tree: the only thing
+        # that changes is the guest's own document, and the number appears.
+        run = _transcript(
+            [(1.0, _status_document("starting", None, "inv-1", 1001.0)),
+             (2.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1002.0)),
+             (9.5, _status_document("supervised", None, "inv-1", 1009.5, supervised=True)),
+             (24.5, _status_document("supervised", None, "inv-1", 1024.5, supervised=True))])
+        m = self.record(transcript=run)
+        self.assertEqual(self.state(m, "supervised")["t_s"], 9.5)
+        self.assertEqual(self.state(m, "supervised")["from_admission_s"], 7.5)
+        self.assertIn("supervised", self.state(m, "supervised")["evidence"])
+        self.assertIn("supervised           ", ll_deploy.measure_text(m))
+        self.assertIn("+7.50s", ll_deploy.measure_text(m))
+        self.assertEqual(m["problems"], [])
+        self.assertTrue(m["ok"])
+
+    def test_a_run_with_no_settled_admission_cannot_time_anything(self):
+        m = self.record(transcript=_transcript([(0.1, None), (0.4, None)]))
+        self.assertIsNone(m["admission_result_s"])
+        for name in ("first_status", "admitted", "blocked", "supervised"):
+            self.assertIsNone(self.state(m, name)["from_admission_s"], name)
+        self.assertFalse(m["ok"])
+        self.assertTrue(any("no settled admission result" in p for p in m["problems"]), m)
+
+    def test_the_restart_and_the_feed_cadence_are_measured(self):
+        m = self.record()
+        self.assertEqual(m["restarts_observed"], 1)
+        self.assertEqual(len(m["invocations"]), 2)
+        self.assertEqual(m["manager_restart"]["replacement_pid_s"], 6.2)
+        self.assertEqual(m["manager_restart"]["new_invocation_s"], 7.4)
+        self.assertEqual(m["feed"]["feed_interval_s"], ll_deploy.FEED_SECONDS)
+        self.assertEqual(m["feed"]["heartbeat_bound_s"], ll_deploy.HEARTBEAT_SECONDS)
+        self.assertEqual(m["feed"]["max_s"], 15.0)
+        self.assertTrue(m["feed"]["within_heartbeat"])
+        self.assertEqual(m["readiness_bound_s"], ll_deploy.READINESS_BOUND_SECONDS)
+
+    def test_a_feed_gap_that_reaches_the_heartbeat_bound_is_a_problem(self):
+        run = _transcript(
+            [(1.0, _status_document("starting", None, "inv-1", 1001.0)),
+             (2.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1", 1002.0)),
+             (50.0, _status_document("blocked", "host_quarantine_unavailable", "inv-1",
+                                     1050.0))])
+        m = self.record(transcript=run)
+        self.assertFalse(m["ok"])
+        self.assertTrue(any("heartbeat" in p for p in m["problems"]), m["problems"])
+
+    def test_the_exit_under_measurement_is_named_in_the_result(self):
+        m = self.record()
+        self.assertEqual(m["exit"], {"id": ll_deploy.EXIT_ID, "kind": "mullvad",
+                                     "expected_server": ll_deploy.EXPECTED_SERVER,
+                                     "endpoint": "198.51.100.11:51820",
+                                     "state_dir": ll_deploy.STATE_DIR})
+        self.assertTrue(m["profile_ok"])
+
+    def test_the_measurement_and_its_rendering_carry_no_secret(self):
+        m = self.record()
+        self.assertEqual(ll_deploy.secret_free(m), [])
+        text = ll_deploy.measure_text(m)
+        self.assertEqual(ll_deploy.secret_free(text), [])
+        for needle in ("admitted", "host_quarantine", "blocked", "supervised",
+                       "problems", "after kill -9"):
+            self.assertIn(needle, text)
+        self.assertTrue(text.endswith("\n"))
+
+    def test_a_skipped_crash_reads_as_not_measured_and_names_the_reason(self):
+        # R2's unit MainPID is not the owner process, so there is nothing to
+        # kill; printing `None` seconds would read as a measurement.
+        m = self.record(crash={"before_pid": 3067, "restarted": False,
+                               "crash_skipped": "pid-is-not-the-owner"})
+        self.assertEqual(m["manager_restart"]["skipped"], "pid-is-not-the-owner")
+        self.assertIsNone(m["manager_restart"]["replacement_pid_s"])
+        text = ll_deploy.measure_text(m)
+        self.assertIn("after kill -9: NOT MEASURED (pid-is-not-the-owner)", text)
+        self.assertNotIn("Nones", text)
+
+    def test_a_measured_crash_prints_both_intervals(self):
+        text = ll_deploy.measure_text(self.record())
+        self.assertIn("after kill -9: replacement pid in 6.200s, "
+                      "new invocation in 7.400s", text)
+
+    def test_a_record_that_never_collected_anything_is_measured_as_unproven(self):
+        # A run that died at the installer still gets a measurement; it is all
+        # nulls and problems, which is the honest answer, not an exception.
+        m = ll_deploy.measure({"guest": "r1", "install": {"ok": False}})
+        self.assertFalse(m["ok"])
+        self.assertIsNone(m["admission_result_s"])
+        self.assertIsNone(self.state(m, "host_quarantine")["t_s"])
+
+
+class MeasureCommandTests(unittest.TestCase):
+    """`lab.py measure RUN_ID`: the time-to-state table, read back from a run."""
+
+    class _Lab:
+        """Just enough of `Lab` for a command that only reads one file."""
+
+        def __init__(self, run_dir):
+            self._run_dir = run_dir
+            self.run_id = "run-measure"
+
+        def run_dir(self, create=True):
+            assert not create, "measure must never create a run directory"
+            return self._run_dir
+
+    def setUp(self):
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.run_dir = pathlib.Path(self.work.name)
+        self.lab = self._Lab(self.run_dir)
+
+    def record(self, guest="r1", measured=True):
+        guest_stub = FakeGuest()
+        record = {"guest": guest, "manager": "runit", "digest": DEPLOY_DIGEST,
+                  "release": "lab-1", "deployment": ll_deploy.DEPLOYMENT_ID,
+                  "configuration": ll_deploy.configuration(PINNED_IMAGE),
+                  "profile": ll_deploy.profile_evidence(_profile_transcript()),
+                  "collected": ll_deploy.parse_sections(guest_stub._collected()),
+                  "timeline": ll_deploy.parse_samples(BLOCKED_RUN), "problems": []}
+        record["verdict"] = ll_deploy.verdict(record)
+        if measured:
+            record["measure"] = ll_deploy.measure(record)
+        (self.run_dir / f"{guest}-deploy.json").write_text(json.dumps(record))
+        return record
+
+    def test_the_argv_takes_an_optional_run_id_and_guest(self):
+        parser = lab.build_parser()
+        args = parser.parse_args(["measure"])
+        self.assertEqual((args.cmd, args.run, args.guest), ("measure", None, None))
+        args = parser.parse_args(["measure", "run-2026-01-01-000000", "--guest", "r2"])
+        self.assertEqual((args.run, args.guest), ("run-2026-01-01-000000", "r2"))
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["measure", "--guest", "c1"])
+
+    def test_the_table_names_every_state_and_the_quarantine_bound(self):
+        self.record()
+        text = lab.cmd_measure(self.lab, None)
+        for needle in ("r1/runit", "admitted", "host_quarantine", "blocked", "supervised",
+                       "<=", "nft list tables", "NOT REACHED", "after kill -9"):
+            self.assertIn(needle, text, needle)
+        self.assertEqual(ll_deploy.secret_free(text), [])
+
+    def test_the_only_deployment_in_the_run_needs_no_guest(self):
+        self.record(guest="r2")
+        self.assertIn("r2/runit", lab.cmd_measure(self.lab, None))
+
+    def test_two_deployments_in_one_run_must_be_named(self):
+        self.record(guest="r1")
+        self.record(guest="r2")
+        with self.assertRaises(LabError) as caught:
+            lab.cmd_measure(self.lab, None)
+        self.assertIn("--guest", str(caught.exception))
+        self.assertIn("r2/runit", lab.cmd_measure(self.lab, "r2"))
+
+    def test_a_run_with_no_deploy_record_says_so(self):
+        for guest in (None, "r1"):
+            with self.subTest(guest=guest), self.assertRaises(LabError):
+                lab.cmd_measure(self.lab, guest)
+
+    def test_a_record_written_without_a_measurement_is_measured_now(self):
+        # A record from a run that died before `_finish`, or from an older
+        # tree, is measured on read rather than reported as a pass.
+        self.record(measured=False)
+        self.assertIn("host_quarantine", lab.cmd_measure(self.lab, "r1"))
+
+    def test_deploy_writes_the_same_table_as_an_artefact(self):
+        # The integrator reruns `deploy` and gets the number without running a
+        # second command: the table is in the run directory either way.
+        guest = FakeGuest()
+        guest.config_sha256 = hashlib.sha256(ll_deploy.configuration_bytes(
+            ll_deploy.configuration(PINNED_IMAGE))).hexdigest()
+        guest.hashes = {name: hashlib.sha256(_elf()).hexdigest()
+                        for name in ll_deploy.release.BINARIES}
+        bundle = self.run_dir / "bundle"
+        bundle.mkdir()
+        for name in ll_deploy.release.BINARIES:
+            (bundle / name).write_bytes(_elf())
+        image = self.run_dir / "gateway.tar"
+        image.write_bytes(b"\0" * 1024)
+
+        class Shell:
+            sh = staticmethod(guest.sh)
+            script = staticmethod(guest.script)
+            put = staticmethod(guest.put_file)
+
+        ll_deploy.deploy(Shell(), self.run_dir, "r1", bundle, image, PINNED_IMAGE,
+                         guest.release_name, observe_seconds=1)
+        written = (self.run_dir / "r1-measure.txt").read_text()
+        self.assertEqual(written, lab.cmd_measure(self.lab, "r1"))
+        self.assertIn("admitted", written)
+        self.assertEqual(ll_deploy.secret_free(written), [])

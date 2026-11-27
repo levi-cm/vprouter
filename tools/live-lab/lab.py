@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """vprouter v2 KVM live lab.
 
-    python3 -I -B tools/live-lab/lab.py {prereq,fetch,build,up,down,ssh,snapshot,capture,control,report}
+    python3 -I -B tools/live-lab/lab.py {prereq,fetch,build,up,down,ssh,snapshot,
+                                         capture,control,deploy,measure,report}
 
 See docs/rust-v2/live-lab.md.  Every action except ``prereq`` (which may
-create the QEMU user) runs between two read-only host snapshots and aborts
-if the host changed or table 52 carries a default route.
+create the QEMU user) and ``measure`` (which only re-reads a finished run's
+own record) runs between two read-only host snapshots and aborts if the host
+changed or table 52 carries a default route.
 """
 
 from __future__ import annotations
@@ -471,8 +473,43 @@ def cmd_deploy(lab: Lab, guest: str, bundle: pathlib.Path, image: pathlib.Path,
                           "restarts_observed", "republish")},
             "crash": record.get("crash"), "stop": record.get("stop"),
             "cleanup": record.get("cleanup"),
+            "profile": record.get("profile", {}).get("ok"),
+            "quarantine": record.get("quarantine"), "staging": record.get("staging"),
+            "measure": record.get("measure"),
             "verdict": record.get("verdict", {"verdict": "INCOMPLETE"}),
-            "artefacts": [f"{guest}-deploy.json", f"{guest}-deploy-samples.txt"]}
+            "artefacts": [f"{guest}-deploy.json", f"{guest}-deploy-samples.txt",
+                          f"{guest}-profile-redacted.conf", f"{guest}-measure.txt"]}
+
+
+def cmd_measure(lab: Lab, guest: str | None) -> str:
+    """Time-to-state for a finished deploy run, from its own record.
+
+    Read-only and deliberately *unguarded*: it opens one JSON file the run
+    already wrote and touches neither the host nor a guest, so a host snapshot
+    would only let unrelated drift fail a measurement of a finished run.
+
+    `deploy` writes the same measurement into the record and into
+    ``<guest>-measure.txt`` as it finishes, so this command is for re-reading
+    a run later - and for reading a run someone else drove.
+    """
+    run_dir = lab.run_dir(create=False)
+    if guest is None:
+        found = sorted(run_dir.glob("*-deploy.json"))
+        if not found:
+            raise LabError(f"{run_dir}: no <guest>-deploy.json; was deploy run in this run?")
+        if len(found) > 1:
+            raise LabError("this run holds " + ", ".join(p.name.split("-")[0] for p in found)
+                           + " deployments; name one with --guest")
+        path = found[0]
+    else:
+        path = run_dir / f"{guest}-deploy.json"
+        if not path.exists():
+            raise LabError(f"{path} does not exist")
+    record = read_json(path)
+    # A record written before `measure` existed, or one from a run that died
+    # before `_finish`, is measured now rather than reported as a pass.
+    measurement = record.get("measure") or ll_deploy.measure(record)
+    return ll_deploy.measure_text(measurement)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -532,6 +569,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="leave the deployment installed in the guest")
     s.add_argument("--load", type=int, default=0, metavar="N",
                    help="run N self-limiting busy loops in the guest while measuring")
+    s = sub.add_parser("measure", help="print time-to-state for a finished deploy run")
+    s.add_argument("run", nargs="?", metavar="RUN_ID",
+                   help="run to measure (default: the current run)")
+    s.add_argument("--guest", choices=tuple(sorted(ll_deploy.MANAGERS)),
+                   help="which deployment, when the run holds more than one")
     s = sub.add_parser("report", help="write the redacted report for the run")
     s.add_argument("--forbid-file", type=pathlib.Path, action="append", default=[],
                    help="file whose content must not appear in the report (checked, never printed)")
@@ -545,6 +587,8 @@ def main(argv: list | None = None) -> int:
             report = cmd_prereq(args.lab_root, args.apply)
             _print(report)
             return 0 if report["ok"] else 1
+        if args.cmd == "measure" and args.run:
+            args.run_id = args.run
         if not args.lab_root.is_dir():
             raise LabError(f"lab root {args.lab_root} missing; run prereq --apply")
         lab = Lab(args.lab_root, args.run_id)
@@ -610,6 +654,8 @@ def main(argv: list | None = None) -> int:
                     args.load)
             _print(out)
             return 0 if out["verdict"]["verdict"] in ("BLOCKED_AS_EXPECTED", "SUPERVISED") else 1
+        elif args.cmd == "measure":
+            sys.stdout.write(cmd_measure(lab, args.guest))
         elif args.cmd == "report":
             forbidden = []
             for path in args.forbid_file:

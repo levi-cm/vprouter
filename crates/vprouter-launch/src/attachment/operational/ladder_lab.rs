@@ -215,6 +215,57 @@ impl StopTarget for LabPeer {
     }
 }
 
+/// SIGTERM's bit in `/proc/<pid>/status`'s signal masks.
+const SIGTERM_BIT: u64 = 1 << (libc::SIGTERM as u64 - 1);
+/// `(SigIgn, SigCgt)` for a live pid: which signals it ignores, and which it
+/// has a handler for.
+fn signal_masks(pid: u32) -> LabResult<(u64, u64)> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("/proc/{pid}/status: {e}"))?;
+    let mut ignored = None;
+    let mut caught = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("SigIgn:") {
+            ignored = u64::from_str_radix(rest.trim(), 16).ok();
+        } else if let Some(rest) = line.strip_prefix("SigCgt:") {
+            caught = u64::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    Ok((
+        ignored.ok_or_else(|| format!("pid {pid}: no SigIgn"))?,
+        caught.ok_or_else(|| format!("pid {pid}: no SigCgt"))?,
+    ))
+}
+/// Wait until the peer has actually INSTALLED the SIGTERM disposition its
+/// script asks for, read back from `/proc/<pid>/status`.
+///
+/// Without this readback the stop races the peer's own shell startup: a peer
+/// meant to refuse SIGTERM dies of the default action instead, and the case
+/// records a graceful stop that never happened. The lab found exactly that on
+/// its first run, which is the reason this function exists.
+fn await_sigterm_disposition(pid: u32, ignored_not_caught: bool) -> LabResult<(u64, u64)> {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (ignored, caught) = signal_masks(pid)?;
+        let wanted = if ignored_not_caught { ignored } else { caught };
+        if wanted & SIGTERM_BIT != 0 {
+            return Ok((ignored, caught));
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "pid {pid} never installed a SIGTERM {} (SigIgn {ignored:#018x}, \
+                 SigCgt {caught:#018x})",
+                if ignored_not_caught {
+                    "ignore"
+                } else {
+                    "handler"
+                }
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A peer that honours SIGTERM, and one that refuses it. Both must end up
 /// stopped AND reaped, and the difference must be reported, not smoothed over.
 fn stop_real_peers() -> LabResult<()> {
@@ -238,6 +289,9 @@ fn stop_real_peers() -> LabResult<()> {
         if !peer.live().map_err(|e| format!("{name}: live: {e}"))? {
             return Err(format!("{name}: the lab peer was never running"));
         }
+        // ... and it must already hold the SIGTERM disposition under test.
+        let (ignored, caught) =
+            await_sigterm_disposition(pid, !want_graceful).map_err(|e| format!("{name}: {e}"))?;
         let started = Instant::now();
         let reaped = stop_and_reap(peer, grace.bound() - REAP_BOUND)
             .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
@@ -268,8 +322,9 @@ fn stop_real_peers() -> LabResult<()> {
         case(
             name,
             &format!(
-                "pid {pid} asked through its pidfd, {} in {:.3}s (stage bound {:?}), \
-                 reaped {ended:?}, /proc/{pid} gone",
+                "pid {pid} (SigIgn {ignored:#x}, SigCgt {caught:#x}) asked through its \
+                 pidfd, {} in {:.3}s (stage bound {:?}), reaped {ended:?}, \
+                 /proc/{pid} gone",
                 if reaped.graceful {
                     "exited on SIGTERM"
                 } else {
@@ -313,6 +368,7 @@ fn stop_keeps_the_state_directory() -> LabResult<()> {
          do sleep 0.2; i=$((i+1)); done",
         file.display()
     ))?;
+    await_sigterm_disposition(peer.pid, false).map_err(|e| format!("state peer: {e}"))?;
     let started = Instant::now();
     let reaped = stop_and_reap(peer, StopVerb::Daemon.bound() - REAP_BOUND)
         .map_err(|e| format!("state peer: {e}"))?;

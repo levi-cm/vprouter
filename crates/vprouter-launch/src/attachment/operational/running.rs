@@ -54,7 +54,7 @@ use vprouter_core::{
     state::VerificationResult,
     status_document::{Field, Phase, StatusReason},
 };
-use vprouter_netfilter::{Enforcement, Stage};
+use vprouter_netfilter::Enforcement;
 
 /// How often a parked ladder re-proves what it is holding: the existing
 /// provider cadence (`vprouter_core::state::PROVIDER_CADENCE_SECONDS`, 5 s),
@@ -71,8 +71,8 @@ const PARK_CONNECT: Duration = Duration::from_secs(5);
 /// This is the seam WP-H's `owner.rs` fills in. The activation continuation
 /// hands over namespace identities, link indices and a public audit digest, but
 /// `Handoff::prepare` additionally requires the retained admission pointer,
-/// producer group, journal transaction, owned namespaces, the live three-scope
-/// `Enforcement` and the network `Plan`. None of those are derivable from
+/// producer group, journal transaction, owned namespaces and the network
+/// `Plan`. None of those are derivable from
 /// `ActivatedOwner`, and none of them may be re-opened here: re-deriving
 /// authority in the operational parent is exactly the duplication the custody
 /// chain exists to prevent.
@@ -83,7 +83,6 @@ pub(crate) struct OperationalBundle<'g> {
     pub(crate) transaction: &'g Transaction,
     pub(crate) namespaces: &'g OwnedNamespaces,
     pub(crate) authority: &'g AuditAuthority,
-    pub(crate) enforcement: &'g mut Enforcement,
     pub(crate) plan: &'g vprouter_network::Plan,
     pub(crate) resolver: Ipv4Addr,
     /// Absent means the exit cannot become operational: the daemon
@@ -231,10 +230,9 @@ struct Native<'g, D: Driver> {
     creator: u32,
     step: Step,
     binding: Binding,
-    /// Taken by O1 and moved into the audit. The slot stays on the caller's
-    /// stack, so `ActivatedOwner`'s own `Drop` keeps retaining the activation
-    /// chain while this handle retains only the operational children.
-    owner: Option<&'g mut ActivatedOwner<D>>,
+    /// Both move into the audit at O1. Before O1 this handle owns Offline.
+    owner: Option<ActivatedOwner<D>>,
+    enforcement: Option<Enforcement>,
     bundle: Option<OperationalBundle<'g>>,
     programs: Option<&'g ReviewedBundle>,
     enrolled: bool,
@@ -274,9 +272,14 @@ impl<D: Driver> Native<'_, D> {
         let mut latched = error;
         if !self.offline_entered {
             self.offline_entered = true;
-            if let Some(handoff) = &mut self.handoff
-                && handoff.enter_offline().is_err()
-            {
+            let offline = if let Some(handoff) = &mut self.handoff {
+                handoff.enter_offline()
+            } else if let Some(enforcement) = &mut self.enforcement {
+                enforcement.offline().map_err(|_| Error::NetworkPolicy)
+            } else {
+                Ok(())
+            };
+            if offline.is_err() {
                 latched = Error::NetworkPolicy;
             }
         }
@@ -314,13 +317,10 @@ pub(crate) struct OperationalExit<'g, D: Driver = super::activation::Product> {
 impl<'g, D: Driver> PendingOperation<'g, D> {
     /// Take custody of an activated owner slot.
     ///
-    /// The slot is BORROWED, not emptied: `OperationalExit` must hold a
-    /// `Handoff<'g>` whose audit reads the owner's receipts, so taking the
-    /// owner by value would make this handle self-referential. Splitting
-    /// custody this way keeps both `Drop`s honest - `ActivatedOwner` retains
-    /// the activation chain, this handle retains the operational children.
+    /// Take enforcement from the activated owner once, then consume the
+    /// slot. The O1 audit owns both pieces with no self-reference.
     pub(crate) fn new(
-        owner: &'g mut Option<ActivatedOwner<D>>,
+        owner: &mut Option<ActivatedOwner<D>>,
         bundle: OperationalBundle<'g>,
         binding: Binding,
     ) -> Result<Self> {
@@ -332,13 +332,19 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
             return Err(Error::OwnershipMismatch);
         }
         let enrolled = bundle.enrollment.is_some();
-        let owner = owner.as_mut().ok_or(Error::Interrupted)?;
+        let enforcement = owner
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .take_enforcement()
+            .map_err(|error| error.launch())?;
+        let owner = owner.take().ok_or(Error::Interrupted)?;
         Ok(Self {
             native: Some(Box::new(Native {
                 creator: std::process::id(),
                 step: Step::Prepare,
                 binding,
                 owner: Some(owner),
+                enforcement: Some(enforcement),
                 bundle: Some(bundle),
                 programs: None,
                 enrolled,
@@ -469,18 +475,18 @@ impl<'g, D: Driver> Native<'g, D> {
         let bundle = self.bundle.take().ok_or(Error::Interrupted)?;
         let owner = self.owner.take().ok_or(Error::Interrupted)?;
         let programs = bundle.programs;
-        let audit = ActiveAudit::over_receipts(
+        let enforcement = self.enforcement.take().ok_or(Error::Interrupted)?;
+        let audit = ActiveAudit::over_owned_receipts(
             bundle.authority,
             &bundle.admission.spec,
             bundle.producer,
             bundle.transaction,
             bundle.namespaces,
             owner,
-            bundle.enforcement,
+            enforcement,
             bundle.plan,
-            Stage::Bootstrap,
         )?;
-        let handoff = Handoff::prepare(
+        let handoff = Handoff::prepare_rebound(
             bundle.admission,
             bundle.producer,
             bundle.transaction,
@@ -489,7 +495,7 @@ impl<'g, D: Driver> Native<'g, D> {
             bundle.resolver,
             programs,
             audit,
-            Some(self.binding.clone()),
+            self.binding.clone(),
             bundle.enrollment,
         )?;
         self.programs = Some(programs);

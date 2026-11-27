@@ -316,6 +316,7 @@ mod unenrolled {
                 step,
                 binding: binding(),
                 owner: None,
+                enforcement: None,
                 bundle: None,
                 programs: None,
                 enrolled,

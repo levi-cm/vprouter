@@ -291,9 +291,9 @@ impl<D: Driver> Native<'_, D> {
         if let Some(handoff) = &mut self.handoff {
             handoff.offline_for_stop(end)?;
         } else {
-            let bundle = self.bundle.as_mut().ok_or(Error::Interrupted)?;
-            bundle
-                .enforcement
+            self.enforcement
+                .as_mut()
+                .ok_or(Error::Interrupted)?
                 .offline_until(end)
                 .map_err(super::super::super::super::handoff::stop_policy_error)?;
         }

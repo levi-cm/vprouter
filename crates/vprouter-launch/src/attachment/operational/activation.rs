@@ -38,6 +38,9 @@ pub(crate) trait Driver: 'static {
     fn fail(&mut self, e: ActivationError);
     fn collect(&mut self);
     fn reaped(&self) -> bool;
+    fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
+        Err(ActivationError::Refused)
+    }
 }
 
 /// Everything A1–A6 borrow from the retained custody chain, lent for one step
@@ -67,6 +70,9 @@ pub(crate) trait Custody: 'static {
     /// three chain histories the intent digests. On `Err` the implementation
     /// has already restored three-scope Offline (`Enforcement::bootstrap`).
     fn fresh_bootstrap(&mut self) -> Result<Option<FreshLifecycle>>;
+    fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
+        Err(ActivationError::Refused)
+    }
 }
 
 /// Product driver: owns the consumed `BootstrappedOwner` (its journal service
@@ -153,6 +159,9 @@ impl Driver for Product {
     }
     fn reaped(&self) -> bool {
         self.owner.reaped()
+    }
+    fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
+        self.custody.take_enforcement()
     }
 }
 
@@ -438,6 +447,15 @@ impl<D: Driver> ActivatedOwner<D> {
     /// Last accepted A5 public audit.
     pub(crate) fn audit(&self) -> Result<PublicAudit> {
         self.live()?.audit.clone().ok_or(ActivationError::Refused)
+    }
+    /// Hand the same verified actuators to O1. The receiving audit owns
+    /// Offline recovery from this point, including failures constructing O1.
+    pub(crate) fn take_enforcement(&mut self) -> Result<vprouter_netfilter::Enforcement> {
+        self.live()?;
+        let native = self.native.as_deref_mut().ok_or(ActivationError::Refused)?;
+        let enforcement = native.driver.take_enforcement()?;
+        native.offline_entered = false;
+        Ok(enforcement)
     }
     /// Fresh A5 public audit. Any failure (including `Unavailable`) restores
     /// Offline and poisons this owner; it keeps custody until dropped.

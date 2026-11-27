@@ -379,7 +379,7 @@ pub(crate) struct Running<'g> {
 }
 impl<'g> Running<'g> {
     pub(crate) fn new(
-        owner: &'g mut Option<
+        owner: &mut Option<
             super::super::attachment::operational::activation::ActivatedOwner<
                 super::super::attachment::operational::activation::Product,
             >,

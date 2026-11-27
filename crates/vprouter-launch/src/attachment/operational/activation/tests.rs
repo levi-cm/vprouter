@@ -294,6 +294,19 @@ fn unavailable_reaudit_restores_offline_and_latches() {
 }
 
 #[test]
+fn a_refused_enforcement_move_preserves_the_activated_owner() {
+    let w = world();
+    let mut owner = run(&mut pending(&w)).unwrap();
+    assert!(matches!(
+        owner.take_enforcement(),
+        Err(ActivationError::Refused)
+    ));
+    assert!(owner.outcome().is_ok());
+    drop(owner);
+    assert_eq!(w.borrow().policy, Policy::Offline);
+}
+
+#[test]
 fn every_pending_step_stops_without_advancing() {
     // Receipts, StartIntent and StartResult are one-shot; the rest poll.
     for ev in [

@@ -257,6 +257,36 @@ fn initial_reply(
     operational_check(end)
 }
 impl<'g> Handoff<'g> {
+    /// Preparation custody enters O1 through the guard's remote transaction
+    /// and the original admission, producer and namespace pins.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_rebound(
+        admission: &'g Admission,
+        producer: &'g ProducerGroup,
+        transaction: &'g Transaction,
+        namespaces: &'g OwnedNamespaces,
+        plan: &vprouter_network::Plan,
+        resolver: std::net::Ipv4Addr,
+        bundle: &ReviewedBundle,
+        mut audit: super::audit::ActiveAudit<'g>,
+        health_binding: vprouter_core::health::Binding,
+        enrollment: Option<super::enrollment::AuthorizedEnrollment>,
+    ) -> Result<Self> {
+        audit.verify_rebound_inputs(&admission.spec, producer, transaction, namespaces)?;
+        Self::prepare(
+            admission,
+            producer,
+            transaction,
+            namespaces,
+            plan,
+            resolver,
+            bundle,
+            audit,
+            Some(health_binding),
+            enrollment,
+        )
+    }
+
     /// Private constructor called only by a freshly audited GuardTransport.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(

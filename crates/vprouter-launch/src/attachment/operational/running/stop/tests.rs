@@ -41,6 +41,7 @@ fn native(step: Step, creator: u32, failure: Option<Error>) -> Box<Native<'stati
         step,
         binding: binding(),
         owner: None,
+        enforcement: None,
         bundle: None,
         programs: None,
         enrolled: step == Step::Serve,

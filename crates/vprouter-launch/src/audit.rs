@@ -404,8 +404,36 @@ impl Structure for BoundStructure<'_> {
 /// `audit_daemon_observed`/`audit_daemon_observed_health` afterwards. On top
 /// of that it keeps two fences `BoundStructure` has no need for: the A5 digest
 /// must not have changed, and the observation must be under two seconds old.
+type Activated<D> = super::attachment::operational::activation::ActivatedOwner<D>;
+
+enum StructuralOwner<'g, D: super::attachment::operational::activation::Driver> {
+    Borrowed(&'g mut Activated<D>),
+    Owned(Activated<D>),
+}
+impl<D: super::attachment::operational::activation::Driver> std::ops::Deref
+    for StructuralOwner<'_, D>
+{
+    type Target = Activated<D>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(owner) => owner,
+            Self::Owned(owner) => owner,
+        }
+    }
+}
+impl<D: super::attachment::operational::activation::Driver> std::ops::DerefMut
+    for StructuralOwner<'_, D>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Borrowed(owner) => owner,
+            Self::Owned(owner) => owner,
+        }
+    }
+}
+
 pub(super) struct PublicStructure<'g, D: super::attachment::operational::activation::Driver> {
-    owner: &'g mut super::attachment::operational::activation::ActivatedOwner<D>,
+    owner: StructuralOwner<'g, D>,
     /// The A5 digest this audit is bound to. Structural drift is a digest
     /// change, so a re-audit that hashes differently is a refusal, not a new
     /// baseline.
@@ -413,9 +441,10 @@ pub(super) struct PublicStructure<'g, D: super::attachment::operational::activat
 }
 impl<'g, D: super::attachment::operational::activation::Driver> PublicStructure<'g, D> {
     /// Bind to the owner's last accepted A5 audit.
-    pub(super) fn new(
-        owner: &'g mut super::attachment::operational::activation::ActivatedOwner<D>,
-    ) -> Result<Self> {
+    pub(super) fn new(owner: &'g mut Activated<D>) -> Result<Self> {
+        Self::with_owner(StructuralOwner::Borrowed(owner))
+    }
+    fn with_owner(owner: StructuralOwner<'g, D>) -> Result<Self> {
         if !vprouter_core::secret_boundary::pristine() {
             // A tainted parent cannot be the operational parent at all: it can
             // no longer fork the confined roles every later sample needs.
@@ -522,6 +551,31 @@ impl<D: super::attachment::operational::activation::Driver> Structure for Public
     }
 }
 
+enum AuditEnforcement<'g> {
+    Borrowed(&'g mut Enforcement),
+    Owned {
+        enforcement: Box<Enforcement>,
+        creator: u32,
+    },
+}
+impl std::ops::Deref for AuditEnforcement<'_> {
+    type Target = Enforcement;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(enforcement) => enforcement,
+            Self::Owned { enforcement, .. } => enforcement,
+        }
+    }
+}
+impl std::ops::DerefMut for AuditEnforcement<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Borrowed(enforcement) => enforcement,
+            Self::Owned { enforcement, .. } => enforcement,
+        }
+    }
+}
+
 /// An audit bound to live three-scope enforcement and one structural source.
 ///
 /// Every mutating method keeps the original ordering rule: the whole body runs
@@ -536,7 +590,7 @@ pub(super) struct ActiveAudit<'g> {
     namespaces: &'g OwnedNamespaces,
     structural_host: Option<HostEvidence>,
     structure: Box<dyn Structure + 'g>,
-    enforcement: &'g mut Enforcement,
+    enforcement: AuditEnforcement<'g>,
     plan: &'g Plan,
     stage: Stage,
     /// `pristine()` as of construction. Not a permission: a refusal fence. An
@@ -554,6 +608,31 @@ impl<'g> ActiveAudit<'g> {
         namespaces: &'g OwnedNamespaces,
         structure: Box<dyn Structure + 'g>,
         enforcement: &'g mut Enforcement,
+        plan: &'g Plan,
+        stage: Stage,
+    ) -> Self {
+        Self::with_enforcement(
+            authority,
+            spec,
+            producer,
+            transaction,
+            namespaces,
+            structure,
+            AuditEnforcement::Borrowed(enforcement),
+            plan,
+            stage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_enforcement(
+        authority: &'g AuditAuthority,
+        spec: &'g LaunchSpec,
+        producer: &'g ProducerGroup,
+        transaction: &'g Transaction,
+        namespaces: &'g OwnedNamespaces,
+        structure: Box<dyn Structure + 'g>,
+        enforcement: AuditEnforcement<'g>,
         plan: &'g Plan,
         stage: Stage,
     ) -> Self {
@@ -664,8 +743,65 @@ impl<'g> ActiveAudit<'g> {
             stage,
         ))
     }
+    /// Own the original A5 continuation and A6 enforcement for the handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn over_owned_receipts<D>(
+        authority: &'g AuditAuthority,
+        spec: &'g LaunchSpec,
+        producer: &'g ProducerGroup,
+        transaction: &'g Transaction,
+        namespaces: &'g OwnedNamespaces,
+        owner: Activated<D>,
+        mut enforcement: Enforcement,
+        plan: &'g Plan,
+    ) -> Result<Self>
+    where
+        D: super::attachment::operational::activation::Driver,
+    {
+        let structure = match PublicStructure::with_owner(StructuralOwner::Owned(owner)) {
+            Ok(structure) => structure,
+            Err(error) => {
+                enforcement.offline().map_err(|_| Error::NetworkPolicy)?;
+                return Err(error);
+            }
+        };
+        Ok(Self::with_enforcement(
+            authority,
+            spec,
+            producer,
+            transaction,
+            namespaces,
+            Box::new(structure),
+            AuditEnforcement::Owned {
+                enforcement: Box::new(enforcement),
+                creator: std::process::id(),
+            },
+            plan,
+            Stage::Bootstrap,
+        ))
+    }
+
     pub(super) fn stage(&self) -> Stage {
         self.stage
+    }
+    pub(super) fn verify_rebound_inputs(
+        &mut self,
+        spec: &LaunchSpec,
+        producer: &ProducerGroup,
+        transaction: &Transaction,
+        namespaces: &OwnedNamespaces,
+    ) -> Result<()> {
+        if !std::ptr::eq(self.spec, spec)
+            || !std::ptr::eq(self.producer, producer)
+            || !std::ptr::eq(self.transaction, transaction)
+            || !std::ptr::eq(self.namespaces, namespaces)
+            || self.authority.is_local()
+            || transaction.inspection_client(spec)?.is_none()
+            || self.stage != Stage::Bootstrap
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        self.audit_stage(Stage::Bootstrap)
     }
     /// The taint fence. Called around every structural observation.
     fn fence(&self) -> Result<()> {
@@ -956,6 +1092,20 @@ impl<'g> ActiveAudit<'g> {
             self.stage = Stage::Offline;
         }
         result
+    }
+}
+
+impl Drop for ActiveAudit<'_> {
+    fn drop(&mut self) {
+        if self.stage != Stage::Offline
+            && let AuditEnforcement::Owned {
+                enforcement,
+                creator,
+            } = &mut self.enforcement
+            && *creator == std::process::id()
+        {
+            let _ = enforcement.offline();
+        }
     }
 }
 

@@ -44,7 +44,7 @@ use vprouter_network::{
 /// `EnforcementOffline` over an owned `Enforcement`, bound to one plan's
 /// ownership alias and endpoint and to the chain's three namespace identities.
 pub(crate) struct OwnedOffline {
-    enforcement: Enforcement,
+    enforcement: Option<Enforcement>,
     alias: String,
     endpoint: SocketAddrV4,
     /// HOST, TRANSPORT, DATA.
@@ -54,6 +54,8 @@ impl OwnedOffline {
     fn verify(&mut self, stage: Stage) -> vprouter_netfilter::Result<()> {
         let [h, t, d] = self.namespaces;
         self.enforcement
+            .as_mut()
+            .ok_or(vprouter_netfilter::Error::QuarantineRequired)?
             .verify(&self.alias, self.endpoint, h, t, d, stage)
     }
     /// After any failure: Offline restored AND read back, or `OfflineLost`.
@@ -71,6 +73,8 @@ impl OfflineWitness for OwnedOffline {
     }
     fn restore_offline(&mut self) -> vprouter_network::Result<()> {
         self.enforcement
+            .as_mut()
+            .ok_or(vprouter_network::Error::Drifted)?
             .offline()
             .map_err(|_| vprouter_network::Error::Drifted)?;
         self.verify_offline(ActivationStep::Baseline)
@@ -134,7 +138,7 @@ impl RetainedCustody {
             .map_err(ActivationError::Network)?
             .identities();
         let mut offline = OwnedOffline {
-            enforcement,
+            enforcement: Some(enforcement),
             alias: plan.ownership_alias().to_owned(),
             endpoint: plan.endpoint(),
             namespaces,
@@ -175,9 +179,12 @@ impl Custody for RetainedCustody {
         if self.offline.verify(Stage::Offline).is_err() {
             return Err(self.offline.settle(ActivationError::Refused));
         }
-        if self.offline.enforcement.bootstrap().is_err()
-            || self.offline.verify(Stage::Bootstrap).is_err()
-        {
+        let enforcement = self
+            .offline
+            .enforcement
+            .as_mut()
+            .ok_or(ActivationError::Refused)?;
+        if enforcement.bootstrap().is_err() || self.offline.verify(Stage::Bootstrap).is_err() {
             return Err(self.offline.settle(ActivationError::Refused));
         }
         // One readback covers all three scopes, so all three completed at the
@@ -191,6 +198,12 @@ impl Custody for RetainedCustody {
                 at,
             )
         })))
+    }
+    fn take_enforcement(&mut self) -> Result<Enforcement> {
+        self.offline
+            .enforcement
+            .take()
+            .ok_or(ActivationError::Refused)
     }
 }
 

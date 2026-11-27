@@ -20,15 +20,26 @@ Two rules shape the whole module:
   crosses the secret boundary. :func:`secret_free` is asserted on the rendered
   bytes before they leave the host, and again on everything collected back.
 
-What today's product does, and therefore what a clean run looks like: the
-owner's confined admission probe returns ``Admitted`` on a guest with nf_tables,
-then ``ProductStart::quarantine()`` returns ``Unavailable(Seam::HostQuarantine)``
-because the host-quarantine seam has not landed, so the owner publishes
-``blocked host_quarantine_unavailable``, stays up and keeps feeding its
-watchdog. On runit it exits 1 once ``READINESS_BOUND`` (60 s) has passed since
-admission and runsv restarts it; on systemd ``TimeoutStartSec`` (30 s) expires
-first, because ``READY=1`` is never sent. A typed BLOCKED from an unlanded seam
-is the expected result of this deployment, not a failure of it.
+What today's product does, and therefore what a clean run looks like. These
+are measured on the live lab, not predicted; both stop points are typed
+refusals from unlanded seams, which is the expected result of this deployment
+rather than a failure of it.
+
+* **R1 (runit).** The confined admission probe returns ``Admitted`` on a guest
+  with nf_tables, the owner publishes ``blocked guard_unavailable``, stays up
+  and keeps feeding its watchdog at the 15 s cadence. At ``READINESS_BOUND``
+  (60 s) it publishes ``failed stop_quarantine_unverified`` and exits 1; runsv
+  restarts it one ``RESTART_DELAY`` (5 s) later. ``finish`` stamps the stop
+  clean and then reports ``unverified (StopVerifier)``, and ``check`` returns 1
+  with ``NotSupervised``.
+* **R2 (systemd).** The owner publishes nothing at all: it exits in about 24 ms
+  at ``Manager::probe_removal``, which opens ``/sys/fs/cgroup/vprouter-v2/
+  <digest>`` without ever creating it (see the WP-T report's request against
+  ``crates/vprouter-launch/src/supervision.rs:139-148``), and prints
+  ``probe_removal: UnsupportedPlatform``. With that subtree created by hand the
+  next refusal is ``owner_domain: DescriptorPolicy``, the unregistered sd_notify
+  socket. ``TimeoutStartSec`` is therefore never reached and no admission
+  result is ever observed on this guest.
 """
 
 from __future__ import annotations
@@ -119,6 +130,22 @@ def runtime_paths(digest):
     return {"dir": base, "status": f"{base}/status.json",
             "supervision": f"{base}/supervision.json",
             "invocation": f"{base}/invocation", "control": f"{base}/control.sock"}
+
+
+def log_dir(digest):
+    """The release manifest's own 0700 log directory for this deployment."""
+    return f"/var/log/vprouter-v2-{digest}"
+
+
+def owner_log(digest):
+    """Where the systemd unit sends the owner's stdio.
+
+    `inventory::verify` refuses a socket on fd <= 2
+    (crates/vprouter-launch/src/inventory.rs:610-622), so the unit uses
+    `StandardOutput=/StandardError=append:` and the owner's diagnostics land
+    in this file instead of the journal (tools/release_engineering/release.py).
+    """
+    return f"{log_dir(digest)}/owner.log"
 
 
 def service_name(manager, digest):
@@ -449,6 +476,13 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
         "done\n"
         "printf 'SCAN %s %s\\n' \"$(date +%s.%N)\" \"$scan\"\n"
         f"{prepare}"
+        # The owner's own diagnostics go to an undated append-mode file
+        # (`StandardError=append:`), so a plain tail of it mixes this run's
+        # lines with every earlier run's at the same digest. Recording its
+        # length before the start lets the collector read exactly this run's
+        # bytes without writing to, rotating or truncating the product's log.
+        f"printf 'LOGOFF %s %s\\n' \"$(date +%s.%N)\" "
+        f"\"$(wc -c < {shlex.quote(owner_log(digest))} 2>/dev/null || echo 0)\"\n"
         f"printf 'T0 %s\\n' \"$(date +%s.%N)\"\n"
         f"start_out=$({start} 2>&1) && start_rc=0 || start_rc=$?\n"
         "printf 'START %s rc=%s %s\\n' \"$(date +%s.%N)\" \"$start_rc\" "
@@ -478,11 +512,13 @@ def parse_samples(text):
     independent of host clocks and ssh latency.
     """
     t0, samples, manager_views, end = None, [], [], None
-    scan, start = None, {}
+    scan, start, log_offset = None, {}, None
     for line in text.splitlines():
         parts = line.split(" ", 2)
         if parts[0] == "SCAN" and len(parts) == 3:
             scan = parts[2].strip()
+        elif parts[0] == "LOGOFF" and len(parts) == 3 and parts[2].strip().isdigit():
+            log_offset = int(parts[2].strip())
         elif parts[0] == "START" and len(parts) == 3:
             code, _, output = parts[2].strip().partition(" ")
             start = {"rc": int(code[3:]) if code.startswith("rc=") and code[3:].isdigit()
@@ -546,6 +582,9 @@ def parse_samples(text):
         # Recorded, not asserted: a manager that never accepted the start
         # command must not be reported as an owner that never published.
         "scan": scan,
+        # Byte length of the owner's append-mode log just before the start, so
+        # the collected tail can be scoped to this run alone.
+        "log_offset_bytes": log_offset,
         "start_rc": start.get("rc"),
         "start_output": start.get("output"),
         "window_s": None if end is None else round(end - t0, 2),
@@ -667,12 +706,42 @@ def unload_script(pids):
     return "\n".join(body) + "\n"
 
 
-def collect_script(manager, digest, release_name):
+def owner_log_tail(digest, log_offset=None):
+    """Read the owner's stdio log, scoped to one run when the offset is known.
+
+    The file is append-mode and carries no timestamps, so a plain tail mixes
+    this run's lines with every earlier invocation at the same digest. Reading
+    from the pre-start byte offset is a pure read: nothing truncates, rotates
+    or writes to the product's log. If the file is shorter than the offset
+    (replaced or truncated out of band) the whole tail is read instead, and the
+    section says which of the two it did.
+    """
+    path = shlex.quote(owner_log(digest))
+    if log_offset is None:
+        return f"echo '# whole file: no pre-start offset recorded'; tail -n 200 {path} 2>&1"
+    offset = int(log_offset)
+    if offset < 0:
+        raise LabError("owner log offset cannot be negative")
+    return (f"off={offset}; "
+            f"size=$(wc -c < {path} 2>/dev/null || echo 0); "
+            f"if [ \"$size\" -lt \"$off\" ]; then "
+            f"echo '# whole file: shorter than the pre-start offset'; "
+            f"tail -n 200 {path} 2>&1; else "
+            f"echo \"# this run only: bytes after $off\"; "
+            f"tail -c \"+$((off + 1))\" {path} 2>&1 | tail -n 200; fi")
+
+
+def collect_script(manager, digest, release_name, log_offset=None):
     """Read back everything the brief asks to be collected, in one go.
 
     Read-only inside the guest: `cat`, `stat`, `ps`, the cgroup files and the
     manager's own status. The CLI is the installed `vprouter`, which is how the
     control socket is meant to be reached.
+
+    `log_offset` is the owner log's byte length recorded before this run's
+    start (the sampler's `LOGOFF` line). Without it a tail of that undated,
+    append-mode file silently mixes runs - which is exactly how a stale
+    `owner_domain` line was once read as the current run's stop point.
     """
     paths = runtime_paths(digest)
     unit = service_name(manager, digest)
@@ -712,7 +781,7 @@ def collect_script(manager, digest, release_name):
             # `inventory::verify` refuses a socket on fd <= 2
             # (crates/vprouter-launch/src/inventory.rs:610-622), so the
             # owner's own diagnostics are here rather than in journalctl.
-            ("owner-log", f"tail -n 60 /var/log/vprouter-v2-{digest}/owner.log 2>&1"),
+            ("owner-log", owner_log_tail(digest, log_offset)),
             # WP-O request 4's observable consequence: no enable symlink for
             # the retired v1 unit, and the v2 template is not enableable.
             ("v1-enable-links", "ls -1 /etc/systemd/system/multi-user.target.wants 2>&1; "
@@ -720,7 +789,9 @@ def collect_script(manager, digest, release_name):
                                 "systemctl list-unit-files 'vprouter*' --no-pager 2>&1"),
         ]
     else:
-        log = f"/var/log/vprouter-v2-{digest}"
+        # svlogd runs with `-tt`, so every line in `current` carries its own
+        # timestamp and a tail of it cannot be mistaken for this run's alone.
+        log = log_dir(digest)
         sections += [
             ("manager-view", f"sv status {shlex.quote(unit)} 2>&1"),
             ("manager-properties", f"stat -c '%n %a %U:%G' /etc/sv/{shlex.quote(unit)} "
@@ -1138,8 +1209,10 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
                  republish=record["timeline"]["republish"].get("intervals_s"))
 
     # ---- 6. collect the full picture while it is still running.
-    code, out, err = shell.script(collect_script(manager, digest, release_name), "collect",
-                                  timeout=240)
+    code, out, err = shell.script(
+        collect_script(manager, digest, release_name,
+                       log_offset=record["timeline"].get("log_offset_bytes")),
+        "collect", timeout=240)
     record["collected"] = parse_sections(out)
     leaked = secret_free(out)
     if leaked:

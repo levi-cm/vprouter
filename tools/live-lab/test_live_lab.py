@@ -1735,6 +1735,42 @@ class DeployCollectionTests(unittest.TestCase):
         self.assertIn(f"/var/log/vprouter-v2-{DEPLOY_DIGEST}/owner.log", script)
         self.assertIn("owner-log", script)
 
+    def test_the_owner_log_section_is_scoped_to_this_run(self):
+        # The owner's stdio file is append-mode and carries no timestamps, so a
+        # plain tail of it mixes every invocation at this digest. A stale
+        # `owner_domain: DescriptorPolicy` line from an earlier, deliberately
+        # perturbed run was read that way once as the current stop point; the
+        # pre-start byte offset is what makes that impossible.
+        script = ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1",
+                                          log_offset=4096)
+        self.assertIn("off=4096", script)
+        self.assertIn('tail -c "+$((off + 1))"', script)
+        self.assertIn("# this run only", script)
+        # A log that is shorter than the offset was replaced out of band; the
+        # section must then say so rather than read nothing.
+        self.assertIn("shorter than the pre-start offset", script)
+
+    def test_the_owner_log_section_says_so_when_no_offset_was_recorded(self):
+        script = ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1")
+        self.assertIn("no pre-start offset recorded", script)
+        self.assertNotIn("off=", script)
+
+    def test_a_negative_owner_log_offset_is_refused(self):
+        with self.assertRaises(ll_deploy.LabError):
+            ll_deploy.owner_log_tail(DEPLOY_DIGEST, -1)
+
+    def test_the_sampler_records_the_owner_log_length_before_the_start(self):
+        script = ll_deploy.start_and_sample_script("systemd", DEPLOY_DIGEST, 10)
+        self.assertIn("LOGOFF", script)
+        self.assertIn(f"wc -c < /var/log/vprouter-v2-{DEPLOY_DIGEST}/owner.log", script)
+        # Before the start, or the offset would already include this run.
+        self.assertLess(script.index("LOGOFF"), script.index("systemctl start"))
+        self.assertEqual(ll_deploy.parse_samples(
+            "LOGOFF 100.0 4096\nT0 100.5\nEND 101.0\n")["log_offset_bytes"], 4096)
+        # Nothing else in the sampler writes to the product's log.
+        self.assertNotIn(": >", script)
+        self.assertNotIn("truncate", script)
+
     def test_the_collector_only_reads(self):
         for manager in ("runit", "systemd"):
             script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")

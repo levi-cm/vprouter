@@ -46,6 +46,10 @@ mod kernel;
 mod kernel_base;
 #[cfg(test)]
 pub mod lab;
+/// The privileged `ladder_lab` entry (WP-R), test builds only.
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use attachment::operational::ladder_lab as operational_ladder_lab;
 #[allow(dead_code)]
 mod owned;
 #[allow(dead_code)]

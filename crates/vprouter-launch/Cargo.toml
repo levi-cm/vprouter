@@ -82,3 +82,8 @@ harness = false
 name = "operational_lab"
 path = "src/guard_lifecycle/lab_main.rs"
 harness = false
+
+[[test]]
+name = "ladder_lab"
+path = "src/attachment/operational/ladder_lab_main.rs"
+harness = false

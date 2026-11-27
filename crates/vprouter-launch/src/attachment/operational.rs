@@ -4,6 +4,9 @@
 pub(crate) mod activation;
 pub(crate) mod bootstrap;
 pub(crate) mod custody;
+/// The privileged WP-R `ladder_lab` entry, test builds only.
+#[cfg(test)]
+pub(crate) mod ladder_lab;
 mod producer;
 pub(crate) mod running;
 use super::super::{

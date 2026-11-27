@@ -290,12 +290,19 @@ class Services(unittest.TestCase):
         stage = seconds(docker, 'STAGE')
         stages = number(docker, r'const STAGES: u32 = (\d+);')
         quarantine = seconds('runtime/quarantine.rs', 'BOUND')
-        # Use the Rust regression assertion on WORST_CASE as a cross-check
-        # against the two inspected objects and three lifecycle verbs.
+        # Read the operation counts from the production WORST_CASE expression
+        # and cross-check its declared verb against the actual Docker transport.
+        counts = re.search(r'const WORST_CASE: Duration =\s*Duration::from_millis\('
+                           r'\(INSPECT.as_millis\(\) \* (\d+) \+ VERB.as_millis\(\) \* (\d+)\) as u64\)',
+                           (src / 'runtime/container.rs').read_text())
+        self.assertIsNotNone(counts)
         slack = number('runtime/container.rs', r'const SLACK: Duration = Duration::from_millis\((\d+)\);')
-        worst = number('runtime/container.rs', r'assert_eq!\(WORST_CASE, Duration::from_millis\(([\d_]+)\)')
-        self.assertEqual(worst, 2 * (1000 * seconds('kernel/docker_inspect.rs', 'BUDGET') + slack)
-                         + 3 * (1000 * stage * stages + slack))
+        verb = number('runtime/container.rs', r'const VERB: Duration = Duration::from_secs\((\d+)\)')
+        self.assertEqual(verb, stage * stages)
+        worst = (int(counts[1]) * (1000 * seconds('kernel/docker_inspect.rs', 'BUDGET') + slack)
+                 + int(counts[2]) * (1000 * verb + slack))
+        self.assertEqual(worst, number('runtime/container.rs',
+                                       r'assert_eq!\(WORST_CASE, Duration::from_millis\(([\d_]+)\)'))
         self.assertLess(quarantine + worst / 1000, readiness)
 
         product = 'guard_lifecycle/product.rs'

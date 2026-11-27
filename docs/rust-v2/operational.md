@@ -68,10 +68,10 @@
 | `ObservedData::activation_unaudited` / `claim_activation_audit` (the A5 latch) | `vprouter-network` `guarded/activation.rs:823` / `:829` |
 | `running::stop::{Stop, StopVerb, VERBS}` (the four stop verbs) | `attachment/operational/running/stop.rs:43` / `:53` / `:65` |
 | `StopVerb::bound` / `STOP_VERB_BUDGET` (16 s) / `REAP_BOUND` | `attachment/operational/running/stop.rs:98` / `:111` / `:91` |
-| `running::stop::StopTarget` (`live`, `ask_stop`, `force`) + `impl` for `kernel::Child` | `attachment/operational/running/stop.rs:151` / `:164` |
-| `running::stop::{Reaped, stop_and_reap}` (ask once, watch the pidfd, always reap) | `attachment/operational/running/stop.rs:185` / `:197` |
-| `PendingOperation::stop(StopVerb)` / `OperationalExit::stop(StopVerb)` | `attachment/operational/running/stop.rs:390` / `:401` |
-| `NativeDaemon::{withdraw_localapi, stop_target, target_exited, state_directory}` | `daemon.rs:787` / `:809` / `:652` / `:838` |
+| `running::stop::StopTarget` (`live`, `ask_stop`, `force`) + `impl` for `kernel::Child` | `attachment/operational/running/stop.rs:150` / `:163` |
+| `running::stop::{Reaped, stop_and_reap}` (ask once, watch the pidfd, always reap) | `attachment/operational/running/stop.rs:184` / `:196` |
+| `PendingOperation::stop(StopVerb)` / `OperationalExit::stop(StopVerb)` | `attachment/operational/running/stop.rs:396` / `:407` |
+| `NativeDaemon::{withdraw_localapi, stop_target, target_exited, state_directory}` | `daemon.rs:787` / `:809` / `:652` / `:840` |
 | `daemon::StateDirectory` (`measure`, `kept`, `had_state`) | `daemon.rs:601` / `:611` / `:641` / `:646` |
 | `ladder_lab::run(tun)` (privileged) | `attachment/operational/ladder_lab.rs` |
 

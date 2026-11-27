@@ -64,7 +64,7 @@ There is one fixed reason per seam and no catch-all (`engine.rs:96`).
 | Custody | `activation_pending` | Activation (and Operation before any ladder): no `RetainedCustody`/`ActivatedOwner` |
 | PublicStructure | `provider_unverified` | O1 refuses `LaunchUnavailable` until WP-R lands |
 | Enrollment | `enrollment_required` | O2 `DescriptorPolicy` (parked ladder); an `Enroll` that cannot run; a failed role |
-| Supervision | `supervision_unverified` | a stop stage the O-ladder has no verb for |
+| Supervision | `supervision_unverified` | (driver contract; since W4-D every stop stage except `ContainerStop` has a verb, so no product stop stage yields it) |
 
 **O1 is `provider_unverified`, not `activation_pending`.** By O1, A1–A6 are
 durable and the `ActivationResult` is journalled. What is missing is the
@@ -209,7 +209,8 @@ guard as staging evidence (request P1).
 - **R1 (WP-R, running.rs)**: `PendingOperation::enter_offline()`, and on
   `OperationalExit`/`PendingOperation` `withdraw_localapi()`,
   `stop_monitor()`, `stop_daemon()` (state kept), each with readback.
-  Product use: `Running::stop`.
+  Product use: `Running::stop`. **Closed by W4-D**: `running/stop.rs`, the
+  stop half reaches the container within 44 s ≤ 45 s (see "Stop budget").
 
 ## The product chain (W4-C)
 

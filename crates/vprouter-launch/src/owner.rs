@@ -201,6 +201,42 @@ impl Client {
 #[derive(Clone)]
 pub(super) struct JournalClient(Rc<Client>);
 impl JournalClient {
+    /// FROZEN wave-5 contract (integrator, D11.4/D12): A1 `ActivationIntent`,
+    /// written only by the owner-hosted preparation journal. Mirrors
+    /// `owned::preparation::Server::start_activation_intent`. W5-A owns the
+    /// body (new `JournalRequest` variants served from the owner's
+    /// `BootstrappedOwner`); W5-B calls it from the guard's activation driver.
+    /// Until W5-A lands it refuses with `LaunchUnavailable`.
+    pub(crate) fn start_activation_intent(
+        &self,
+        _namespaces: [super::owned::Identity; 3],
+        _links: [u32; 3],
+    ) -> Result<super::owned::preparation::activation::Intent> {
+        Err(Error::LaunchUnavailable)
+    }
+    /// FROZEN (D12). `Ok(true)` once the intent equal to `expected` is durable.
+    pub(crate) fn poll_activation_intent(
+        &self,
+        _expected: &super::owned::preparation::activation::Intent,
+    ) -> Result<bool> {
+        Err(Error::LaunchUnavailable)
+    }
+    /// FROZEN (D12): A6 `ActivationResult` for the durable intent.
+    pub(crate) fn start_activation_result(
+        &self,
+        _expected: &super::owned::preparation::activation::Intent,
+        _outcome: super::owned::preparation::activation::Outcome,
+    ) -> Result<()> {
+        Err(Error::LaunchUnavailable)
+    }
+    /// FROZEN (D12). `Ok(true)` once the result equal to `outcome` is durable.
+    pub(crate) fn poll_activation_result(
+        &self,
+        _expected: &super::owned::preparation::activation::Intent,
+        _outcome: &super::owned::preparation::activation::Outcome,
+    ) -> Result<bool> {
+        Err(Error::LaunchUnavailable)
+    }
     pub fn begin_terminal(
         &self,
         binding: vprouter_core::health::Binding,

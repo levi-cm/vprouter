@@ -516,8 +516,17 @@ pub mod lab {
             r: Option<&PinRecord>,
             id: &ContainerId,
         ) -> Result<docker_inspect::Report> {
-            self.log.push(format!("inspect_container {}", id.as_str()));
-            self.inner.inspect_container(p, r, id)
+            let report = self.inner.inspect_container(p, r, id);
+            // The child's own verdict, so a refusal is never mistaken for a
+            // transport failure: `running`, `exited` or the typed error.
+            let seen = match &report {
+                Ok(r) if r.facts.running => "running".to_owned(),
+                Ok(_) => "exited".to_owned(),
+                Err(e) => format!("{e:?}"),
+            };
+            self.log
+                .push(format!("inspect_container {} -> {seen}", id.as_str()));
+            report
         }
         fn create(&mut self, create: GatewayCreate) -> Result<ContainerId> {
             self.log.push("create".into());
@@ -615,6 +624,20 @@ pub mod lab {
             .collect()
     }
 
+    /// The post-start inspect child itself completed and gave a verdict: the
+    /// refusal is the product's decision on real facts, not a broken child.
+    fn verdict(docker: &LabDocker, id: &ContainerId) -> std::result::Result<(), String> {
+        let prefix = format!("inspect_container {} -> ", id.as_str());
+        let seen = docker
+            .log
+            .iter()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .ok_or("no post-start inspect")?;
+        require(
+            matches!(seen, "exited" | "running"),
+            &format!("the inspect child itself failed: {seen}"),
+        )
+    }
     /// One staging call; prints its path so a run log shows which branch ran.
     fn attempt(
         what: &str,
@@ -756,6 +779,7 @@ pub mod lab {
                 // `docker-default`, so the reviewed init refuses and exits).
                 // The refusal is typed, recorded, and the container stopped.
                 require(blocked == lifecycle(), "post-create refusal is Lifecycle")?;
+                verdict(docker, &created)?;
                 require(
                     w.last() == Some(&format!("stop {}", created.as_str())),
                     "the started container is stopped",
@@ -841,6 +865,7 @@ pub mod lab {
             }
             Err(blocked) => {
                 require(blocked == lifecycle(), "restart refusal is Lifecycle")?;
+                verdict(docker, &restart)?;
                 require(
                     w.last() == Some(&format!("stop {}", restart.as_str())),
                     "restart failure stops it",

@@ -80,6 +80,7 @@ enum Ev {
     Step(GuardStep),
     Enroll(String),
     Serve,
+    Park,
     Stop(StopStage),
 }
 #[derive(Default)]
@@ -88,6 +89,7 @@ struct Script {
     steps: HashMap<&'static str, VecDeque<Step<Advance>>>,
     enroll: VecDeque<Step<()>>,
     serve: VecDeque<Step<()>>,
+    park: VecDeque<Step<()>>,
     stop: HashMap<&'static str, Step<Stopped>>,
     events: Vec<Ev>,
 }
@@ -133,6 +135,10 @@ impl Driver for Script {
     fn serve(&mut self) -> Step<()> {
         self.events.push(Ev::Serve);
         self.serve.pop_front().unwrap_or(Ok(()))
+    }
+    fn park(&mut self) -> Step<()> {
+        self.events.push(Ev::Park);
+        self.park.pop_front().unwrap_or(Ok(()))
     }
     fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
         self.events.push(Ev::Stop(stage));
@@ -571,42 +577,856 @@ fn product_binds_configuration_to_deployment_and_exit() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Engine: the park hook and Restart.
+
 #[test]
-fn product_refuses_each_unreachable_step_with_its_own_seam() {
-    // An unreadable configuration is a missing dependency, never a failure;
-    // a world-writable one is refused by the same protected reader.
+fn a_parked_step_is_serviced_on_every_tick_and_a_new_seam_is_reported() {
+    let mut script = Script::default().on(
+        GuardStep::Operation,
+        [Err(StepError::Unavailable(Seam::Enrollment))],
+    );
+    script.park.extend([Ok(()); 8]);
+    script
+        .park
+        .push_back(Err(StepError::Unavailable(Seam::Supervision)));
+    let r = run(script, vec![(10., Request::Stop)]);
+    r.result.unwrap();
+    let parks = r.events.iter().filter(|e| **e == Ev::Park).count();
+    let ticks = (10. / TICK.as_secs_f64()) as usize;
+    assert!(parks + 2 >= ticks, "{parks} parks in {ticks} ticks");
+    assert_eq!(
+        r.reports[4..],
+        [
+            running(GuardStep::Operation),
+            blocked(GuardStep::Operation, StatusReason::EnrollmentRequired),
+            blocked(GuardStep::Operation, StatusReason::SupervisionUnverified),
+            running(GuardStep::Stopping),
+        ]
+    );
+    // A failing park service fails the parked step.
+    let mut script = Script::default().on(
+        GuardStep::Operation,
+        [Err(StepError::Unavailable(Seam::Enrollment))],
+    );
+    script
+        .park
+        .push_back(Err(StepError::Failed(Error::NetworkPolicy)));
+    let r = run(script, vec![(10., Request::Stop)]);
+    assert_eq!(r.result, Err(Error::NetworkPolicy));
+    assert_eq!(
+        r.reports.last(),
+        Some(&GuardProgress::Failed {
+            step: GuardStep::Operation
+        })
+    );
+    assert!(!r.events.iter().any(|e| matches!(e, Ev::Stop(_))));
+}
+
+#[test]
+fn restart_runs_the_stop_half_and_exits_ok_without_an_owner_stop() {
+    let script = Script::default().on(
+        GuardStep::Operation,
+        [Ok(Advance::Pending), Ok(Advance::Restart)],
+    );
+    let r = run(script, vec![]);
+    r.result.unwrap();
+    assert_eq!(r.reports.last(), Some(&running(GuardStep::Stopping)));
+    assert!(!r.reports.contains(&running(GuardStep::Serving)));
+    let tail: Vec<_> = r
+        .events
+        .iter()
+        .skip_while(|e| !matches!(e, Ev::Stop(_)))
+        .cloned()
+        .collect();
+    assert_eq!(tail, stops());
+}
+
+// ---------------------------------------------------------------------------
+// Product driver over fake owner, chain, ladder and enrollment.
+
+thread_local! {
+    /// Everything the fakes saw, in order. Each `#[test]` runs on its own
+    /// thread, so this never mixes tests.
+    static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// `Enrolling::poll` results, consumed front first (default: pending).
+    static ENROLL: RefCell<VecDeque<super::super::Result<bool>>> =
+        const { RefCell::new(VecDeque::new()) };
+    /// The descriptor numbers the fake starter received.
+    static STARTED: RefCell<Vec<Started>> = const { RefCell::new(Vec::new()) };
+}
+fn log(entry: impl Into<String>) {
+    LOG.with(|l| l.borrow_mut().push(entry.into()));
+}
+fn logged() -> Vec<String> {
+    LOG.with(|l| l.borrow().clone())
+}
+#[derive(Debug, PartialEq)]
+struct Started {
+    exit: String,
+    retained: bool,
+    data: i32,
+    localapi: i32,
+    image_sha256: String,
+    image_bytes: u64,
+    seconds: f64,
+}
+
+pub(super) fn spec_and_staging() -> (super::super::LaunchSpec, super::super::StagingEvidence) {
+    super::super::tests::fixture()
+}
+/// Configuration bound to the fixture spec (deployment `launchlab`, exit
+/// `one`, the spec's image and state directory).
+pub(super) fn spec_config(key_file: Option<&str>) -> (Vec<u8>, [u8; 32]) {
+    use sha2::Digest;
+    let (spec, _) = spec_and_staging();
+    let mut exit = serde_json::json!({
+        "id": "one", "enabled": true, "state_dir": spec.exit.state_dir,
+        "mode": {"kind": "direct"}
+    });
+    if let Some(path) = key_file {
+        exit["enrollment_key_file"] = path.into();
+    }
+    let config = serde_json::json!({
+        "schema_version": 2, "deployment_id": "launchlab", "site": "debdev",
+        "gateway_image": spec.image_ref, "exits": [exit],
+        "dependency_adapters": [], "client_policies": []
+    });
+    let digest: [u8; 32] =
+        sha2::Sha256::digest(b"vprouter-v2-deployment-owner-v1:launchlab").into();
+    (serde_json::to_vec(&config).unwrap(), digest)
+}
+
+struct FakeOwner {
+    spec: super::super::Result<super::super::LaunchSpec>,
+    binds: super::super::Result<()>,
+    staging: fn() -> super::super::Result<super::super::StagingEvidence>,
+}
+impl Default for FakeOwner {
+    fn default() -> Self {
+        Self {
+            spec: Ok(spec_and_staging().0),
+            binds: Ok(()),
+            staging: || Ok(spec_and_staging().1),
+        }
+    }
+}
+impl product::Owner for FakeOwner {
+    fn launch_spec(&self) -> super::super::Result<super::super::LaunchSpec> {
+        self.spec.clone()
+    }
+    fn binds(&self, _: &super::super::LaunchSpec) -> super::super::Result<()> {
+        self.binds
+    }
+    fn staging(
+        &self,
+        _: &super::super::LaunchSpec,
+    ) -> super::super::Result<super::super::StagingEvidence> {
+        (self.staging)()
+    }
+    fn authority(
+        &self,
+        _: &super::super::LaunchSpec,
+    ) -> super::super::Result<super::super::audit::AuditAuthority> {
+        log("authority");
+        Ok(super::super::audit::AuditAuthority::Local)
+    }
+}
+
+/// A ladder that parks at O2 (`DescriptorPolicy`) when `parks`, otherwise
+/// reaches `OperationalExit`; `held` names the stop stages it created.
+struct FakeLadder {
+    polls: VecDeque<super::super::Result<bool>>,
+    at: OperationStep,
+    parked: bool,
+    localapi: OwnedFd,
+    data: OwnedFd,
+    held: Vec<StopStage>,
+}
+impl FakeLadder {
+    fn parks() -> Self {
+        let mut ladder = Self::serves();
+        ladder.polls = VecDeque::from([Ok(false), Err(Error::DescriptorPolicy)]);
+        ladder
+    }
+    fn serves() -> Self {
+        Self {
+            polls: VecDeque::new(),
+            at: OperationStep::Prepare,
+            parked: false,
+            localapi: key(),
+            data: key(),
+            held: vec![StopStage::ScopesOffline, StopStage::MonitorStop],
+        }
+    }
+}
+impl Drop for FakeLadder {
+    fn drop(&mut self) {
+        log("ladder dropped");
+    }
+}
+impl product::Ladder for FakeLadder {
+    fn poll(&mut self) -> super::super::Result<bool> {
+        log("poll");
+        if self.parked {
+            return Err(Error::DescriptorPolicy);
+        }
+        match self.polls.pop_front().unwrap_or(Ok(true)) {
+            Err(Error::DescriptorPolicy) => {
+                self.at = OperationStep::Executors;
+                self.parked = true;
+                Err(Error::DescriptorPolicy)
+            }
+            Ok(true) => {
+                self.at = OperationStep::Serve;
+                Ok(true)
+            }
+            // A pending poll advanced the ladder: O1 done, O2 runs next.
+            Ok(false) => {
+                self.at = OperationStep::Executors;
+                Ok(false)
+            }
+            other => {
+                if let Err(Error::LaunchUnavailable) = other {
+                    self.at = OperationStep::Prepare;
+                }
+                other
+            }
+        }
+    }
+    fn at(&self) -> super::super::Result<OperationStep> {
+        Ok(self.at)
+    }
+    fn unenrolled(
+        &self,
+    ) -> Option<super::super::attachment::operational::running::UnenrolledDaemon<'_>> {
+        use std::os::fd::AsFd;
+        self.parked.then(
+            || super::super::attachment::operational::running::UnenrolledDaemon {
+                localapi: self.localapi.as_fd(),
+                data: self.data.as_fd(),
+            },
+        )
+    }
+    fn service_parked(&mut self) -> super::super::Result<()> {
+        assert!(self.parked, "serviced only while parked");
+        log("service");
+        Ok(())
+    }
+    fn binding(&self) -> &vprouter_core::health::Binding {
+        static BINDING: std::sync::OnceLock<vprouter_core::health::Binding> =
+            std::sync::OnceLock::new();
+        BINDING.get_or_init(|| {
+            let (spec, _) = spec_and_staging();
+            vprouter_core::health::Binding {
+                deployment_id: spec.allocation.deployment_id.clone(),
+                exit_id: spec.exit.exit_id.clone(),
+                mode: spec.exit.mode,
+                generation: spec.generation,
+                display_name: "test-exit".into(),
+                expected_server: None,
+                node_id: "n".repeat(8),
+                config_fingerprint: "a".repeat(64),
+                boot_id: "01234567-1234-1234-1234-0123456789ab".into(),
+            }
+        })
+    }
+    fn serve(&mut self) -> super::super::Result<()> {
+        log("serve");
+        Ok(())
+    }
+    fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
+        log(format!("ladder stop {stage:?}"));
+        Ok(if self.held.contains(&stage) {
+            Stopped::Done
+        } else {
+            Stopped::Absent
+        })
+    }
+}
+
+struct FakeChain {
+    ladder: Option<FakeLadder>,
+    bootstrap: Step<Advance>,
+    activation: Step<Advance>,
+    image: bool,
+}
+impl FakeChain {
+    fn with(ladder: FakeLadder) -> Self {
+        Self {
+            ladder: Some(ladder),
+            bootstrap: Ok(Advance::Done),
+            activation: Ok(Advance::Done),
+            image: true,
+        }
+    }
+}
+impl<'g> product::Chain<'g> for FakeChain {
+    fn bootstrap(
+        &mut self,
+        _: &'g super::super::LaunchSpec,
+        _: &super::super::StagingEvidence,
+    ) -> Step<Advance> {
+        self.bootstrap
+    }
+    fn activation(&mut self) -> Step<Advance> {
+        self.activation
+    }
+    fn operation(
+        &mut self,
+        _: &'g super::super::LaunchSpec,
+        _: &'g super::super::programs::ReviewedBundle,
+        _: super::super::audit::AuditAuthority,
+    ) -> Step<Box<dyn product::Ladder + 'g>> {
+        log("operation");
+        Ok(Box::new(
+            self.ladder
+                .take()
+                .ok_or(StepError::Failed(Error::Interrupted))?,
+        ))
+    }
+    fn enroll_image(
+        &self,
+        _: &super::super::programs::ReviewedBundle,
+    ) -> super::super::Result<product::EnrollImage> {
+        if !self.image {
+            return Err(Error::ExecutableMismatch);
+        }
+        Ok(product::EnrollImage {
+            fd: Box::new(key()),
+            sha256: "e".repeat(64),
+            bytes: 4096,
+        })
+    }
+    fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
+        log(format!("chain stop {stage:?}"));
+        Ok(Stopped::Absent)
+    }
+}
+
+struct FakeEnrolling;
+impl product::Enrolling for FakeEnrolling {
+    fn poll(&mut self) -> super::super::Result<bool> {
+        log("enroll poll");
+        ENROLL.with(|e| e.borrow_mut().pop_front().unwrap_or(Ok(false)))
+    }
+}
+impl Drop for FakeEnrolling {
+    fn drop(&mut self) {
+        log("enrollment dropped");
+    }
+}
+fn fake_start<'g>(
+    key: OwnedFd,
+    exit: &str,
+    context: super::super::enrollment::initial::EnrollmentContext<'g, '_>,
+) -> super::super::Result<Box<dyn product::Enrolling + 'g>> {
+    use super::super::enrollment::initial::{KeyCustody, Placement};
+    use std::os::fd::AsRawFd;
+    drop(key);
+    let Placement::DataNamespace(data) = context.placement else {
+        panic!("the product enrolls only inside the DATA namespace");
+    };
+    STARTED.with(|s| {
+        s.borrow_mut().push(Started {
+            exit: exit.into(),
+            retained: matches!(context.custody, KeyCustody::Retained),
+            data: data.as_raw_fd(),
+            localapi: context.localapi.as_raw_fd(),
+            image_sha256: context.image_sha256.into(),
+            image_bytes: context.image_bytes,
+            seconds: context.seconds,
+        })
+    });
+    log("enrollment started");
+    Ok(Box::new(FakeEnrolling))
+}
+fn fake_docker_stop(_: &vprouter_linux::docker::lifecycle::ContainerId) -> Step<()> {
+    log("container stopped");
+    Ok(())
+}
+fn product<'g>(
+    owner: &'g FakeOwner,
+    loaded: &'g product::Loaded,
+    chain: FakeChain,
+    key_file: Option<&str>,
+) -> product::Product<'g> {
+    let (bytes, deployment) = spec_config(key_file);
+    product::Product::with(
+        owner,
+        loaded,
+        deployment,
+        "one",
+        "/nonexistent/vprouter-v2-test/config.json".into(),
+        Box::new(chain),
+        fake_start,
+    )
+    .configured(bytes)
+    .stopping_with(fake_docker_stop)
+}
+fn drive(driver: &mut dyn Driver, requests: Vec<(f64, Request)>) -> Run {
+    let clock = std::rc::Rc::new(FakeClock::default());
+    clock.now.set(1000.);
+    let link = Link {
+        requests: RefCell::new(
+            requests
+                .into_iter()
+                .map(|(at, r)| (1000. + at, r))
+                .collect(),
+        ),
+        clock: Some(clock.clone()),
+        ..Link::default()
+    };
+    let result = Engine::new(&link, &*clock, &*clock).run(driver);
+    Run {
+        result,
+        reports: link.reports.take(),
+        events: Vec::new(),
+        beats: clock.beats.take(),
+        end: clock.now.get(),
+    }
+}
+fn assert_heartbeat(r: &Run) {
+    let limit = HEARTBEAT_INTERVAL.as_secs_f64() + TICK.as_secs_f64() + 1e-9;
+    assert_eq!(r.beats.first(), Some(&1000.));
+    for pair in r.beats.windows(2) {
+        assert!(pair[1] - pair[0] <= limit, "gap {}", pair[1] - pair[0]);
+    }
+}
+fn failed<T>(error: Error) -> Step<T> {
+    Err(StepError::Failed(error))
+}
+fn unavailable<T>(seam: Seam) -> Step<T> {
+    Err(StepError::Unavailable(seam))
+}
+
+#[test]
+fn product_container_binds_the_owner_staged_spec_or_names_what_is_missing() {
+    let loaded = product::Loaded::default();
+    let un = FakeOwner {
+        spec: Err(Error::LaunchUnavailable),
+        ..FakeOwner::default()
+    };
+    let mut p = product(&un, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    assert_eq!(
+        p.step(GuardStep::Container),
+        unavailable(Seam::OwnerCustody)
+    );
+    for (owner, error) in [
+        (
+            FakeOwner {
+                spec: Err(Error::InvalidSpec),
+                ..FakeOwner::default()
+            },
+            Error::InvalidSpec,
+        ),
+        (
+            FakeOwner {
+                binds: Err(Error::AllocationMismatch),
+                ..FakeOwner::default()
+            },
+            Error::AllocationMismatch,
+        ),
+    ] {
+        let loaded = product::Loaded::default();
+        let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+        assert_eq!(p.step(GuardStep::Container), failed(error));
+        assert!(!p.holds_container());
+    }
+    // Without the test bytes the protected reader refuses: a missing
+    // dependency, never a failure.
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let (_, deployment) = spec_config(None);
     for path in ["/nonexistent/vprouter-v2-test/config.json", "/tmp"] {
-        let mut p = product::Product::lab([0; 32], "a", path.into(), None);
+        let mut p = product::Product::with(
+            &owner,
+            &loaded,
+            deployment,
+            "one",
+            path.into(),
+            Box::new(FakeChain::with(FakeLadder::serves())),
+            fake_start,
+        );
         assert_eq!(
             p.step(GuardStep::Container),
-            Err(StepError::Unavailable(Seam::Configuration)),
-            "{path}"
+            unavailable(Seam::Configuration)
         );
     }
-    let mut p = product::Product::new([0; 32], "a");
-    let un = |s| Err(StepError::Unavailable(s));
-    // The real CONFIG may or may not exist on the build host; whichever
-    // refusal it gives, the step never reaches Docker and never succeeds.
-    match p.step(GuardStep::Container) {
-        Err(StepError::Unavailable(Seam::Configuration | Seam::ImageVerification))
-        | Err(StepError::Failed(_)) => {}
-        other => panic!("{other:?}"),
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    assert_eq!(p.step(GuardStep::Container), Ok(Advance::Done));
+    assert!(p.holds_container(), "the spec-named container is held");
+}
+
+#[test]
+fn product_spec_binding_refuses_every_mismatch() {
+    let (spec, _) = spec_and_staging();
+    let facts = product::ExitFacts {
+        exit_id: "one".into(),
+        gateway_image: spec.image_ref.clone(),
+        state_dir: spec.exit.state_dir.clone(),
+        enrollment_key_file: None,
+    };
+    let id = product::bind_spec(&spec, "one", &facts).unwrap();
+    assert_eq!(id.as_str(), spec.container_id);
+    assert_eq!(
+        product::bind_spec(&spec, "two", &facts),
+        failed(Error::OwnershipMismatch)
+    );
+    let mut other = facts.clone();
+    other.gateway_image = format!("tailscale/tailscale@sha256:{}", "f".repeat(64));
+    assert_eq!(
+        product::bind_spec(&spec, "one", &other),
+        failed(Error::ImageMismatch)
+    );
+    let mut other = facts.clone();
+    other.state_dir = "/var/lib/launchlab/elsewhere".into();
+    assert_eq!(
+        product::bind_spec(&spec, "one", &other),
+        failed(Error::AllocationMismatch)
+    );
+    let mut bad = spec.clone();
+    bad.generation += 1;
+    assert_eq!(
+        product::bind_spec(&bad, "one", &facts),
+        failed(Error::AllocationMismatch)
+    );
+}
+
+#[test]
+fn product_staging_and_custody_steps_block_on_their_own_seams() {
+    // Staging: no owner accessor, or evidence for another product.
+    let owner = FakeOwner {
+        staging: || Err(Error::LaunchUnavailable),
+        ..FakeOwner::default()
+    };
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    p.step(GuardStep::Container).unwrap();
+    assert_eq!(p.step(GuardStep::Staging), unavailable(Seam::OwnerCustody));
+    let owner = FakeOwner {
+        staging: || {
+            let (_, mut staging) = spec_and_staging();
+            staging.artifact_sha256 = "f".repeat(64);
+            Ok(staging)
+        },
+        ..FakeOwner::default()
+    };
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    p.step(GuardStep::Container).unwrap();
+    assert!(matches!(
+        p.step(GuardStep::Staging),
+        Err(StepError::Failed(_))
+    ));
+
+    // The product chain: Bootstrap and Activation are blocked on owner
+    // accessors, and its stop half holds nothing.
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let (bytes, deployment) = spec_config(None);
+    let mut p = product::Product::new(&owner, &loaded, deployment, "one")
+        .configured(bytes)
+        .stopping_with(fake_docker_stop);
+    assert_eq!(p.step(GuardStep::Container), Ok(Advance::Done));
+    assert_eq!(p.step(GuardStep::Staging), Ok(Advance::Done));
+    assert_eq!(
+        p.step(GuardStep::Bootstrap),
+        unavailable(Seam::OwnerCustody)
+    );
+    assert_eq!(p.step(GuardStep::Activation), unavailable(Seam::Custody));
+    assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Custody));
+    assert_eq!(logged(), ["authority"], "authority asked before the ladder");
+    for stage in STOP_ORDER {
+        let expected = if stage == StopStage::ContainerStop {
+            Stopped::Done
+        } else {
+            Stopped::Absent
+        };
+        assert_eq!(p.stop(stage), Ok(expected), "{stage:?}");
     }
-    assert_eq!(p.step(GuardStep::Staging), un(Seam::OwnerCustody));
-    assert_eq!(p.step(GuardStep::Bootstrap), un(Seam::OwnerCustody));
-    assert_eq!(p.step(GuardStep::Activation), un(Seam::Custody));
-    assert_eq!(p.step(GuardStep::Operation), un(Seam::Enrollment));
+    assert_eq!(p.stop(StopStage::ContainerStop), Ok(Stopped::Absent));
+
+    // The chain's own refusals pass through unchanged.
+    let mut chain = FakeChain::with(FakeLadder::serves());
+    chain.bootstrap = unavailable(Seam::HostAdmission);
+    chain.activation = unavailable(Seam::Custody);
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, chain, None);
+    p.step(GuardStep::Container).unwrap();
+    p.step(GuardStep::Staging).unwrap();
     assert_eq!(
-        p.enroll("b", key()),
-        Err(StepError::Failed(Error::OwnershipMismatch))
+        p.step(GuardStep::Bootstrap),
+        unavailable(Seam::HostAdmission)
     );
+    assert_eq!(p.step(GuardStep::Activation), unavailable(Seam::Custody));
+}
+
+#[test]
+fn product_maps_the_ladder_refusals_and_retains_the_ladder() {
+    let owner = FakeOwner::default();
+    // O1: PublicStructure is unlanded.
+    let mut ladder = FakeLadder::serves();
+    ladder.polls = VecDeque::from([Err(Error::LaunchUnavailable)]);
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(ladder), None);
+    p.step(GuardStep::Container).unwrap();
     assert_eq!(
-        p.enroll("a", key()),
-        Err(StepError::Unavailable(Seam::Enrollment))
+        p.step(GuardStep::Operation),
+        unavailable(Seam::PublicStructure)
     );
+    // Any other ladder error is a failure.
+    let mut ladder = FakeLadder::serves();
+    ladder.polls = VecDeque::from([Err(Error::NetworkPolicy)]);
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(ladder), None);
+    p.step(GuardStep::Container).unwrap();
+    assert_eq!(p.step(GuardStep::Operation), failed(Error::NetworkPolicy));
+    // O2 parks: blocked on enrollment, the ladder kept and serviced.
+    LOG.with(|l| l.borrow_mut().clear());
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::parks()), None);
+    p.step(GuardStep::Container).unwrap();
+    assert_eq!(p.step(GuardStep::Operation), Ok(Advance::Pending));
+    assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Enrollment));
+    assert_eq!(p.park(), Ok(()));
+    assert_eq!(p.park(), Ok(()));
+    let log = logged();
+    assert_eq!(log.iter().filter(|e| *e == "operation").count(), 1);
+    assert_eq!(log.iter().filter(|e| *e == "service").count(), 2);
+    assert!(!log.contains(&"ladder dropped".to_owned()));
+}
+
+#[test]
+fn product_services_a_parked_ladder_every_tick_and_never_drops_it() {
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::parks()), None);
+    let r = drive(&mut p, vec![(30., Request::Stop)]);
+    r.result.unwrap();
+    assert_eq!(
+        r.reports[4..],
+        [
+            running(GuardStep::Operation),
+            blocked(GuardStep::Operation, StatusReason::EnrollmentRequired),
+            running(GuardStep::Stopping),
+        ]
+    );
+    drop(p);
+    let log = logged();
+    let services = log.iter().filter(|e| *e == "service").count();
+    let ticks = (30. / TICK.as_secs_f64()) as usize;
+    assert!(
+        services + 3 >= ticks,
+        "{services} services in {ticks} ticks"
+    );
+    // Built once, kept through the park and the whole stop half.
+    assert_eq!(log.iter().filter(|e| *e == "operation").count(), 1);
+    let dropped = log.iter().position(|e| e == "ladder dropped").unwrap();
+    assert_eq!(dropped, log.len() - 1, "dropped only with the driver");
+    assert_heartbeat(&r);
+}
+
+#[test]
+fn product_enrolls_while_parked_then_stops_and_exits_ok() {
+    ENROLL.with(|e| e.borrow_mut().extend([Ok(false), Ok(false), Ok(true)]));
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let ladder = FakeLadder::parks();
+    let (data, localapi) = {
+        use std::os::fd::AsRawFd;
+        (ladder.data.as_raw_fd(), ladder.localapi.as_raw_fd())
+    };
+    let mut p = product(&owner, &loaded, FakeChain::with(ladder), None);
+    // No Stop request: the durable enrollment alone ends the lifecycle.
+    let r = drive(&mut p, vec![(5., Request::Enroll("one"))]);
+    r.result.unwrap();
+    assert_eq!(
+        r.reports[4..],
+        [
+            running(GuardStep::Operation),
+            blocked(GuardStep::Operation, StatusReason::EnrollmentRequired),
+            running(GuardStep::Operation),
+            running(GuardStep::Stopping),
+        ]
+    );
+    let started = STARTED.with(|s| s.take());
+    assert_eq!(
+        started,
+        [Started {
+            exit: "one".into(),
+            retained: true,
+            data,
+            localapi,
+            image_sha256: "e".repeat(64),
+            image_bytes: 4096,
+            seconds: product::ENROLL_WINDOW,
+        }]
+    );
+    let log = logged();
+    let begin = log.iter().position(|e| e == "enrollment started").unwrap();
+    // Each enrollment poll is preceded by a service of the parked ladder.
+    let turns: Vec<_> = log[begin + 1..]
+        .iter()
+        .take_while(|e| !e.contains("stop"))
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            "service",
+            "enroll poll",
+            "service",
+            "enroll poll",
+            "service",
+            "enroll poll",
+            "enrollment dropped"
+        ]
+    );
+    // The stop half, over what exists: the ladder's stages, then the
+    // spec-named container.
+    let stops: Vec<_> = log
+        .iter()
+        .filter(|e| e.contains("stop"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            "ladder stop LocalApiWithdraw",
+            "ladder stop ScopesOffline",
+            "ladder stop MonitorStop",
+            "ladder stop DaemonStop",
+            "container stopped",
+        ]
+    );
+    assert_heartbeat(&r);
+}
+
+#[test]
+fn product_refuses_enroll_unless_parked() {
+    let owner = FakeOwner::default();
+    // Before any ladder: no LocalAPI to enroll through.
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    p.step(GuardStep::Container).unwrap();
+    assert_eq!(p.enroll("one", key()), unavailable(Seam::Enrollment));
+    assert_eq!(p.enroll("two", key()), failed(Error::OwnershipMismatch));
+    // Serving: the exit already runs under an identity.
+    assert_eq!(p.step(GuardStep::Operation), Ok(Advance::Done));
+    assert_eq!(p.enroll("one", key()), failed(Error::OwnershipMismatch));
+    // A ladder pending before its park.
+    let mut ladder = FakeLadder::serves();
+    ladder.polls = VecDeque::from([Ok(false)]);
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(ladder), None);
+    p.step(GuardStep::Container).unwrap();
+    assert_eq!(p.step(GuardStep::Operation), Ok(Advance::Pending));
+    assert_eq!(p.enroll("one", key()), unavailable(Seam::Enrollment));
+    // Parked but no reviewed enrollment image: still unenrolled.
+    let mut chain = FakeChain::with(FakeLadder::parks());
+    chain.image = false;
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, chain, None);
+    p.step(GuardStep::Container).unwrap();
+    p.step(GuardStep::Operation).unwrap();
+    assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Enrollment));
+    assert_eq!(p.enroll("one", key()), unavailable(Seam::Enrollment));
+    // A second enrollment while one is in flight.
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::parks()), None);
+    p.step(GuardStep::Container).unwrap();
+    p.step(GuardStep::Operation).unwrap();
+    p.step(GuardStep::Operation).unwrap_err();
+    assert_eq!(p.enroll("one", key()), Ok(()));
+    assert_eq!(p.enroll("one", key()), failed(Error::LockBusy));
+    assert_eq!(STARTED.with(|s| s.borrow().len()), 1);
+}
+
+#[test]
+fn a_failed_enrollment_reparks_on_enrollment_with_the_ladder_kept() {
+    ENROLL.with(|e| e.borrow_mut().push_back(Err(Error::ChildFailed)));
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::parks()), None);
+    p.step(GuardStep::Container).unwrap();
+    p.step(GuardStep::Operation).unwrap();
+    p.step(GuardStep::Operation).unwrap_err();
+    p.enroll("one", key()).unwrap();
+    assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Enrollment));
+    // Parked again, still the same ladder, and a new Enroll may start.
+    assert_eq!(p.park(), Ok(()));
+    assert_eq!(p.enroll("one", key()), Ok(()));
+    let log = logged();
+    assert!(!log.contains(&"ladder dropped".to_owned()));
+    assert_eq!(log.iter().filter(|e| *e == "operation").count(), 1);
+}
+
+#[test]
+fn a_configured_key_file_is_opened_only_through_the_protected_reader() {
+    // An unsafe or missing configured key is refused before any role starts.
+    let owner = FakeOwner::default();
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::parks()), None);
+    p.step(GuardStep::Container).unwrap();
+    p.configure_key_file("/nonexistent/vprouter-v2-test/enroll.key".into());
+    p.step(GuardStep::Operation).unwrap();
+    assert!(matches!(
+        p.step(GuardStep::Operation),
+        Err(StepError::Failed(_))
+    ));
+    assert!(STARTED.with(|s| s.borrow().is_empty()));
+}
+
+#[test]
+fn product_stop_reports_absent_for_what_this_lifecycle_never_created() {
+    let owner = FakeOwner::default();
+    // Nothing yet: every stage is absent, the chain is asked, Docker is not.
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
     for stage in STOP_ORDER {
         assert_eq!(p.stop(stage), Ok(Stopped::Absent), "{stage:?}");
     }
+    assert!(!logged().contains(&"container stopped".to_owned()));
+    // Serving: the ladder answers for what it created.
+    let loaded = product::Loaded::default();
+    let mut p = product(&owner, &loaded, FakeChain::with(FakeLadder::serves()), None);
+    let r = drive(&mut p, vec![(12., Request::Stop)]);
+    r.result.unwrap();
+    assert!(r.reports.contains(&running(GuardStep::Serving)));
+    let log = logged();
+    let serves = log.iter().filter(|e| *e == "serve").count();
+    assert!((2..=4).contains(&serves), "{serves} serves in 12 s");
+    let tail: Vec<_> = log
+        .iter()
+        .skip_while(|e| !e.contains("ladder stop"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "ladder stop LocalApiWithdraw",
+            "ladder stop ScopesOffline",
+            "ladder stop MonitorStop",
+            "ladder stop DaemonStop",
+            "container stopped",
+        ]
+    );
+    assert_heartbeat(&r);
+}
+
+#[test]
+fn the_shipped_bundle_has_no_reviewed_enrollment_image() {
+    use product::Chain;
+    let bundle = super::super::programs::ReviewedBundle::current().unwrap();
+    // Refused from the reviewed bundle itself, before any root is needed.
+    assert_eq!(
+        product::reviewed_enroll_image(&bundle, None).err(),
+        Some(Error::ExecutableMismatch)
+    );
+    assert_eq!(
+        product::OwnerChain.enroll_image(&bundle).err(),
+        Some(Error::ExecutableMismatch)
+    );
 }
 
 #[test]

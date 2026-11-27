@@ -470,6 +470,13 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
     if vprouter_core::status_document::deployment_digest(&config.deployment_id) != argv.deployment {
         return Err(Error::OwnershipMismatch);
     }
+    // The core schema also accepts a bare `sha256:<hex>` image id (migration
+    // reads it); the owner pulls nothing and pins by repository digest only
+    // (`<name>@sha256:<hex>`, the predicate `container::Plan::new` uses), so
+    // a bare id is refused here, before any host write (W4-A).
+    if !super::super::spec::image_ref(&config.gateway_image) {
+        return Err(Error::InvalidSpec);
+    }
     // Generation 0 is invalid by construction. The per-exit names do not
     // depend on the generation; the committed one is read from the store at
     // start step 5 (`ProductStart::allocation`).
@@ -949,10 +956,14 @@ const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
 /// container itself, bounded by the verb's own budget. Without a staged spec
 /// there is no container identity to act on, so the step stays typed.
 fn owner_container_stop(digest: &str, exit: &str) -> stop::StepStatus {
-    let Ok(spec) = staging::load(digest, exit) else {
-        return stop::StepStatus::NotTested(Seam::Container);
+    // The staged container, else one created at step 6b but never staged
+    // (W4-A): a crash between create and stage still names its container.
+    let target = match staging::stop_target(digest, exit) {
+        Ok(Some(target)) => target,
+        Ok(None) => return stop::StepStatus::NotTested(Seam::Container),
+        Err(_) => return stop::StepStatus::Failed,
     };
-    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&spec.container_id) else {
+    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&target) else {
         return stop::StepStatus::Failed;
     };
     let request = super::super::kernel::docker_lifecycle::Request::Stop(id, OWNER_STOP_GRACE);
@@ -1634,6 +1645,17 @@ mod tests {
             Err(Error::OwnershipMismatch)
         ));
         assert!(deployment(&bad, b"{}").is_err());
+        // W4-A: core accepts a bare image id; the owner refuses it at load.
+        let mut bare = status::tests::config();
+        bare.gateway_image = format!("sha256:{}", "a".repeat(64));
+        let bytes = serde_json::to_vec(&bare).unwrap();
+        assert!(vprouter_core::config::Configuration::parse(&bytes).is_ok());
+        let argv = Argv {
+            command: super::super::argv::Command::Run,
+            manager: ManagerKind::Systemd,
+            deployment: vprouter_core::status_document::deployment_digest(&bare.deployment_id),
+        };
+        assert!(matches!(deployment(&argv, &bytes), Err(Error::InvalidSpec)));
     }
 
     #[test]

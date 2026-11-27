@@ -95,3 +95,8 @@ harness = false
 name = "ladder_lab"
 path = "src/attachment/operational/ladder_lab_main.rs"
 harness = false
+
+[[test]]
+name = "fault_matrix_lab"
+path = "src/runtime/fault_matrix_main.rs"
+harness = false

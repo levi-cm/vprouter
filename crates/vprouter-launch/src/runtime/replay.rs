@@ -707,3 +707,7 @@ mod tests {
         assert_eq!(read_journal(Path::new("/tmp")), Err(Blocked::Ambiguous));
     }
 }
+
+#[cfg(test)]
+#[path = "fault_matrix.rs"]
+pub(crate) mod fault_matrix;

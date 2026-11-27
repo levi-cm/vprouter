@@ -661,7 +661,7 @@ fn guard_product_reads_are_secret_free() {
         receivers.push(&head[start..]);
     }
     assert_eq!(
-        receivers, ["host"; 7],
+        receivers, ["host"; 9],
         "non-host tainting read in guarded.rs"
     );
     for (name, text) in [

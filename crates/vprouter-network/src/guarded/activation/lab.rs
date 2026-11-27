@@ -10,12 +10,10 @@
 //! read only through `ObservedData` and `pristine()` is asserted throughout.
 use super::*;
 use std::{
-    cell::RefCell,
     fs::File,
     io::Write,
     os::fd::AsFd,
     process::{Child, Command, Stdio},
-    rc::Rc,
     time::Duration,
 };
 use vprouter_netfilter::{Actuator, Endpoint, Policy, Scope};
@@ -386,25 +384,14 @@ fn chain(tun: Option<TunHook<'_>>) -> Lab<(ActivationEvidence, Vec<LadderPair>)>
         .ok_or("data")?
         .new_token(&wg_name, "wireguard", deadline())
         .map_err(fail("wg token"))?;
-    let mut model = HostModel::new(
-        record.deployment_id.clone(),
-        record.generation,
-        host.namespace,
-        baseline,
+    // W4-C: the public constructor a guard uses when it did not create the
+    // HOST link - two exact native reads of baseline + this one member.
+    let authority = HostAuthority::admit_member(&mut host, &record, baseline, &pair.host)
+        .map_err(fail("admit_member"))?;
+    case(
+        "admit_member",
+        "HostAuthority::admit_member: two exact reads of declared baseline + HOST veth member",
     );
-    model.members.insert(
-        plan.ownership_alias().into(),
-        Snapshot {
-            links: vec![pair.host.link.clone()],
-            ..Snapshot::default()
-        },
-    );
-    let authority = HostAuthority {
-        model: Rc::new(RefCell::new(model)),
-        allowed: Rc::new(record.exits.clone()),
-        record: Rc::new(record.clone()),
-        creator: std::process::id(),
-    };
     case(
         "chain_down",
         "veth pair + synthetic WG moved TRANSPORT->DATA, all DOWN",
@@ -728,6 +715,45 @@ fn chain(tun: Option<TunHook<'_>>) -> Lab<(ActivationEvidence, Vec<LadderPair>)>
                 "a6_bootstrap",
                 "bootstrap permits installed and read back in all scopes",
             );
+            // W4-C: the Enforcement source a guard uses when it did not
+            // install the stage. Fresh actuators, opened in each namespace,
+            // adopt Bootstrap from the exact kernel state A6 left (HOST also
+            // adopts its two cooperation rules) and read it back.
+            let fresh = |stage| {
+                Enforcement::adopt(
+                    actuator(hh, policy(Scope::Host)?)?,
+                    actuator(th, policy(Scope::Transport)?)?,
+                    actuator(dh, policy(Scope::Data)?)?,
+                    stage,
+                )
+                .map_err(|e| format!("{e:?}"))
+            };
+            let mut adopted =
+                fresh(vprouter_netfilter::Stage::Bootstrap).map_err(|e| format!("adopt: {e}"))?;
+            adopted
+                .verify(
+                    plan.ownership_alias(),
+                    plan.endpoint(),
+                    h,
+                    t,
+                    d,
+                    vprouter_netfilter::Stage::Bootstrap,
+                )
+                .map_err(fail("adopted verify"))?;
+            drop(adopted);
+            case(
+                "adopt_bootstrap",
+                "fresh actuators adopted Bootstrap + cooperation and read it back",
+            );
+            // A Bootstrap kernel is never adopted as Offline. The refusal
+            // drives every scope back to full quarantine, so it runs last.
+            match fresh(vprouter_netfilter::Stage::Offline) {
+                Ok(_) => return Err("adopted Offline over a Bootstrap kernel".into()),
+                Err(e) => case(
+                    "adopt_offline_refused",
+                    &format!("Offline adoption over Bootstrap refused: {e}"),
+                ),
+            }
         }
         Err(e) => {
             println!("{{\"case\":\"a6_bootstrap\",\"result\":\"refused\",\"detail\":\"{e:?}\"}}")

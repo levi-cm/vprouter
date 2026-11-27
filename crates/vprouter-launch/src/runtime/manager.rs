@@ -28,8 +28,12 @@
 //! Once step 7 produced a guard ([`super::guard::Slot`]), every tick services
 //! it, folds its `GuardProgress` into the published condition
 //! ([`status::guard_condition`]), gates the watchdog feed on it, forwards
-//! `control.sock` enrollments to it unread, and a guard `Failed` report or
-//! death takes the P55 §2.4 guard-death path (FAILED, stop, exit 1).
+//! `control.sock` enrollments to it unread. A terminal guard is classified
+//! by [`guard::classify`] (integrator decision D3): exit 0 without an owner
+//! stop starts a new lifecycle at once; a failed report, nonzero exit,
+//! signal or lost heartbeat takes the guard-death path (executors proven,
+//! new lifecycle after backoff). Unproven executors stop the owner, exit 1.
+//! A lifecycle is never resumed.
 use super::super::supervision::{
     Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain, RunitPaths, runit,
 };
@@ -45,8 +49,10 @@ use super::status::{self, Blocked, Clock, Condition, Identity};
 use super::stop;
 use super::watchdog::{Cadence, Feed, Guard, Timing};
 use super::{Seam, Unavailable};
+use super::{quarantine, replay, staging};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
+use vprouter_core::allocation::AllocationRecord;
 use vprouter_core::status_document::{ExitStatus, ManagerName, StatusDocument, StatusReason};
 
 /// Operator public configuration (schema 2). Profiles are never opened.
@@ -83,14 +89,19 @@ impl Readiness {
 // ---------------------------------------------------------------------------
 // Pure start order (steps 5-9).
 
-/// What a start step reports.
+/// What a start step reports. A refusal is the typed `Blocked` reason the
+/// owner publishes: a seam that has no product producer, an ambiguous
+/// resource, or an image pin mismatch.
 pub(crate) trait Start {
     /// Step 5. Only called after admission said `Admitted`.
-    fn quarantine(&mut self) -> std::result::Result<(), Unavailable>;
+    fn quarantine(&mut self) -> std::result::Result<(), Blocked>;
     /// Step 6: replay + gather reconciliation inputs.
-    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable>;
-    /// Step 7.
-    fn executors(&mut self) -> std::result::Result<(), Unavailable>;
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked>;
+    /// Step 6b (D1): owner-side container create-or-start and staging, for a
+    /// reconcile outcome that proceeds.
+    fn container(&mut self, outcome: Outcome) -> std::result::Result<(), Blocked>;
+    /// Step 7: journal + attempt from the staged spec, guard, executors.
+    fn executors(&mut self) -> std::result::Result<(), Blocked>;
     /// Step 8: attest and send `READY=1` / the supervised stamp. `false` if
     /// attestation failed (nothing was sent).
     fn attest_and_notify(&mut self) -> bool;
@@ -128,20 +139,24 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
         Verdict::Refused(refusal) => return Settled::Blocked(Blocked::Host(refusal)),
         Verdict::Unknown => return Settled::Blocked(Blocked::AdmissionUnknown),
     }
-    if let Err(u) = start.quarantine() {
-        return Settled::Blocked(u.blocked());
+    if let Err(b) = start.quarantine() {
+        return Settled::Blocked(b);
     }
     let inputs = match start.replay() {
         Ok(inputs) => inputs,
-        Err(u) => return Settled::Blocked(u.blocked()),
+        Err(b) => return Settled::Blocked(b),
     };
-    match reconcile::reconcile(inputs) {
+    let outcome = reconcile::reconcile(inputs);
+    match outcome {
         Outcome::Blocked => return Settled::Blocked(Blocked::Ambiguous),
         Outcome::WaitOldScopes { .. } => return Settled::Waiting,
         Outcome::Fresh | Outcome::TerminalByReboot | Outcome::RestartContainer => {}
     }
-    if let Err(u) = start.executors() {
-        return Settled::Blocked(u.blocked());
+    if let Err(b) = start.container(outcome) {
+        return Settled::Blocked(b);
+    }
+    if let Err(b) = start.executors() {
+        return Settled::Blocked(b);
     }
     if !start.attest_and_notify() {
         return Settled::Blocked(Blocked::Seam(Seam::GuardExecutors));
@@ -155,17 +170,90 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     }
 }
 
-/// Product start: nothing after admission has a product producer yet.
-struct ProductStart;
+/// Product start. Steps 5 and 6 are real: the allocation is committed (or
+/// re-derived) in the primary exit's records directory, the host quarantine
+/// is installed and read back by a confined child, and the journal is
+/// replayed into reconcile. Step 6b stops typed before any Docker write: the
+/// owner has no confined image-identity or container pid/start-time reader
+/// yet (both Docker replies taint the reading process), so it cannot mint a
+/// launch spec for a container it would create, and a container without a
+/// spec would be an unsupervised one.
+pub(crate) struct ProductStart {
+    digest: String,
+    /// The public-configuration allocation at generation 1; the committed
+    /// generation is decided by the store.
+    derived: AllocationRecord,
+    scope_parent: String,
+    record: Option<AllocationRecord>,
+}
+impl ProductStart {
+    fn new(digest: &str, derived: AllocationRecord, domains: &Domains) -> Self {
+        Self {
+            digest: digest.to_owned(),
+            derived,
+            scope_parent: domains.scope_parent(),
+            record: None,
+        }
+    }
+    fn store(&self) -> std::result::Result<vprouter_core::allocation::AllocationStore, Blocked> {
+        let primary = self
+            .derived
+            .exits
+            .first()
+            .ok_or(Unavailable(Seam::HostQuarantine).blocked())?;
+        // The records directory is host provisioning; a missing or unsafe one
+        // is the quarantine producer's typed refusal, never created here.
+        vprouter_core::allocation::AllocationStore::open(
+            &primary.state_dir,
+            &self.derived.deployment_id,
+        )
+        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())
+    }
+    fn derive(&self, generation: u64) -> Result<AllocationRecord> {
+        let mut record = self.derived.clone();
+        record.generation = generation;
+        record
+            .validate(&self.derived.deployment_id, &[])
+            .map_err(|_| Error::AllocationMismatch)?;
+        Ok(record)
+    }
+    fn allocation(&self) -> std::result::Result<AllocationRecord, Blocked> {
+        let store = self.store()?;
+        staging::commit_allocation(&store, |generation| self.derive(generation)).map_err(
+            |e| match e {
+                Error::AllocationMismatch => Blocked::Ambiguous,
+                _ => Unavailable(Seam::HostQuarantine).blocked(),
+            },
+        )
+    }
+    /// Read-only (`finish`): the committed record, never committing one.
+    fn stored(&self) -> std::result::Result<Option<AllocationRecord>, ()> {
+        let store = self.store().map_err(|_| ())?;
+        staging::stored_allocation(&store, |generation| self.derive(generation)).map_err(|_| ())
+    }
+}
 impl Start for ProductStart {
-    fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
-        Err(Unavailable(Seam::HostQuarantine))
+    fn quarantine(&mut self) -> std::result::Result<(), Blocked> {
+        let record = self.allocation()?;
+        quarantine::run(quarantine::Mode::Install, &record)
+            .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?
+            .require()?;
+        self.record = Some(record);
+        Ok(())
     }
-    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
-        Err(Unavailable(Seam::JournalReplay))
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked> {
+        let record = self
+            .record
+            .as_ref()
+            .ok_or(Unavailable(Seam::JournalReplay).blocked())?;
+        let container = staging::container(&self.digest, record);
+        replay::replay(record, &self.scope_parent, container)
     }
-    fn executors(&mut self) -> std::result::Result<(), Unavailable> {
-        Err(Unavailable(Seam::GuardExecutors))
+    fn container(&mut self, _outcome: Outcome) -> std::result::Result<(), Blocked> {
+        Err(Unavailable(Seam::Lifecycle).blocked())
+    }
+    fn executors(&mut self) -> std::result::Result<(), Blocked> {
+        Err(Unavailable(Seam::GuardExecutors).blocked())
     }
     fn attest_and_notify(&mut self) -> bool {
         false
@@ -184,6 +272,7 @@ struct Deployment {
     rows: Vec<ExitStatus>,
     enabled: Vec<(String, bool)>,
     domains: Domains,
+    allocation: AllocationRecord,
 }
 
 fn load(argv: &Argv) -> Result<Deployment> {
@@ -204,8 +293,9 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
     if vprouter_core::status_document::deployment_digest(&config.deployment_id) != argv.deployment {
         return Err(Error::OwnershipMismatch);
     }
-    // Generation 0 is invalid by construction; the owner only needs the
-    // deterministic per-exit names, which do not depend on the generation.
+    // Generation 0 is invalid by construction. The per-exit names do not
+    // depend on the generation; the committed one is read from the store at
+    // start step 5 (`ProductStart::allocation`).
     let allocation = vprouter_core::allocation::AllocationRecord::from_structure(&structured, 1)
         .map_err(|_| Error::InvalidSpec)?;
     let first = config.exits.first().ok_or(Error::InvalidSpec)?;
@@ -228,6 +318,7 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
             .map(|e| (e.id.clone(), e.enabled))
             .collect(),
         domains,
+        allocation,
     })
 }
 
@@ -345,6 +436,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
         return fail("install", e);
     }
     let domains = deployment.domains.clone().with_manager(manager.clone());
+    let mut start = ProductStart::new(&argv.deployment, deployment.allocation.clone(), &domains);
     if let Err(e) = manager.probe_removal(&domains) {
         return fail("probe_removal", e);
     }
@@ -423,6 +515,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
     let mut lifecycle_started = false;
     let mut readiness = Readiness::default();
     let mut guard_failed = false;
+    let mut terminal: Option<guard::Next> = None;
     loop {
         let now = Instant::now();
         // Runit: the watchdog's death is fatal.
@@ -458,17 +551,49 @@ pub(super) fn run(argv: &Argv) -> i32 {
                     status::guard_condition(p, owner.attested)
                 }),
             };
+            if matches!(condition, Condition::Failed(_)) {
+                terminal = Some(guard::classify(
+                    slot.ended(),
+                    slot.progress(),
+                    signals.stop_requested().unwrap_or(true),
+                ));
+            }
             if condition != owner.condition {
                 let _ = notify.send(Notification::Status(&status_line(condition)));
                 if let Err(e) = owner.publish(condition) {
                     return fail("publish", e);
                 }
             }
-            if matches!(condition, Condition::Failed(_)) {
-                // P55 §2.4 guard death: the executors already fired inside
-                // the slot; terminalize through the stop sequence, exit 1.
-                guard_failed = true;
-                break;
+        }
+        // D3: a terminal guard never resumes. The executors already fired
+        // inside the slot; prove them, drop the lifecycle and start a new one
+        // through admission + host quarantine readback (the fresh host audit).
+        match terminal.take() {
+            None => {}
+            Some(guard::Next::Stop) => break,
+            Some(next) => {
+                let executors = owner
+                    .guard
+                    .as_mut()
+                    .map_or(stop::StepStatus::NotStarted, |g| g.finish_terminal());
+                if executors == stop::StepStatus::Failed {
+                    // Containment is unproven: the guard-death stop path,
+                    // exit 1, and the manager restarts the owner.
+                    guard_failed = true;
+                    break;
+                }
+                owner.guard = None;
+                owner.attested = false;
+                readiness = Readiness::default();
+                next_probe = match next {
+                    guard::Next::NewLifecycleNow => now,
+                    _ => now + backoff.next_delay(),
+                };
+                eprintln!("vprouter-owner: guard ended ({next:?}); new lifecycle");
+                let _ = notify.send(Notification::Status(&status_line(Condition::Starting)));
+                if let Err(e) = owner.publish(Condition::Starting) {
+                    return fail("publish", e);
+                }
             }
         }
         // Step 4 and onwards: one admission probe at a time.
@@ -487,7 +612,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
         }
         if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
             probe = None;
-            let settled = advance(verdict, &mut ProductStart);
+            let settled = advance(verdict, &mut start);
             readiness.settled(verdict, settled, now);
             lifecycle_started |= matches!(settled, Settled::Supervised(_));
             owner.attested |= matches!(settled, Settled::Supervised(_));
@@ -538,7 +663,12 @@ pub(super) fn run(argv: &Argv) -> i32 {
             rustix::time::Timespec::try_from(TICK).ok().as_ref(),
         );
     }
-    let code = stop_sequence(&mut owner, &mut notify, lifecycle_started);
+    let code = stop_sequence(
+        &mut owner,
+        &mut notify,
+        lifecycle_started,
+        (&argv.deployment, domains.exit_id()),
+    );
     if guard_failed { 1 } else { code }
 }
 
@@ -551,7 +681,12 @@ fn guard_step(
     }
 }
 
-fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool) -> i32 {
+fn stop_sequence(
+    owner: &mut Owner,
+    notify: &mut Notify,
+    lifecycle_started: bool,
+    (digest, exit): (&str, &str),
+) -> i32 {
     // The slot (and every handle it retains) outlives the stop report.
     let mut guard = owner.guard.take();
     let mut latch = || {
@@ -559,12 +694,15 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
         owner.publish(Condition::Stopping).is_ok()
     };
     let mut notify_stop = || notify.send(Notification::Stopping).is_ok();
+    let mut container = || owner_container_stop(digest, exit);
     let report = stop::run(&mut stop::Product {
         lifecycle_started,
         latch: &mut latch,
         guard: guard.as_deref_mut().map(|g| g as &mut dyn Slot),
         guard_wait: guard::STOP_WAIT,
         notify: &mut notify_stop,
+        container: Some(&mut container),
+        guard_stopped: None,
     });
     owner.guard = guard;
     if let Ok(line) = serde_json::to_string(&report) {
@@ -573,10 +711,58 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
     report.exit_code()
 }
 
+/// The engine's stop grace for the owner's fallback: the guard's own value,
+/// so a fallback stop is never gentler or harsher than the guard's.
+const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
+
+/// Stop step 8 when the guard could not: the owner stops the staged
+/// container itself, bounded by the verb's own budget. Without a staged spec
+/// there is no container identity to act on, so the step stays typed.
+fn owner_container_stop(digest: &str, exit: &str) -> stop::StepStatus {
+    let Ok(spec) = staging::load(digest, exit) else {
+        return stop::StepStatus::NotTested(Seam::Container);
+    };
+    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&spec.container_id) else {
+        return stop::StepStatus::Failed;
+    };
+    let request = super::super::kernel::docker_lifecycle::Request::Stop(id, OWNER_STOP_GRACE);
+    let Ok(budget) = request.budget() else {
+        return stop::StepStatus::Failed;
+    };
+    let end = vprouter_core::health::boot_seconds() + (budget + STOP_SLACK).as_secs_f64();
+    match super::super::kernel::docker_lifecycle::run(&request, end) {
+        Ok(outcome) if outcome.container.is_none() => stop::StepStatus::Verified,
+        _ => stop::StepStatus::Failed,
+    }
+}
+/// Transport slack on top of the stop verb's budget, so the reply never
+/// races the deadline `docker_lifecycle::run` checks.
+const STOP_SLACK: Duration = Duration::from_secs(1);
+
+/// Lab only: the product start for the synthetic test configuration.
+#[cfg(test)]
+pub(super) fn lab_product_start() -> Result<ProductStart> {
+    let config = status::tests::config();
+    let bytes = serde_json::to_vec(&config).map_err(|_| Error::InvalidSpec)?;
+    let argv = Argv {
+        command: super::argv::Command::Run,
+        manager: ManagerKind::Runit,
+        deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
+    };
+    let d = deployment(&argv, &bytes)?;
+    Ok(ProductStart::new(
+        &argv.deployment,
+        d.allocation,
+        &d.domains,
+    ))
+}
 /// Lab only: steps 5-9 of the product start after a lab verdict.
 #[cfg(test)]
 pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
-    advance(verdict, &mut ProductStart)
+    match lab_product_start() {
+        Ok(mut start) => advance(verdict, &mut start),
+        Err(_) => Settled::Failed,
+    }
 }
 /// Lab only: the product `Domains` for the synthetic test configuration.
 #[cfg(test)]
@@ -642,10 +828,20 @@ pub(super) fn finish(argv: &Argv, exit: Option<FinishArgs>) -> i32 {
         ManagerKind::Runit => runit_finish(&argv.deployment, exit.as_ref()),
         ManagerKind::Systemd => Duration::ZERO,
     };
-    // Host quarantine/veth/journal readers do not exist yet on either
-    // manager: the stop state is never proven, so the document says so.
+    // Host quarantine is read back, never removed. The veth and journal
+    // readers do not exist yet on either manager, so the stop state as a
+    // whole is still unproven and the document says so.
+    let retention = match load(argv) {
+        Ok(d) => {
+            let start = ProductStart::new(&argv.deployment, d.allocation, &d.domains);
+            quarantine::retention(start.stored(), |record| {
+                quarantine::run(quarantine::Mode::Verify, record)
+            })
+        }
+        Err(_) => quarantine::Retention::Unverified(None),
+    };
     eprintln!(
-        "vprouter-owner: finish: unverified ({:?})",
+        "vprouter-owner: finish: host_quarantine={retention:?} unverified ({:?})",
         Seam::StopVerifier
     );
     if let Ok(dir) = RuntimeDir::product(&argv.deployment) {
@@ -716,9 +912,10 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Vec<&'static str>,
-        quarantine: Option<Unavailable>,
+        quarantine: Option<Blocked>,
         inputs: Option<Inputs>,
-        executors: Option<Unavailable>,
+        container: Option<Blocked>,
+        executors: Option<Blocked>,
         attest: bool,
         lifecycle: Option<lifecycle::Outcome>,
     }
@@ -730,15 +927,19 @@ mod tests {
         deadline_passed: false,
     };
     impl Start for Fake {
-        fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
+        fn quarantine(&mut self) -> std::result::Result<(), Blocked> {
             self.calls.push("quarantine");
             self.quarantine.map_or(Ok(()), Err)
         }
-        fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
+        fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked> {
             self.calls.push("replay");
-            self.inputs.ok_or(Unavailable(Seam::JournalReplay))
+            self.inputs.ok_or(Blocked::Seam(Seam::JournalReplay))
         }
-        fn executors(&mut self) -> std::result::Result<(), Unavailable> {
+        fn container(&mut self, _outcome: Outcome) -> std::result::Result<(), Blocked> {
+            self.calls.push("container");
+            self.container.map_or(Ok(()), Err)
+        }
+        fn executors(&mut self) -> std::result::Result<(), Blocked> {
             self.calls.push("executors");
             self.executors.map_or(Ok(()), Err)
         }
@@ -790,7 +991,9 @@ mod tests {
     #[test]
     fn readiness_is_only_sent_after_quarantine_and_attest() {
         // Product today: quarantine unavailable -> BLOCKED, never attested.
-        let settled = advance(Verdict::Admitted, &mut ProductStart);
+        // Product without a provisioned records directory: the allocation
+        // cannot be committed, so the quarantine producer refuses typed.
+        let settled = advance(Verdict::Admitted, &mut lab_product_start().unwrap());
         assert_eq!(
             settled,
             Settled::Blocked(Blocked::Seam(Seam::HostQuarantine))
@@ -802,7 +1005,7 @@ mod tests {
         for (fake, expect, calls) in [
             (
                 Fake {
-                    quarantine: Some(Unavailable(Seam::HostQuarantine)),
+                    quarantine: Some(Blocked::Seam(Seam::HostQuarantine)),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::HostQuarantine)),
@@ -818,11 +1021,35 @@ mod tests {
             ),
             (
                 Fake {
-                    executors: Some(Unavailable(Seam::GuardExecutors)),
+                    quarantine: Some(Blocked::Ambiguous),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Ambiguous),
+                &["quarantine"][..],
+            ),
+            (
+                Fake {
+                    container: Some(Blocked::Seam(Seam::Lifecycle)),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::Lifecycle)),
+                &["quarantine", "replay", "container"][..],
+            ),
+            (
+                Fake {
+                    container: Some(Blocked::ImagePin),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::ImagePin),
+                &["quarantine", "replay", "container"][..],
+            ),
+            (
+                Fake {
+                    executors: Some(Blocked::Seam(Seam::GuardExecutors)),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
-                &["quarantine", "replay", "executors"][..],
+                &["quarantine", "replay", "container", "executors"][..],
             ),
             (
                 Fake {
@@ -830,12 +1057,19 @@ mod tests {
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
-                &["quarantine", "replay", "executors", "attest"][..],
+                &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
             (
                 happy(),
                 Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
             (
                 Fake {
@@ -843,7 +1077,14 @@ mod tests {
                     ..happy()
                 },
                 Settled::Supervised(None),
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
             (
                 Fake {
@@ -853,7 +1094,14 @@ mod tests {
                     ..happy()
                 },
                 Settled::Failed,
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
         ] {
             let mut fake = fake;

@@ -16,6 +16,9 @@
 //! - [`guard`]: the forked product guard slot, enroll forwarding, guard stop;
 //! - [`lifecycle`]: the lifecycle driver and the WP-F activation seam;
 //! - [`stop`]: the TERM stop sequence and its typed report;
+//! - [`quarantine`]: the confined host-quarantine install/verify child;
+//! - [`replay`]: read-only journal replay into [`reconcile`];
+//! - [`staging`]: the owner-staged `LaunchSpec` pair under the allocation lock;
 //! - [`manager`]: run/finish/check entry points over WP-A supervision.
 pub(crate) mod admission;
 pub(crate) mod argv;
@@ -25,7 +28,10 @@ pub(crate) mod dir;
 pub(crate) mod guard;
 pub(crate) mod lifecycle;
 pub(crate) mod manager;
+pub(crate) mod quarantine;
 pub(crate) mod reconcile;
+pub(crate) mod replay;
+pub(crate) mod staging;
 pub(crate) mod status;
 pub(crate) mod stop;
 pub(crate) mod watchdog;
@@ -43,18 +49,23 @@ pub(crate) struct Unavailable(pub(crate) Seam);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Seam {
-    /// Host-scope quarantine install + readback. No product producer:
-    /// `vprouter_netfilter::Policy::new` needs the gateway endpoint and WAN,
-    /// which do not exist before the container (WP-L report request).
+    /// Host-scope quarantine install + readback (start step 5). Wired: the
+    /// allocation is committed, then [`quarantine`] installs and reads back
+    /// `Policy::host_quarantine`. This is the typed reason when the records
+    /// directory is absent/unsafe or the readback is not `Matching`.
     HostQuarantine,
-    /// Durable journal replay into [`reconcile`]. `owned::JournalServer` is
-    /// only built per `PlannedAttempt`; no pre-container reader exists.
+    /// Durable journal replay into [`reconcile`] (step 6). Wired:
+    /// [`replay`] reads `<exit.state_dir>/records` read-only; this is the
+    /// typed reason only when step 5 never produced a committed record.
     JournalReplay,
-    /// `PendingOwner::fork_product` + three expiry executors. Wired in
-    /// `owner.rs`/[`guard`], but its `PlannedAttempt`, `JournalServer` and
-    /// executor policies need a running container's `LaunchSpec`.
+    /// `PendingOwner::fork_product` + three expiry executors (step 7). The
+    /// owner side (`launch_spec`, `finish_terminal`, D3) is wired; the
+    /// `GuardInputs` need a `GuardTransport`, which has no product producer.
     GuardExecutors,
-    /// docker_lifecycle create-or-start + `StagingProducer` + spine.
+    /// Step 6b (D1): owner-side docker_lifecycle create-or-start + staging.
+    /// [`staging`] writes and loads the pair; the confined container/image
+    /// inspect child that yields the pid, start time and image identity does
+    /// not exist, so this refuses before any Docker write.
     Lifecycle,
     /// WP-F: `ActivatedOwner` consumer.
     Activation,
@@ -78,7 +89,8 @@ pub(crate) enum Seam {
     /// `supervision::runit` verifiers; this remains the typed reason when the
     /// supervised stamp cannot be produced or read.
     RunitVerifier,
-    /// systemd `finish`: host quarantine/veth/journal readers.
+    /// `finish`: host quarantine is read back (never removed); the veth and
+    /// journal readers do not exist, so the stop state stays unproven.
     StopVerifier,
 }
 

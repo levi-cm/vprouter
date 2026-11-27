@@ -447,8 +447,11 @@ impl Domains {
             Manager::Runit(runit) => group(runit.paths().cgroup(), runit::OWNER_LEAF),
         }
     }
-    fn scope_parent(&self) -> String {
+    pub(crate) fn scope_parent(&self) -> String {
         self.manager.scope_parent()
+    }
+    pub(crate) fn deployment(&self) -> &str {
+        &self.deployment
     }
     pub fn exit_id(&self) -> &str {
         &self.exit_id

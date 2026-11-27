@@ -13,7 +13,9 @@ pub use fixed_producer::{
 };
 mod fixed_quarantine;
 mod fixed_sockets;
+mod host_quarantine;
 pub use fixed_quarantine::{PendingInitialQuarantine, VerifiedInitialQuarantine};
+pub use host_quarantine::{install_host_quarantine, verify_host_quarantine};
 mod policy;
 mod producer;
 mod socket;

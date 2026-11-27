@@ -106,8 +106,11 @@ pub fn run() -> Result<(), String> {
     enrollment_descriptor_crosses_unread()?;
     term_stops_the_guard_first_and_retains_quarantine()?;
     guard_kill_is_the_guard_death_path()?;
+    guard_exit_zero_is_an_immediate_new_lifecycle()?;
+    // Last: it moves this lab process into a fresh network namespace.
+    host_quarantine_in_a_disposable_netns()?;
     pristine("exit")?;
-    println!("owner_runtime_lab: 17 scenarios ok");
+    println!("owner_runtime_lab: 19 scenarios ok");
     Ok(())
 }
 
@@ -206,6 +209,9 @@ impl Slot for LabSlot {
     fn finish_terminal(&mut self) -> super::stop::StepStatus {
         // No expiry executors exist in this lab.
         super::stop::StepStatus::NotTested(super::Seam::Executors)
+    }
+    fn ended(&self) -> Option<super::guard::GuardEnd> {
+        self.ended
     }
 }
 
@@ -440,6 +446,8 @@ fn term_stops_the_guard_first_and_retains_quarantine() -> Result<(), String> {
         guard: Some(&mut slot),
         guard_wait: super::guard::STOP_WAIT,
         notify: &mut notify,
+        container: None,
+        guard_stopped: None,
     });
     order.extend(report.steps.iter().map(|(s, _)| *s));
     require(order == super::stop::SEQUENCE, "fixed order")?;
@@ -509,6 +517,13 @@ fn guard_kill_is_the_guard_death_path() -> Result<(), String> {
         slot.service().is_some()
     })?;
     require(slot.ended == Some(Ended::Signalled), "SIGKILL observed")?;
+    // D3: a killed guard is the guard-death path with backoff, never a
+    // resumed lifecycle and never an immediate restart.
+    require(
+        super::guard::classify(slot.ended(), slot.progress(), false)
+            == super::guard::Next::GuardDeathBackoff,
+        "kill -9 takes the backoff path",
+    )?;
     require(
         slot.heartbeat() == super::watchdog::Guard::Lost,
         "dead guard stops the feed",
@@ -533,5 +548,142 @@ fn guard_kill_is_the_guard_death_path() -> Result<(), String> {
         "a dead guard takes no request",
     )?;
     println!("owner_runtime_lab: guard_kill_is_the_guard_death_path ok");
+    Ok(())
+}
+
+/// D3: a guard that exits 0 on its own (after enrollment, D2) is terminalized
+/// and a new lifecycle starts at once; any other exit is the guard-death path.
+fn guard_exit_zero_is_an_immediate_new_lifecycle() -> Result<(), String> {
+    use super::guard::{Next, classify};
+    let exits = |code: i32| -> Result<LabSlot, String> {
+        let mut slot = LabSlot::new(fork_guard(move |owner| {
+            use super::super::guard_link::OwnerLink;
+            let _ = owner.report(GuardProgress::Running {
+                step: GuardStep::Serving,
+            });
+            code
+        })?);
+        until("guard exit", Duration::from_secs(5), || {
+            slot.service().is_some()
+        })?;
+        Ok(slot)
+    };
+    let clean = exits(0)?;
+    require(clean.ended == Some(Ended::Exited(0)), "exit 0 reaped")?;
+    require(
+        clean.progress
+            == Some(GuardProgress::Running {
+                step: GuardStep::Serving,
+            }),
+        "last report drained before the exit",
+    )?;
+    require(
+        classify(clean.ended(), clean.progress(), false) == Next::NewLifecycleNow,
+        "exit 0 starts a new lifecycle now",
+    )?;
+    require(
+        classify(clean.ended(), clean.progress(), true) == Next::Stop,
+        "an owner stop wins over a clean exit",
+    )?;
+    require(
+        clean.heartbeat() == super::watchdog::Guard::Lost,
+        "an exited guard never feeds",
+    )?;
+    let failed = exits(3)?;
+    require(failed.ended == Some(Ended::Exited(3)), "exit 3 reaped")?;
+    require(
+        classify(failed.ended(), failed.progress(), false) == Next::GuardDeathBackoff,
+        "nonzero exit takes the backoff path",
+    )?;
+    println!("owner_runtime_lab: guard_exit_zero_is_an_immediate_new_lifecycle ok");
+    Ok(())
+}
+
+/// The lab configuration's allocation, public fields only and without its
+/// `direct` exit: every v2 layer refuses direct mode (`DirectUnsupported`).
+fn mullvad_record() -> Result<vprouter_core::allocation::AllocationRecord, String> {
+    let mut config =
+        serde_json::to_value(super::status::tests::config()).map_err(|e| format!("config: {e}"))?;
+    config["exits"]
+        .as_array_mut()
+        .ok_or("exits")?
+        .retain(|exit| exit["mode"]["kind"] == "mullvad");
+    let bytes = serde_json::to_vec(&config).map_err(|e| format!("config: {e}"))?;
+    let structured = vprouter_core::config::Configuration::parse(&bytes)
+        .and_then(|c| c.validate_structure())
+        .map_err(|e| format!("structure: {e:?}"))?;
+    let record = vprouter_core::allocation::AllocationRecord::from_structure(&structured, 1)
+        .map_err(|e| format!("allocation: {e:?}"))?;
+    require(record.exits.len() == 2, "two mullvad exits")?;
+    Ok(record)
+}
+
+fn netns_inode() -> Result<u64, String> {
+    std::fs::metadata("/proc/self/ns/net")
+        .map(|m| std::os::unix::fs::MetadataExt::ino(&m))
+        .map_err(|e| format!("netns: {e}"))
+}
+
+/// Item 1: the confined quarantine child installs and reads back the host
+/// tables, `finish`'s read-only check proves retention, and a foreign or
+/// absent table is refused. Runs only after this process has moved into a
+/// fresh network namespace: the host's nftables are never touched.
+fn host_quarantine_in_a_disposable_netns() -> Result<(), String> {
+    use super::quarantine::{Mode, Readback, Retention, retention, run};
+    pristine("before netns")?;
+    let before = netns_inode()?;
+    // SAFETY: the lab process is single-threaded (`pristine` above), so no
+    // other thread observes the namespace change; nothing is shared.
+    #[allow(unsafe_code)]
+    if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+        return Err("unshare(CLONE_NEWNET) failed".into());
+    }
+    require(netns_inode()? != before, "fresh network namespace")?;
+    pristine("netns")?;
+    let record = mullvad_record()?;
+    let readback = |mode, record| run(mode, record).map_err(|e| format!("fork: {e:?}"));
+    // Nothing installed yet: a read-only verify is refused, never Matching.
+    let absent = readback(Mode::Verify, &record)?;
+    require(
+        absent == Readback::Drifted,
+        &format!("absent tables are refused under Verify: {absent:?}"),
+    )?;
+    require(
+        retention(Ok(Some(record.clone())), |r| run(Mode::Verify, r))
+            == Retention::Unverified(Some(Readback::Drifted)),
+        "finish does not prove an absent quarantine",
+    )?;
+    require(
+        readback(Mode::Install, &record)? == Readback::Matching,
+        "install reads back Matching",
+    )?;
+    require(
+        readback(Mode::Install, &record)? == Readback::Matching,
+        "a second install over matching tables is a no-op",
+    )?;
+    require(
+        retention(Ok(Some(record.clone())), |r| run(Mode::Verify, r)) == Retention::Retained,
+        "finish proves the retained quarantine",
+    )?;
+    // Another generation's marker on our tables: never adopted.
+    let mut other = record.clone();
+    other.generation += 1;
+    for mode in [Mode::Verify, Mode::Install] {
+        let got = readback(mode, &other)?;
+        require(
+            got == Readback::Foreign,
+            &format!("{mode:?} over another generation's tables: {got:?}"),
+        )?;
+        require(
+            got.require() == Err(Blocked::Ambiguous),
+            "foreign tables are ambiguous resources",
+        )?;
+    }
+    // The refusals changed nothing: ours is still installed and exact.
+    require(
+        readback(Mode::Verify, &record)? == Readback::Matching,
+        "quarantine retained after the refusals",
+    )?;
+    println!("owner_runtime_lab: host_quarantine_in_a_disposable_netns ok");
     Ok(())
 }

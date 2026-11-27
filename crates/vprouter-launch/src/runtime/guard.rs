@@ -39,6 +39,50 @@ pub(crate) trait Slot {
     fn heartbeat(&self) -> Heartbeat;
     /// Stop step 5: `Executors::finish_terminal` after the guard stopped.
     fn finish_terminal(&mut self) -> StepStatus;
+    /// How the guard process ended, once reaped (D3); `None` while it lives
+    /// or when the end cannot be attributed.
+    fn ended(&self) -> Option<GuardEnd>;
+}
+
+/// A reaped guard's end.
+pub(crate) type GuardEnd = super::child::Ended;
+/// Decode a raw `waitpid` status (exited or signalled only).
+pub(crate) fn end_from_wait_status(status: i32) -> GuardEnd {
+    if libc::WIFEXITED(status) {
+        GuardEnd::Exited(libc::WEXITSTATUS(status))
+    } else {
+        GuardEnd::Signalled
+    }
+}
+
+/// What the owner does once its guard is terminal (integrator decision D3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// The operator asked the owner to stop: the stop sequence runs.
+    Stop,
+    /// The guard exited 0 on its own (e.g. after enrollment, D2): terminalize,
+    /// re-audit the host and start a new lifecycle at once, without backoff.
+    NewLifecycleNow,
+    /// A failed report, a nonzero exit, a signal, a lost heartbeat or a lost
+    /// channel: the P55 §2.4 guard-death path, then a new lifecycle after
+    /// the admission backoff. A lifecycle is never resumed.
+    GuardDeathBackoff,
+}
+/// Classify a terminal guard. Only a reaped exit 0 without a `Failed` report
+/// and without an owner stop is a clean end.
+pub(crate) fn classify(
+    ended: Option<GuardEnd>,
+    progress: Option<GuardProgress>,
+    stop_requested: bool,
+) -> Next {
+    if stop_requested {
+        return Next::Stop;
+    }
+    match (ended, progress) {
+        (_, Some(GuardProgress::Failed { .. })) => Next::GuardDeathBackoff,
+        (Some(GuardEnd::Exited(0)), _) => Next::NewLifecycleNow,
+        _ => Next::GuardDeathBackoff,
+    }
 }
 
 /// Forward an operator enrollment: the descriptor goes to the guard unread.
@@ -129,9 +173,36 @@ impl Slot for Forked {
         }
     }
     fn finish_terminal(&mut self) -> StepStatus {
-        // `ExternalOwner` keeps the executors private; the transport-side
-        // `finish_terminal` needs the attachment chain (report request).
-        StepStatus::NotTested(Seam::Executors)
+        // The owner-side executors fire on the owner's terminalization; keep
+        // servicing (which reaps and collects completions) until every one
+        // finished or failed, bounded by the stop wait.
+        let end = std::time::Instant::now() + STOP_WAIT;
+        loop {
+            let _ = self.owner.service_tick(&mut self.journal);
+            let status = executors_step(self.owner.executors_status());
+            if status != StepStatus::NotStarted || std::time::Instant::now() >= end {
+                return match status {
+                    StepStatus::NotStarted => StepStatus::Failed,
+                    other => other,
+                };
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+    fn ended(&self) -> Option<GuardEnd> {
+        self.owner.guard_end()
+    }
+}
+
+/// Stop step 5 over the owner's executor custody. `NotStarted` means "still
+/// running" to the bounded caller, which turns a timeout into `Failed`.
+pub(crate) fn executors_step(status: Option<std::result::Result<bool, Error>>) -> StepStatus {
+    match status {
+        // No executors were ever installed on this owner: nothing proven.
+        None => StepStatus::NotTested(Seam::Executors),
+        Some(Err(_)) => StepStatus::Failed,
+        Some(Ok(true)) => StepStatus::Verified,
+        Some(Ok(false)) => StepStatus::NotStarted,
     }
 }
 
@@ -152,6 +223,7 @@ pub(crate) mod tests {
         pub(crate) refuse: bool,
         pub(crate) calls: Vec<&'static str>,
         pub(crate) turns: usize,
+        pub(crate) ended: Option<GuardEnd>,
     }
     impl Slot for Fake {
         fn service(&mut self) -> Option<Error> {
@@ -192,6 +264,65 @@ pub(crate) mod tests {
             self.calls.push("finish_terminal");
             StepStatus::Verified
         }
+        fn ended(&self) -> Option<GuardEnd> {
+            self.ended
+        }
+    }
+
+    #[test]
+    fn guard_ends_are_classified_for_a_new_lifecycle() {
+        let failed = Some(GuardProgress::Failed {
+            step: GuardStep::Container,
+        });
+        let running = Some(GuardProgress::Running {
+            step: GuardStep::Container,
+        });
+        // Owner stop wins over everything.
+        assert_eq!(
+            classify(Some(GuardEnd::Exited(0)), running, true),
+            Next::Stop
+        );
+        assert_eq!(classify(None, failed, true), Next::Stop);
+        // Exit 0, no failed report: immediate new lifecycle.
+        assert_eq!(
+            classify(Some(GuardEnd::Exited(0)), running, false),
+            Next::NewLifecycleNow
+        );
+        assert_eq!(
+            classify(Some(GuardEnd::Exited(0)), None, false),
+            Next::NewLifecycleNow
+        );
+        // Everything else is guard death with backoff.
+        for (ended, progress) in [
+            (Some(GuardEnd::Exited(0)), failed),
+            (Some(GuardEnd::Exited(1)), running),
+            (Some(GuardEnd::Exited(101)), None),
+            (Some(GuardEnd::Signalled), running),
+            (None, running),
+            (None, None),
+        ] {
+            assert_eq!(
+                classify(ended, progress, false),
+                Next::GuardDeathBackoff,
+                "{ended:?} {progress:?}"
+            );
+        }
+        // Raw wait statuses: exit codes and signals.
+        assert_eq!(end_from_wait_status(0), GuardEnd::Exited(0));
+        assert_eq!(end_from_wait_status(3 << 8), GuardEnd::Exited(3));
+        assert_eq!(end_from_wait_status(9), GuardEnd::Signalled);
+        assert_eq!(end_from_wait_status(15 | 0x80), GuardEnd::Signalled);
+    }
+
+    #[test]
+    fn executor_custody_maps_to_the_stop_step() {
+        assert_eq!(executors_step(None), StepStatus::NotTested(Seam::Executors));
+        assert_eq!(executors_step(Some(Ok(true))), StepStatus::Verified);
+        assert_eq!(executors_step(Some(Ok(false))), StepStatus::NotStarted);
+        assert_eq!(
+            executors_step(Some(Err(Error::Interrupted))),
+            StepStatus::Failed
+        );
     }
 
     /// A synthetic 0600 key file (never real key material).

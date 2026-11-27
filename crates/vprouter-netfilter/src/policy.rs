@@ -51,6 +51,11 @@ pub struct Policy {
     pub(crate) transport_ip: Ipv4Addr,
     pub(crate) subnet: Ipv4Addr,
     pub(crate) producer: Option<std::sync::Arc<crate::SocketProducer>>,
+    /// Built by [`Policy::quarantine_only`]: no endpoint and no WAN were ever
+    /// supplied, so only the deny table (`table(true)`) and the terminal table
+    /// derived from it are meaningful. Every permit/bootstrap/native
+    /// constructor refuses such a policy.
+    pub(crate) quarantine_only: bool,
 }
 impl Policy {
     /// Caller must independently observe link ownership/kind and namespace identity.
@@ -101,12 +106,72 @@ impl Policy {
             transport_ip,
             subnet,
             producer: None,
+            quarantine_only: false,
         })
+    }
+    /// Deny-only identity for one scope, from the public allocation alone.
+    ///
+    /// The quarantine table of every scope names only the allocation's
+    /// interfaces, its transport /30 and the marker (deployment, exit, scope,
+    /// generation); no endpoint, WAN or profile byte enters it. So the owner
+    /// can build, install and verify it before any container, profile or
+    /// endpoint exists, and the table is byte-identical to the one
+    /// [`Policy::new`] produces for the same allocation: a later full
+    /// attachment finds it `Matching` rather than foreign.
+    ///
+    /// Such a policy cannot open an [`crate::Actuator`], stage a permit, or
+    /// produce an initial digest; it serves [`crate::install_host_quarantine`],
+    /// [`crate::verify_host_quarantine`] and [`crate::TerminalQuarantine`].
+    pub fn quarantine_only(
+        record: &AllocationRecord,
+        deployment: &str,
+        exit: &ExitAllocation,
+        scope: Scope,
+    ) -> Result<Self> {
+        record
+            .validate(deployment, &[])
+            .map_err(|_| Error::InvalidAllocation)?;
+        if !record.exits.contains(exit) {
+            return Err(Error::InvalidAllocation);
+        }
+        if exit.mode != ExitMode::Mullvad {
+            return Err(Error::DirectUnsupported);
+        }
+        let (start, _) = vprouter_core::address::prefix(&exit.transport_subnet)
+            .map_err(|_| Error::InvalidAllocation)?;
+        let subnet = Ipv4Addr::from(start);
+        Ok(Self {
+            allocation: exit.clone(),
+            deployment: deployment.into(),
+            generation: record.generation,
+            scope,
+            // Never a valid `Endpoint::new` value, so it can never compare
+            // equal to an admitted endpoint.
+            endpoint: Endpoint(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            wan: String::new(),
+            transport_ip: Ipv4Addr::from(u32::from(subnet) + 2),
+            subnet,
+            producer: None,
+            quarantine_only: true,
+        })
+    }
+    /// The endpoint-free host-scope quarantine (`<nft_table>_hq`, plus its
+    /// emergency twin) the owner installs before anything else touches the
+    /// host netns, and retains across stop and owner death.
+    pub fn host_quarantine(
+        record: &AllocationRecord,
+        deployment: &str,
+        exit: &ExitAllocation,
+    ) -> Result<Self> {
+        Self::quarantine_only(record, deployment, exit, Scope::Host)
+    }
+    pub fn is_quarantine_only(&self) -> bool {
+        self.quarantine_only
     }
     /// Digest of authored public initial policy, never native authority.
     pub fn initial_digest(&self) -> Result<[u8; 32]> {
         use sha2::Digest;
-        if self.producer.is_some() {
+        if self.producer.is_some() || self.quarantine_only {
             return Err(Error::InvalidInput);
         }
         let mut hash = sha2::Sha256::new();
@@ -128,6 +193,9 @@ impl Policy {
         mut self,
         producer: std::sync::Arc<crate::SocketProducer>,
     ) -> Result<Self> {
+        if self.quarantine_only {
+            return Err(Error::InvalidInput);
+        }
         producer.verify()?;
         // Namespace identity is checked again against the actual nft socket open.
         self.producer = Some(producer);
@@ -166,6 +234,7 @@ impl Policy {
             && self.deployment == other.deployment
             && self.generation == other.generation
             && self.scope == other.scope
+            && self.quarantine_only == other.quarantine_only
     }
     pub(crate) fn table(&self, quarantine: bool) -> Table {
         let mut t = Table {

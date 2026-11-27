@@ -8,7 +8,8 @@
 //! 5. monitor stop (guard-owned);
 //! 6. `Executors::finish_terminal`;
 //! 7. tailscaled stop (guard-owned);
-//! 8. container stop (guard-owned);
+//! 8. container stop (guard-owned; the owner stops the staged container
+//!    itself, bounded, when the guard stop was not verified);
 //! 9. journal terminal;
 //! 10. `STOPPING=1` (runit: Stopping stamp), exit 0.
 //!
@@ -116,6 +117,12 @@ pub(crate) struct Product<'a> {
     pub(crate) guard: Option<&'a mut dyn super::guard::Slot>,
     pub(crate) guard_wait: std::time::Duration,
     pub(crate) notify: &'a mut dyn FnMut() -> bool,
+    /// The owner's own bounded container stop (step 8), used only when the
+    /// guard stop was not verified: a dead, wedged or never-forked guard
+    /// cannot stop the container it owned.
+    pub(crate) container: Option<&'a mut dyn FnMut() -> StepStatus>,
+    /// Step 2's status, recorded by `run`; construct with `None`.
+    pub(crate) guard_stopped: Option<StepStatus>,
 }
 impl Stopper for Product<'_> {
     fn run(&mut self, step: Step) -> StepStatus {
@@ -132,9 +139,21 @@ impl Stopper for Product<'_> {
             .map(|g| &mut **g as &mut dyn super::guard::Slot);
         match (step, guard) {
             (Step::Latch, _) => ok((self.latch)()),
-            (Step::GuardStop, guard) => super::guard::stop(guard, self.guard_wait),
+            (Step::GuardStop, guard) => {
+                let status = super::guard::stop(guard, self.guard_wait);
+                self.guard_stopped = Some(status);
+                status
+            }
             (Step::Notify, _) => ok((self.notify)()),
             (Step::Executors, Some(guard)) => guard.finish_terminal(),
+            (Step::Container, _)
+                if self.lifecycle_started && self.guard_stopped != Some(StepStatus::Verified) =>
+            {
+                match self.container.as_mut() {
+                    Some(stop) => stop(),
+                    None => StepStatus::NotTested(Seam::Container),
+                }
+            }
             _ => match step.seam() {
                 Some(_) if !self.lifecycle_started => StepStatus::NotStarted,
                 Some(seam) => StepStatus::NotTested(seam),
@@ -183,6 +202,8 @@ mod tests {
             guard: None,
             guard_wait: super::super::guard::STOP_WAIT,
             notify: &mut notify,
+            container: None,
+            guard_stopped: None,
         });
         assert_eq!(report.exit_code(), 0);
         for (step, status) in &report.steps {
@@ -204,6 +225,8 @@ mod tests {
             guard: None,
             guard_wait: super::super::guard::STOP_WAIT,
             notify: &mut no,
+            container: None,
+            guard_stopped: None,
         });
         assert!(
             report
@@ -258,6 +281,8 @@ mod tests {
             guard: Some(&mut fake),
             guard_wait: STOP_WAIT,
             notify: &mut notify,
+            container: None,
+            guard_stopped: None,
         });
         assert_eq!(report.steps[1], (Step::GuardStop, StepStatus::Verified));
         assert_eq!(
@@ -295,10 +320,68 @@ mod tests {
             guard: Some(&mut wedged),
             guard_wait: std::time::Duration::from_millis(30),
             notify: &mut notify,
+            container: None,
+            guard_stopped: None,
         });
         assert_eq!(report.steps[1], (Step::GuardStop, StepStatus::Failed));
         assert_eq!(report.exit_code(), 1);
         assert!(notified);
         assert!(wedged.calls.contains(&"finish_terminal"));
+    }
+
+    #[test]
+    fn the_owner_stops_the_container_only_when_the_guard_could_not() {
+        use super::super::guard::{STOP_WAIT, tests::Fake};
+        let container_status = |guard: Option<&mut Fake>, started: bool| {
+            let mut calls = 0;
+            let mut stop = || {
+                calls += 1;
+                StepStatus::Verified
+            };
+            let mut yes = || true;
+            let mut notify = || true;
+            let report = run(&mut Product {
+                lifecycle_started: started,
+                latch: &mut yes,
+                guard: guard.map(|g| g as &mut dyn super::super::guard::Slot),
+                guard_wait: std::time::Duration::from_millis(30),
+                notify: &mut notify,
+                container: Some(&mut stop),
+                guard_stopped: None,
+            });
+            let status = report
+                .steps
+                .iter()
+                .find(|(s, _)| *s == Step::Container)
+                .map(|(_, st)| *st);
+            assert!(report.host_quarantine_retained);
+            (status, calls)
+        };
+        // Acknowledged guard stop: step 8 stays the guard's.
+        let mut acked = Fake {
+            stops_after: Some(1),
+            ..Fake::default()
+        };
+        let _ = STOP_WAIT;
+        assert_eq!(
+            container_status(Some(&mut acked), true),
+            (Some(StepStatus::NotTested(Seam::Container)), 0)
+        );
+        // Wedged guard: the owner's bounded stop runs exactly once.
+        let mut wedged = Fake::default();
+        assert_eq!(
+            container_status(Some(&mut wedged), true),
+            (Some(StepStatus::Verified), 1)
+        );
+        // No guard ever forked, lifecycle started: the owner stops it.
+        assert_eq!(
+            container_status(None, true),
+            (Some(StepStatus::Verified), 1)
+        );
+        // Never started: nothing to stop, nothing is called.
+        assert_eq!(
+            container_status(None, false),
+            (Some(StepStatus::NotStarted), 0)
+        );
     }
 }

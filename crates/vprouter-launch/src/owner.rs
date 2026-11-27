@@ -418,8 +418,16 @@ impl GuardOwner {
     /// choose the transport (gate exchange or owner-staged file + `binds`);
     /// WP-Q only calls it. Until WP-P lands it refuses with
     /// `LaunchUnavailable`, which the guard reports as `OwnerCustody`.
+    ///
+    /// WP-P body: the owner-staged file
+    /// `/var/lib/vprouter-v2/<deployment digest>/<exit>.launch.json`
+    /// (`runtime::staging`), re-validated by `LaunchSpec::load` and then bound
+    /// to this guard's journal. No gate operation is added (D5).
     pub fn launch_spec(&self) -> Result<super::LaunchSpec> {
-        Err(Error::LaunchUnavailable)
+        let digest = vprouter_core::status_document::deployment_digest(self.domains.deployment());
+        let spec = super::runtime::staging::load(&digest, self.domains.exit_id())?;
+        self.journal().binds(&spec)?;
+        Ok(spec)
     }
     fn from_gate(channel: BorrowedFd<'_>, domains: super::supervision::Domains) -> Result<Self> {
         domains.verify_guard()?;
@@ -2374,6 +2382,23 @@ impl ExternalOwner {
     /// The guard's latest lifecycle report, if any.
     pub(super) fn guard_progress(&self) -> Option<super::guard_link::GuardProgress> {
         self.reported
+    }
+    /// How the guard process ended, once this owner reaped it (D3). `None`
+    /// while it lives or when its status cannot be attributed.
+    pub(super) fn guard_end(&self) -> Option<super::runtime::guard::GuardEnd> {
+        let status = self.guard.child.wait_status().ok()??;
+        Some(super::runtime::guard::end_from_wait_status(status))
+    }
+    /// Owner-side executor custody (WP-L request 3, stop step 5). `None`:
+    /// no expiry executors were installed on this owner. `Some(Err(e))`: the
+    /// first executor failure. `Some(Ok(true))`: every executor finished and
+    /// was reaped by this owner; `Some(Ok(false))`: still running.
+    pub(super) fn executors_status(&self) -> Option<std::result::Result<bool, Error>> {
+        let expiry = self.expiry.as_ref()?;
+        Some(match expiry.failure() {
+            Some(e) => Err(e),
+            None => Ok(expiry.finished()),
+        })
     }
     /// The terminal reason once this owner terminalized (guard death, failed
     /// report, deadline, channel loss). Every handle stays retained.

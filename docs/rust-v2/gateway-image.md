@@ -265,3 +265,37 @@ NOT_TESTED, explicitly:
   was tested up to the deadline refusals and the request/reply binding; no
   container was created through it (the host-gated verb test drives
   `docker::lifecycle` directly instead).
+
+## 7. Owner staging (D1, WP-P)
+
+The owner, not the guard, stages each exit's launch inputs
+(`runtime/staging.rs`):
+
+- **Where.** `/var/lib/vprouter-v2/<digest>/` (root, 0700; the parent is
+  0755). The owner creates both directories if absent and refuses one that
+  is a symlink, has the wrong owner or mode, or is not a directory. Each
+  exit has `<exit>.staging.json` (the `StagingEvidence` record) and
+  `<exit>.launch.json` (the `LaunchSpec`).
+- **When.** Only under the allocation lock, after `image_pin::verify_local_pin`
+  and the confined create-or-start (`Origin::ExistingAdmitted`,
+  `RestartPolicy=no`, the §4.2 labels). Each file goes to a temporary name
+  with `O_EXCL|O_NOFOLLOW`, is fsynced and renamed into place, and the
+  directory is fsynced afterwards. Evidence is written first and the spec
+  last, so a spec on disk always has its evidence beside it.
+- **What is checked.** Before anything is written, the pair must pass the
+  checks `Admission::inspect_evidence` applies (`bind_staging`: spec
+  validation plus image and worker identity), have the `vprouter_gateway_v1`
+  kind, and carry the allocation this owner committed.
+- **Who reads it.** The guard reads only the spec, through
+  `GuardOwner::launch_spec()`, which checks it against the journal.
+  `StagingEvidence::parse` refuses every kind, so the evidence file is a
+  record and nobody parses it back. The owner reads only the public
+  configuration `/etc/vprouter/v2/config.json`, never a private profile, and
+  `secret_boundary::pristine()` stays true.
+- **Status.** The pid, the start time from `/proc/<pid>/stat` and the image
+  identity need a confined container/image inspect child, because reading
+  Docker inspect would taint the owner. That child does not exist yet, so
+  start step 6b refuses with seam `Lifecycle` before any Docker write.
+  Writing, loading and accepting the pair are unit-tested. On a real host
+  this path is NOT_TESTED.
+

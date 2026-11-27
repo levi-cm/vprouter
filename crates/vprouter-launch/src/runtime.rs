@@ -63,10 +63,7 @@ pub(crate) enum Seam {
     /// owner side (`launch_spec`, `finish_terminal`, D3) is wired; the
     /// `GuardInputs` need a `GuardTransport`, which has no product producer.
     GuardExecutors,
-    /// Step 6b (D1): owner-side docker_lifecycle create-or-start + staging.
-    /// [`staging`] writes and loads the pair; the confined container/image
-    /// inspect child that yields the pid, start time and image identity does
-    /// not exist, so this refuses before any Docker write.
+    /// Step 6b refusal: image pin, create/start, or the post-start inspect/stage failed.
     Lifecycle,
     /// WP-F: `ActivatedOwner` consumer.
     Activation,

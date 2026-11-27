@@ -23,6 +23,9 @@ pub const LABEL_EXIT: &str = "io.vprouter.exit";
 pub const LABEL_GENERATION: &str = "io.vprouter.generation";
 pub const LABEL_ROLE: &str = "io.vprouter.role";
 pub const ROLE_GATEWAY: &str = "gateway";
+/// The one label key a lab build may add (`GatewayCreate::with_test_label`).
+#[cfg(any(test, feature = "lab"))]
+pub const TEST_LABEL: &str = "vprouter.test";
 /// The image's reviewed PID 1. It is also `spec::WORKER`, the one path
 /// `programs::Role::GatewayInit` and `StagingEvidence::worker_path` admit.
 pub const ENTRYPOINT: &str = "/usr/local/bin/vprouter-worker";
@@ -114,10 +117,13 @@ pub struct GatewayCreate {
     generation: u64,
     tun: TunDevice,
     /// Host policy for privileged tests on a shared daemon requires every
-    /// container to carry `vprouter.test=<nonce>`. Only the compiled test
-    /// harness can add a label; the production body stays exactly closed.
-    #[cfg(test)]
-    test_label: Option<(String, String)>,
+    /// container to carry `vprouter.test=<nonce>`. Only a test build of this
+    /// crate, or a dependent's lab build through the `lab` feature (which only
+    /// `vprouter-launch`'s dev-dependency enables), can add it. The key is
+    /// fixed and the value is a validated `LabelValue`, so even a lab build
+    /// has no free-form label; without the feature the field does not exist.
+    #[cfg(any(test, feature = "lab"))]
+    test_label: Option<LabelValue>,
 }
 impl GatewayCreate {
     pub fn new(
@@ -139,13 +145,15 @@ impl GatewayCreate {
             exit,
             generation,
             tun,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "lab"))]
             test_label: None,
         })
     }
-    #[cfg(test)]
-    fn with_test_label(mut self, key: &str, value: &str) -> Self {
-        self.test_label = Some((key.to_owned(), value.to_owned()));
+    /// Lab only: label this container `vprouter.test=<nonce>` so a shared
+    /// host daemon's test containers can be found and removed by label + ID.
+    #[cfg(any(test, feature = "lab"))]
+    pub fn with_test_label(mut self, nonce: LabelValue) -> Self {
+        self.test_label = Some(nonce);
         self
     }
     pub fn name(&self) -> &ContainerName {
@@ -160,16 +168,16 @@ impl GatewayCreate {
     /// Canonical request body. Field-for-field the shape
     /// `vprouter_launch::evidence::container` re-verifies from Docker.
     pub fn body(&self) -> Result<Vec<u8>> {
-        #[cfg_attr(not(test), allow(unused_mut))]
+        #[cfg_attr(not(any(test, feature = "lab")), allow(unused_mut))]
         let mut labels = BTreeMap::from([
             (LABEL_DEPLOYMENT, self.deployment.as_str().to_owned()),
             (LABEL_EXIT, self.exit.as_str().to_owned()),
             (LABEL_GENERATION, self.generation.to_string()),
             (LABEL_ROLE, ROLE_GATEWAY.to_owned()),
         ]);
-        #[cfg(test)]
-        if let Some((key, value)) = &self.test_label {
-            labels.insert(key.as_str(), value.clone());
+        #[cfg(any(test, feature = "lab"))]
+        if let Some(nonce) = &self.test_label {
+            labels.insert(TEST_LABEL, nonce.as_str().to_owned());
         }
         let wire = Create {
             image: self.image.as_str(),
@@ -492,6 +500,23 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn the_lab_label_has_a_fixed_key_and_is_absent_by_default() {
+        let labels = |create: &GatewayCreate| {
+            let body: serde_json::Value = serde_json::from_slice(&create.body().unwrap()).unwrap();
+            body["Labels"].as_object().unwrap().clone()
+        };
+        let plain = labels(&request());
+        assert_eq!(plain.len(), 4);
+        assert!(!plain.contains_key(TEST_LABEL));
+        let labelled = labels(&request().with_test_label(LabelValue::parse("n0nce").unwrap()));
+        assert_eq!(labelled.len(), 5);
+        assert_eq!(labelled[TEST_LABEL], "n0nce");
+        // Every other label is untouched by the lab hook.
+        for (key, value) in &plain {
+            assert_eq!(&labelled[key], value);
+        }
+    }
+    #[test]
     fn closed_identifiers_refuse_names_short_ids_and_foreign_charsets() {
         let hex = "a".repeat(64);
         assert_eq!(ContainerId::parse(&hex).unwrap().as_str(), hex);
@@ -711,7 +736,7 @@ mod tests {
             TunDevice::Absent,
         )
         .unwrap()
-        .with_test_label("vprouter.test", &nonce);
+        .with_test_label(LabelValue::parse(&nonce).unwrap());
         let client = super::super::DockerClient::default();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

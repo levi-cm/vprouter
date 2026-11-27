@@ -5,6 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Lab-only: `GatewayCreate::with_test_label` (fixed key `vprouter.test`).
+# Enabled only by `vprouter-launch`'s dev-dependency, so no production build
+# of any crate can label a container.
+lab = []
+
 [dependencies]
 vprouter-core = { path = "../vprouter-core" }
 serde.workspace = true

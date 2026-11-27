@@ -440,21 +440,46 @@ impl Ladder for Running<'_> {
         exit.publisher_poll()?;
         Ok(())
     }
+    /// Every stop stage except the container, on all three shapes of this
+    /// ladder: still climbing, PARKED at `enrollment_required`, or serving.
+    ///
+    /// The verbs themselves live in `attachment/operational/running/stop.rs`
+    /// (WP-Q request R1); this is only the mapping, and it is deliberately
+    /// total - a stage is either a ladder verb or the container. `Absent`
+    /// comes back for a resource this lifecycle never created, which is not a
+    /// refusal: the engine carries on to the next stage and reaches the
+    /// container stop, which is the whole point of the request.
+    ///
+    /// The ladder's four verbs are bounded by 16 s in total and the container
+    /// stop by 28 s, so the complete stop half fits the owner's 45 s
+    /// heartbeat contract with the engine's forced beat before every stage
+    /// (`running/stop.rs` asserts both; `guard-lifecycle.md` shows the sum).
     fn stop(&mut self, stage: StopStage) -> Step<Stopped> {
-        match (stage, &mut self.exit) {
-            // The only stop verb `running.rs` exposes: quarantine with every
-            // resource kept, and a readback of the policy stage.
-            (StopStage::ScopesOffline, Some(exit)) => {
-                exit.enter_offline()?;
-                Ok(Stopped::Done)
-            }
-            // No LocalAPI withdraw, monitor stop or daemon stop verb exists on
-            // `OperationalExit`, and `PendingOperation` has none at all (a
-            // parked ladder holds the Offline scopes and the `Unenrolled`
-            // daemon). Requested from WP-R; refusing is the honest answer,
-            // and the engine stops the stop half here, before the container.
-            _ => Err(StepError::Unavailable(Seam::Supervision)),
-        }
+        use super::super::attachment::operational::running::stop::{Stop, StopVerb};
+        let verb = match stage {
+            StopStage::LocalApiWithdraw => StopVerb::Withdraw,
+            StopStage::ScopesOffline => StopVerb::Offline,
+            StopStage::MonitorStop => StopVerb::Monitor,
+            StopStage::DaemonStop => StopVerb::Daemon,
+            // The container is the OWNER's resource, stopped by the guard's
+            // own confined verb (integrator D1). This ladder never created
+            // one, and `Driver::stop` routes the stage there, not here.
+            StopStage::ContainerStop => return Ok(Stopped::Absent),
+        };
+        // Prefer the serving half: `PendingOperation::poll` moves the native
+        // into the `OperationalExit` and leaves the pending handle hollow, and
+        // a hollow handle answers `Absent` to everything.
+        let stopped = match (&mut self.exit, &mut self.pending) {
+            (Some(exit), _) => exit.stop(verb)?,
+            (None, Some(pending)) => pending.stop(verb)?,
+            // Neither half exists: nothing was ever built, and a ladder that
+            // cannot say what it holds does not get to report a stop.
+            (None, None) => return Err(Error::Interrupted.into()),
+        };
+        Ok(match stopped {
+            Stop::Done => Stopped::Done,
+            Stop::Absent => Stopped::Absent,
+        })
     }
 }
 

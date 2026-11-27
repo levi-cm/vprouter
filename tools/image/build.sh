@@ -43,7 +43,9 @@ python3 -I -B "$root/tools/image/verify_context.py" \
     --manifest "$manifest" >&2
 
 iid=$(mktemp)
-trap 'rm -f "$iid"' EXIT
+# `|| true`: with a privilege wrapper the iidfile is written by root, so the
+# cleanup may be refused. It is a mktemp file in a sticky directory either way.
+trap 'rm -f "$iid" 2>/dev/null || true' EXIT
 # --network=none: no build step may reach the network. --pull=false: no base
 # is ever fetched. --no-cache: never reuse a layer built from other bytes.
 "$docker" build \

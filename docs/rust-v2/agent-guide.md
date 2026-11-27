@@ -223,10 +223,36 @@ systemd gets one template unit:
 /etc/systemd/system/vprouter-v2-owner@.service    0644 root:root
 ```
 
+plus the directory its stdio goes to:
+
+```text
+/var/log/vprouter-v2-<d>/                         0700 root:root
+```
+
 It carries no `[Install]` section, so `systemctl enable` has nothing to link and
-nothing starts at boot. The instance is the digest, so the owner's control group
-is `/system.slice/vprouter-v2-owner@<d>.service` — exactly what
-`verify_owner_service` demands, and why the unit sets no `Slice=`. The unit also
+nothing starts at boot. The instance is the digest, and the owner's control group
+must be `/system.slice/vprouter-v2-owner@<d>.service` exactly — what
+`verify_owner_service` demands. Two directives are load-bearing for that, both
+measured on live R2 (Debian 13 trixie, systemd 257.13-1~deb13u1, kernel
+6.12.113+deb13-cloud-amd64):
+
+- **`Slice=system.slice`.** systemd derives a template instance's default slice
+  from the template prefix, not from `system.slice`. With no `Slice=` line the
+  owner landed in `/system.slice/system-vprouter\x2dv2\x2downer.slice/<unit>`
+  and exited 1 at `detect: UnsupportedPlatform` before publishing anything.
+- **`StandardOutput=`/`StandardError=append:/var/log/vprouter-v2-<d>/owner.log`.**
+  `inventory::verify` (`crates/vprouter-launch/src/inventory.rs:610-622`) refuses
+  any descriptor ≤ 2 whose mode is `S_IFSOCK` (`rejected_stdio_fd`), and
+  `systemd::manager` (`supervision/systemd.rs:247-249`) runs that check before
+  its first D-Bus call. systemd's default `journal` stdio is a journald AF_UNIX
+  socket on fd 2 (measured: `/proc/self/fd/2=socket`), so the owner exited 1 at
+  `detect: DescriptorPolicy`. `append:` gives a regular file, which is admitted.
+  `LogsDirectory=` is deliberately not used to create that directory: an exec
+  directory may be backed by a mount namespace, and `Domains::verify_owner`
+  compares the owner's mnt/net/user/pid namespace identity against PID 1. The
+  directory is an ownership-manifest entry instead, exactly as on the runit side.
+
+The unit also
 sets no `NoNewPrivileges=`, no empty `CapabilityBoundingSet=`, no seccomp-implying
 directive and no `ProtectSystem=`/`ProtectHome=`/`PrivateTmp=`/`UMask=`: the
 owner's `HostRole::Setup` credentials require `NoNewPrivs: 0`, `Seccomp: 0`, one
@@ -260,7 +286,7 @@ link alone starts nothing.
 | restart | `Restart=on-failure`, `RestartSec=5` | runsv re-runs `run`; `finish` sleeps 5 s after a nonzero exit |
 | stop | `systemctl stop …`, SIGTERM then `TimeoutStopSec=30` then SIGKILL | `sv down vprouter-v2-owner-<d>` |
 | stop verification | `ExecStopPost=vprouter-owner finish --manager systemd --deployment %i` | `./finish` → `vprouter-owner finish --manager runit --deployment <d> "$1" "$2"` |
-| logs | journald, `journalctl -u vprouter-v2-owner@<d>` | `svlogd -tt`, so `/var/log/vprouter-v2-<d>/current` plus its rotated `@…` files |
+| logs | `/var/log/vprouter-v2-<d>/owner.log` (`append:`; **not** journald — see the stdio rule above). `journalctl -u vprouter-v2-owner@<d>` still carries systemd's own messages about the unit | `svlogd -tt`, so `/var/log/vprouter-v2-<d>/current` plus its rotated `@…` files |
 
 runsv calls `./finish` with exactly two arguments, the exit code (or `-1`) and
 the wait-status low byte; `parse_finish_args` refuses any other arity. Stopping
@@ -324,19 +350,42 @@ with a typed snake_case reason, even when `--json` was not requested.
 
 ### What remains NOT_TESTED
 
-- No live supervision of either manager has been run. No unit or service
-  directory was installed, enabled, started or stopped on a real host, and
-  `./check`, `./finish`, `sd_notify` readiness and the 90 s watchdog have never
-  been exercised by systemd or runsv. `preflight()` keeps
-  `runit_native_cgroup_watchdog_readiness` blocked; it is lifted only after R1
-  live evidence, never on the strength of these templates.
-- `vprouter-owner` and `vprouter-worker-enroll` are declared in `BINARIES` but
-  are built by other work packages, so the generated templates currently name
-  binaries that do not exist.
+- Live supervision has now been run in the KVM live lab on both managers
+  (2026-11-27, WP-T: see [`deploy.md`](deploy.md) for the runs and numbers).
+  What that evidence does and does not cover:
+  - **R1 (runit):** the service directory was installed, started, observed,
+    `kill -9`-crashed and restarted by runsv, stopped with `sv down`, and both
+    `check` and `finish` were run. The owner publishes `blocked
+    guard_unavailable`, feeds its watchdog at the 15 s cadence, and at
+    `READINESS_BOUND` exits 1 with `failed stop_quarantine_unverified`.
+    `check` returns 1 (`NotSupervised`) and `finish` returns 1
+    (`unverified (StopVerifier)`).
+  - **R2 (systemd):** the unit was installed and started, but the owner exits
+    ≈24 ms in at `Manager::probe_removal` and publishes nothing, so
+    `sd_notify` readiness and the 90 s watchdog are still **NOT_TESTED** on
+    systemd. Two product changes are needed before that step is reachable
+    (the deployment cgroup subtree is never created on the systemd path, and
+    the sd_notify socket is not registered in the descriptor inventory).
+  - **SUPERVISED has never been observed on either manager**, and no readiness
+    or containment claim follows from these runs. `preflight()` keeps
+    `runit_native_cgroup_watchdog_readiness` blocked: R1 evidence of a *typed
+    refusal* is not evidence of runit readiness parity.
+- The gateway container has never been started: the lab loads and identifies
+  the image only. A pin record built on a containerd image store does not
+  describe the same image to a classic-store daemon (measured on R2), so a pin
+  record has to be produced by the daemon that will run the image.
+- `vprouter-owner` and `vprouter-worker-enroll` are declared in `BINARIES`.
+  They now build and were installed into the live lab from a locally built
+  bundle marked `LAB_DEPLOYMENT_ONLY` (one target, rustc 1.99.0, glibc-static
+  instead of the two pinned musl targets on 1.97.0), which is a deviation
+  record and not a release.
 - Every per-exit field of `status.json` is `not_tested` until a live owner
   verifies it. This bare host runs iptables 1.8.11 in legacy mode and is refused
   with `host_firewall_legacy_unsupported`, so no READY document has ever been
-  observed here.
+  observed here. In the lab guests (nf_tables) the confined admission probe does
+  return `Admitted` on R1, and the document that follows is still
+  `blocked guard_unavailable` with every per-exit field `not_tested`: no READY
+  document has been observed anywhere.
 - Release artifacts remain unsigned and the ELF packaging is fixture-only;
   nothing here certifies a reproducible build, ARM support or release readiness.
 

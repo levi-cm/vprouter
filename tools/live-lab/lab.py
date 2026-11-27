@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import ll_deploy  # noqa: E402
 import ll_faults  # noqa: E402
 import ll_guard  # noqa: E402
 import ll_images  # noqa: E402
@@ -416,6 +418,63 @@ def control_fault(lab: Lab, guest: str, name: str, params: dict, revert: bool, d
 # -------------------------------------------------------------------- main
 
 
+# --------------------------------------------------------------------- deploy
+
+
+def _gateway_reference(pin: pathlib.Path) -> str:
+    """The pinned image reference the deployed configuration must name.
+
+    Accepts the whole output of ``tools/image/pin_record.py`` or just its
+    ``record``. A ``<repo>@sha256:`` repo digest is preferred because that is
+    the form a registry-less daemon can resolve locally; the bare
+    ``sha256:<id>`` form is the fallback for an image store that published no
+    repo digest. Both are accepted by ``Configuration::pinned_image``.
+    """
+    document = read_json(pin)
+    record = document.get("record", document)
+    for candidate in record.get("repo_digests") or []:
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}", candidate):
+            return candidate
+    identifier = record.get("image_id") or ""
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", identifier):
+        return identifier
+    raise LabError(f"{pin}: no usable pinned image reference (need a repo digest or an image id)")
+
+
+def cmd_deploy(lab: Lab, guest: str, bundle: pathlib.Path, image: pathlib.Path,
+               pin: pathlib.Path, release: str | None, observe: int, keep: bool,
+               load: int) -> dict:
+    """Install and exercise one deployment in a router guest.
+
+    The whole sequence runs inside the guest; the host only drives ssh and scp.
+    The caller wraps this in ``lab.guarded``, so a host snapshot is taken
+    before the first ssh and after the last one.
+    """
+    if guest not in ll_deploy.MANAGERS:
+        raise LabError(f"deploy targets {sorted(ll_deploy.MANAGERS)}, not {guest}")
+    for path in (bundle, image, pin):
+        if not path.exists():
+            raise LabError(f"{path} does not exist")
+    run_dir = lab.run_dir()
+    known_hosts, key = lab.keys()
+    shell = ll_deploy.GuestShell(lab.spec(guest)["ssh_port"], known_hosts, key, runner=run)
+    name = release or f"lab-{lab.run_id.lower().replace('run-', '', 1)[:40].strip('-')}"
+    record = ll_deploy.deploy(shell, run_dir, guest, bundle, image,
+                              _gateway_reference(pin), name,
+                              observe_seconds=observe, keep=keep, load=load)
+    return {"guest": guest, "manager": record["manager"], "release": name,
+            "load": record.get("load"),
+            "digest": record["digest"], "gateway_image": record["gateway_image"],
+            "install": record.get("install", {}).get("ok"),
+            "timeline": {k: record.get("timeline", {}).get(k) for k in
+                         ("admission_result_s", "supervised_s", "phases", "reasons",
+                          "restarts_observed", "republish")},
+            "crash": record.get("crash"), "stop": record.get("stop"),
+            "cleanup": record.get("cleanup"),
+            "verdict": record.get("verdict", {"verdict": "INCOMPLETE"}),
+            "artefacts": [f"{guest}-deploy.json", f"{guest}-deploy-samples.txt"]}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lab.py", description=__doc__.split("\n\n")[0])
     p.add_argument("--lab-root", type=pathlib.Path, default=pathlib.Path(
@@ -458,6 +517,21 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--param", action="append", default=[])
     c.add_argument("--revert", action="store_true")
     c.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("deploy", help="install and exercise a deployment in a router guest")
+    s.add_argument("guest", choices=tuple(sorted(ll_deploy.MANAGERS)))
+    s.add_argument("--bundle", type=pathlib.Path, required=True,
+                   help="directory holding the built binaries")
+    s.add_argument("--image", type=pathlib.Path, required=True,
+                   help="docker save tar of the gateway image")
+    s.add_argument("--pin", type=pathlib.Path, required=True,
+                   help="image pin record (tools/image/pin_record.py output)")
+    s.add_argument("--release", help="release directory name (default: derived from the run id)")
+    s.add_argument("--observe", type=int, default=ll_deploy.OBSERVE_SECONDS,
+                   help="seconds to sample the owner after starting it")
+    s.add_argument("--keep", action="store_true",
+                   help="leave the deployment installed in the guest")
+    s.add_argument("--load", type=int, default=0, metavar="N",
+                   help="run N self-limiting busy loops in the guest while measuring")
     s = sub.add_parser("report", help="write the redacted report for the run")
     s.add_argument("--forbid-file", type=pathlib.Path, action="append", default=[],
                    help="file whose content must not appear in the report (checked, never printed)")
@@ -530,6 +604,12 @@ def main(argv: list | None = None) -> int:
                         args.revert, args.dry_run)
                 _print(out)
                 return 0 if out.get("exit", 0) == 0 else 1
+        elif args.cmd == "deploy":
+            out = g(f"deploy-{args.guest}", cmd_deploy, lab, args.guest, args.bundle,
+                    args.image, args.pin, args.release, args.observe, args.keep,
+                    args.load)
+            _print(out)
+            return 0 if out["verdict"]["verdict"] in ("BLOCKED_AS_EXPECTED", "SUPERVISED") else 1
         elif args.cmd == "report":
             forbidden = []
             for path in args.forbid_file:

@@ -43,6 +43,8 @@ PROGRAMS = {
     '/usr/local/bin/vprouter-worker-monitor': b'#!synthetic-monitor\n',
     '/usr/local/bin/tailscaled': b'#!synthetic-tailscaled\n',
 }
+#: How many cases `lab_cases` reports.
+LAB_CASES = 8
 DIRECTORIES = {'rootfs/tmp', 'rootfs/state', 'rootfs/run', 'rootfs/proc', 'rootfs/dev/net'}
 
 
@@ -184,6 +186,114 @@ STAGE_TAMPERS = {
 }
 
 
+STAGE_LAB = ROOT / 'tools/image/stage_lab_context.py'
+
+
+def elf(machine=62, kind=2):
+    """A minimal valid static ELF: one PT_LOAD, no PT_INTERP, no PT_DYNAMIC.
+
+    `tools/image/stage_lab_context.py` applies the release path's own
+    `static_elf`/`role_image` profiles, so the lab cases need real ELF shape
+    rather than the synthetic payloads above.
+    """
+    import struct
+    data = bytearray(120)
+    data[:7] = b'\x7fELF\x02\x01\x01'
+    struct.pack_into('<HHIQQQIHHHHHH', data, 16, kind, machine, 1, 0, 64, 0, 0, 64, 56, 1,
+                     0, 0, 0)
+    struct.pack_into('<IIQQQQQQ', data, 64, 1, 5, 0, 0, 0, 120, 120, 4096)
+    return bytes(data)
+
+
+def stage_lab(binaries, out):
+    return subprocess.run(
+        [sys.executable, '-I', '-B', str(STAGE_LAB), '--binaries', str(binaries),
+         '--out', str(out)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+
+
+def lab_binaries(where, mutate=None):
+    """A directory of minimal valid programs under the names the stager wants."""
+    where.mkdir(parents=True, exist_ok=True)
+    for name in ('vprouter-gateway-init', 'vprouter-worker-observe',
+                 'vprouter-worker-monitor'):
+        path = where / name
+        path.write_bytes(elf())
+        path.chmod(0o755)
+    if mutate:
+        mutate(where)
+    return where
+
+
+def lab_cases(work):
+    """The LAB staging path (tools/image/stage_lab_context.py).
+
+    It must go through the unmodified verifier, and it must never produce
+    something a report could read as the reviewed bundle.
+    """
+    failures = []
+    good = stage_lab(lab_binaries(work / 'lab-bin'), work / 'lab-context')
+    if good.returncode:
+        failures.append(('a lab context stages', good.stdout.decode()))
+        return failures
+    context = work / 'lab-context'
+    manifest = next(context.glob('programs-lab-*.json'))
+    result = subprocess.run(
+        [sys.executable, '-I', '-B', str(VERIFY), '--context', str(context),
+         '--containerfile', str(CONTAINERFILE), '--manifest', str(manifest)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    if result.returncode:
+        failures.append(('the unmodified verifier accepts a lab context',
+                         result.stdout.decode()))
+    else:
+        print('accepted: a lab context, through the unmodified verifier')
+
+    inventory = json.loads((context / 'inventory.json').read_bytes())
+    claims = {'reviewed': False, 'lab_only': True, 'production_ready': False,
+              'identity_state_included': False}
+    wrong = {k: inventory.get(k) for k, v in claims.items() if inventory.get(k) is not v}
+    if wrong:
+        failures.append(('a lab context never claims to be reviewed', repr(wrong)))
+    elif sorted(d['id'] for d in inventory['deviations']) != [
+            'ca_bundle_absent', 'no_upstream_base', 'reviewed_programs',
+            'tailscaled_absent']:
+        failures.append(('a lab context names every deviation',
+                         repr(inventory['deviations'])))
+    else:
+        print('accepted: a lab context declares every deviation and no review')
+
+    reviewed = ROOT / 'docs/rust-v2/programs-amd64.json'
+    if reviewed.is_file() and inventory['program_manifest_sha256'] == \
+            digest(reviewed.read_bytes()):
+        failures.append(('a lab bundle hash is not the reviewed one', 'they are equal'))
+    elif 'tailscale' in inventory['source_index'] or 'sha256:' in inventory['source_index']:
+        failures.append(('lab provenance labels imply no upstream base',
+                         inventory['source_index']))
+    else:
+        print('accepted: a lab bundle hash and labels cannot pass for the reviewed ones')
+
+    # Shape refusals. Each is a program a gateway image must never hold.
+    refusals = {
+        'a dynamically linked program': lambda w: (w / 'vprouter-worker-observe')
+            .write_bytes(elf(kind=3)),
+        'a program that is not an ELF': lambda w: (w / 'vprouter-worker-monitor')
+            .write_bytes(b'#!/bin/sh\nexit 0\n'),
+        'a program for another architecture': lambda w: (w / 'vprouter-gateway-init')
+            .write_bytes(elf(machine=183)),
+        'a symlinked program': lambda w: (
+            (w / 'vprouter-gateway-init').unlink(),
+            (w / 'vprouter-gateway-init').symlink_to(w / 'vprouter-worker-observe')),
+        'a missing program': lambda w: (w / 'vprouter-worker-monitor').unlink(),
+    }
+    for i, (reason, mutate) in enumerate(refusals.items()):
+        binaries = lab_binaries(work / f'lab-bad-{i}', mutate)
+        if stage_lab(binaries, work / f'lab-bad-context-{i}').returncode == 0:
+            failures.append((reason, 'the stager accepted it'))
+        else:
+            print(f'refused:  {reason} in a lab context')
+    return failures
+
+
 def build(nonce, docker):
     with tempfile.TemporaryDirectory(prefix='vprouter-image-build-') as work:
         context = stage(Path(work) / 'context')
@@ -229,11 +339,13 @@ def main():
                 failures.append((reason, 'verifier accepted it'))
             else:
                 print(f'refused:  {reason}')
+        lab = lab_cases(Path(work) / 'lab')
+        failures += lab
     for reason, detail in failures:
         print(f'FAIL: {reason}: {detail}', file=sys.stderr)
     if failures:
         raise SystemExit(f'{len(failures)} case(s) failed')
-    print(f'{1 + len(TAMPERS) + len(STAGE_TAMPERS)} cases passed')
+    print(f'{1 + len(TAMPERS) + len(STAGE_TAMPERS) + LAB_CASES} cases passed')
     if args.build:
         build(args.build, args.docker)
 

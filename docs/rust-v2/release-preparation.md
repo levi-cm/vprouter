@@ -129,12 +129,34 @@ thread and the full host capability set, so `NoNewPrivileges=`,
 `RestrictAddressFamilies=` would make the owner refuse its own credentials, and
 `ProtectSystem=`, `ProtectHome=`, `PrivateTmp=` or `UMask=0077` would break the
 published 0644 `status.json` and operator-chosen absolute state directories.
-`ProtectControlGroups=` would break the cgroupfs removal probe and `Slice=`
-would move the owner out of the `/system.slice/<unit>` path
-`verify_owner_service` (crates/vprouter-launch/src/supervision/systemd.rs:44)
-requires. There is no `[Install]` section, so
-`systemctl enable` has nothing to link and nothing starts without an explicit
-`systemctl start`.
+`ProtectControlGroups=` would break the cgroupfs removal probe. There is no
+`[Install]` section, so `systemctl enable` has nothing to link and nothing
+starts without an explicit `systemctl start`.
+
+Two directives that earlier drafts left out are **required**, and both were
+found by running the owner under live systemd (WP-T, R2: Debian 13 trixie,
+systemd 257.13-1~deb13u1, kernel 6.12.113+deb13-cloud-amd64):
+
+- `Slice=system.slice`. `verify_owner_service`
+  (crates/vprouter-launch/src/supervision/systemd.rs:44-78) requires the unit's
+  control group to be `/system.slice/<unit>` and `Domains::verify_owner`
+  (supervision.rs:491-499) requires the owner's own `/proc/self/cgroup` to be
+  `0::/system.slice/<unit>`. systemd puts a template instance in a slice derived
+  from the template prefix, so with no `Slice=` the owner landed in
+  `/system.slice/system-vprouter\x2dv2\x2downer.slice/<unit>` and exited 1 at
+  `detect: UnsupportedPlatform` without publishing anything. Omitting the
+  directive is what breaks the requirement; naming it is what satisfies it.
+- `StandardOutput=append:/var/log/vprouter-v2-<digest>/owner.log` and the same
+  `StandardError=`. `inventory::verify`
+  (crates/vprouter-launch/src/inventory.rs:610-622) refuses any descriptor ≤ 2
+  whose mode is `S_IFSOCK`, and `systemd::manager` (supervision/systemd.rs:247-249)
+  runs that check before its first D-Bus call. systemd's default `journal` stdio
+  is a journald AF_UNIX socket on fd 2 (measured `/proc/self/fd/2=socket`), so
+  the owner exited 1 at `detect: DescriptorPolicy`; `append:` gives a regular
+  file. The log directory is an ownership-manifest entry (0700 root:root, the
+  same path runit's `svlogd` writes), not a `LogsDirectory=`: an exec directory
+  may be backed by a mount namespace, which `Domains::verify_owner` would refuse
+  as a namespace mismatch.
 
 The runit directory ships `down`, so linking it into `/var/service` starts
 nothing, plus a `/bin/sh` `run` (`exec 2>&1` then `exec … run`), a `finish` that

@@ -65,11 +65,44 @@ pub(crate) struct Receipts {
 }
 
 /// A5 result: a digest over the secret-free public observation of all three
-/// scopes plus the stable projection of DATA's `PublicWireguard`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// scopes plus the stable projection of DATA's `PublicWireguard`, carrying the
+/// audited evidence and the baseline that accepted it.
+///
+/// Not `Copy`: the evidence owns its snapshot rows. `Clone` instead, so the
+/// operational continuation can keep an audit while the owner keeps its own.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PublicAudit {
     digest: [u8; 32],
     observed_at: f64,
+    /// The audited evidence and the socket-free A4 baseline it was accepted
+    /// against. The operational continuation reaches the daemon-shape grammar
+    /// through these (`audit.rs` `PublicStructure`), because `BoundLinks`
+    /// itself keeps live custody and stays inside this continuation.
+    ///
+    /// `None` only for [`PublicAudit::lab`]: a synthesized audit has no plan,
+    /// no namespace and no observation to project, so it can never pin, verify
+    /// or health-check a daemon shape. That is a typed refusal, not a bypass.
+    public: Option<Public>,
+}
+
+/// The public, socket-free pair A5 retains: one audited evidence set and the
+/// baseline that accepted it, kept together so the two cannot desync.
+///
+/// Public facts only: no key, no socket, no host model, no readiness boolean.
+/// Holding one is not a verdict - every method on the baseline still has to
+/// accept the evidence again.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Public {
+    baseline: vprouter_network::PublicBaseline,
+    evidence: vprouter_network::PublicEvidence,
+}
+impl Public {
+    pub(crate) fn baseline(&self) -> &vprouter_network::PublicBaseline {
+        &self.baseline
+    }
+    pub(crate) fn evidence(&self) -> &vprouter_network::PublicEvidence {
+        &self.evidence
+    }
 }
 impl PublicAudit {
     pub(crate) fn digest(&self) -> [u8; 32] {
@@ -78,11 +111,20 @@ impl PublicAudit {
     pub(crate) fn observed_at(&self) -> f64 {
         self.observed_at
     }
+    /// The audited evidence and its baseline, or `None` for a lab audit.
+    pub(crate) fn public(&self) -> Option<&Public> {
+        self.public.as_ref()
+    }
+    /// The audited public evidence alone (WP-N request (a)).
+    pub(crate) fn evidence(&self) -> Option<&vprouter_network::PublicEvidence> {
+        self.public.as_ref().map(Public::evidence)
+    }
     #[cfg(test)]
     pub(crate) fn lab(digest: [u8; 32], observed_at: f64) -> Self {
         Self {
             digest,
             observed_at,
+            public: None,
         }
     }
 }
@@ -214,8 +256,32 @@ fn audit_digest(
 }
 
 /// A5: host model + transport metadata + DATA through `ObservedData` (read,
-/// one bounded confined sample, read), then the planned public identity.
+/// bounded confined sample, read), then the planned public identity.
 /// Must leave the parent `pristine()`; a tainted parent is a refusal.
+///
+/// Collects `MAX_EVIDENCE_SAMPLES` (2) DATA observations, not one. An audit
+/// needs one, but the operational pin (`PublicBaseline::pin_daemon_observed`)
+/// needs exactly two agreeing shapes in **one** evidence set before a
+/// transitional one can become the retained daemon baseline, and this is the
+/// only collection the `Driver` seam performs. Both reads are on the
+/// `observe_public`/`WireguardObserver` path, so the second sample is one more
+/// bounded confined child and issues no GetDevice here either: the taint
+/// inventory is unchanged and the fences below still hold.
+///
+/// A5 and the operational re-audits reach this producer through the SAME
+/// `Driver::audit` seam, and only A5 may require DATA to still be at the A4
+/// bootstrap shape: by the time the ladder re-audits, it has launched the
+/// pinned daemon into DATA and that shape is gone. The two are told apart by
+/// the one fact that distinguishes them structurally - the DATA observer is
+/// adopted inside the A5 step itself and lives exactly as long as the
+/// activation, so `ObservedData::activation_unaudited` is true for A5 and for
+/// nothing else. A re-audit therefore drops only the bootstrap-shape
+/// requirement; the live host model, the TRANSPORT baseline and the planned
+/// public device identity are re-proved on every call, and the DATA shape is
+/// re-judged against the shape the stage pinned by `audit.rs`
+/// `PublicStructure::{pin, verify, health}` over this very evidence. Nothing
+/// is relaxed: the composite operational verdict is the same one
+/// `BoundStructure` reaches with `BoundLinks` in hand.
 pub(crate) fn audit_public(
     links: &BoundLinks,
     host: &mut NativeNetwork,
@@ -225,14 +291,30 @@ pub(crate) fn audit_public(
     if !vprouter_core::secret_boundary::pristine() {
         return Err(ActivationError::Tainted);
     }
-    let observed = links.audit_public(host, transport, data).map_err(network)?;
+    let activation = data.activation_unaudited();
+    let (evidence, baseline) = links
+        .observe_public_evidence(host, transport, data)
+        .map_err(network)?;
+    let observed = if activation {
+        baseline.audit_observed(&evidence)
+    } else {
+        baseline.audit_identity(&evidence)
+    }
+    .map_err(network)?;
     if !vprouter_core::secret_boundary::pristine() {
         return Err(ActivationError::Tainted);
     }
-    Ok(PublicAudit {
+    let audit = PublicAudit {
         digest: audit_digest(links, &observed)?,
         observed_at: vprouter_core::health::boot_seconds(),
-    })
+        public: Some(Public { baseline, evidence }),
+    };
+    if activation {
+        // Only after the strict A5 verdict was accepted: a refused A5 must not
+        // turn the next attempt into a re-audit.
+        data.claim_activation_audit();
+    }
+    Ok(audit)
 }
 
 #[cfg(test)]
@@ -259,6 +341,25 @@ mod tests {
     fn ids() -> Identities {
         ([(1, 10), (1, 11), (1, 12)], [4, 5, 6])
     }
+    /// The widened A5 result: the digest and the observation anchor are the
+    /// audit's identity, and the audited evidence travels with it so a
+    /// continuation that has lost reach of `BoundLinks` can still re-judge a
+    /// daemon shape. A synthesized lab audit carries no evidence at all, which
+    /// is why `audit.rs` `PublicStructure::{pin, verify, health}` refuse for a
+    /// fake driver instead of falling back to a tainting read.
+    #[test]
+    fn a_public_audit_round_trips_its_digest_anchor_and_evidence() {
+        let audit = PublicAudit::lab([7; 32], 12.5);
+        assert_eq!(audit.digest(), [7; 32]);
+        assert_eq!(audit.observed_at(), 12.5);
+        assert!(audit.public().is_none());
+        assert!(audit.evidence().is_none());
+        // Not `Copy` any more: a clone is a full, equal copy of the audit.
+        assert_eq!(audit.clone(), audit);
+        assert_ne!(PublicAudit::lab([8; 32], 12.5), audit);
+        assert_ne!(PublicAudit::lab([7; 32], 12.6), audit);
+    }
+
     #[test]
     fn receipts_are_distinct_nonzero_and_must_match_the_journal() {
         let r = receipts_from(ids()).unwrap();

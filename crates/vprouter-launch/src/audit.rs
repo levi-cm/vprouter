@@ -391,9 +391,19 @@ impl Structure for BoundStructure<'_> {
 /// `ActivatedOwner::reaudit` re-runs the A5 seam, which is contractually
 /// secret-free (`kernel/activation.rs`: "Must stay secret-free: never
 /// `NativeNetwork::observe()` on DATA" - its product wiring is `observe_public`
-/// plus `PublicWireguard`). What reaches this process is therefore a digest over
-/// the public observation of all three scopes and an observation timestamp, and
-/// nothing that could taint the parent.
+/// plus `PublicWireguard`). What reaches this process is a digest over the
+/// public observation of all three scopes, an observation timestamp, and the
+/// audited `PublicEvidence` together with the socket-free `PublicBaseline`
+/// that A4 bound - public facts only, nothing that could taint the parent and
+/// no socket, host model or key.
+///
+/// Holding that pair is not a verdict. Every method below re-judges the
+/// freshly collected evidence against the baseline in THIS process, with the
+/// same grammar [`BoundStructure`] uses: `audit_observed` before a daemon
+/// exists, `pin_daemon_observed` over two agreeing shapes to pin one, and
+/// `audit_daemon_observed`/`audit_daemon_observed_health` afterwards. On top
+/// of that it keeps two fences `BoundStructure` has no need for: the A5 digest
+/// must not have changed, and the observation must be under two seconds old.
 pub(super) struct PublicStructure<'g, D: super::attachment::operational::activation::Driver> {
     owner: &'g mut super::attachment::operational::activation::ActivatedOwner<D>,
     /// The A5 digest this audit is bound to. Structural drift is a digest
@@ -416,7 +426,7 @@ impl<'g, D: super::attachment::operational::activation::Driver> PublicStructure<
     }
     /// One fresh secret-free audit, bound to the accepted A5 digest and to a
     /// two-second observation window (the same window host evidence gets).
-    fn fresh(&mut self) -> Result<f64> {
+    fn fresh(&mut self) -> Result<kernel::activation::PublicAudit> {
         let audit = self.owner.reaudit().map_err(|e| e.launch())?;
         let now = vprouter_core::health::boot_seconds();
         let at = audit.observed_at();
@@ -429,7 +439,22 @@ impl<'g, D: super::attachment::operational::activation::Driver> PublicStructure<
         if !vprouter_core::secret_boundary::pristine() {
             return Err(Error::OwnershipMismatch);
         }
-        Ok(at)
+        Ok(audit)
+    }
+    /// The fresh evidence and the baseline that must accept it.
+    ///
+    /// A fake driver's `PublicAudit::lab` carries neither: it has no plan, no
+    /// namespace and no observation to project, so it can never pin, verify or
+    /// health-check a daemon shape. That is a typed refusal, not a bypass -
+    /// falling back to the privileged `pin_daemon_metadata` would issue a
+    /// GetDevice and taint the operational parent for life, ending every later
+    /// confined sample.
+    fn observed(&mut self) -> Result<kernel::activation::PublicAudit> {
+        let audit = self.fresh()?;
+        if audit.public().is_none() {
+            return Err(Error::LaunchUnavailable);
+        }
+        Ok(audit)
     }
 }
 impl<D: super::attachment::operational::activation::Driver> Structure for PublicStructure<'_, D> {
@@ -441,41 +466,59 @@ impl<D: super::attachment::operational::activation::Driver> Structure for Public
         let [host, transport, data] = self.owner.receipts().map_err(|e| e.launch())?.links;
         Ok((host, transport, data))
     }
+    /// O1: the three-scope bootstrap audit, re-judged here.
+    ///
+    /// A fake driver's audit carries no observation to re-judge, so for it the
+    /// digest, the window and the taint fence in `fresh` are the whole verdict.
     fn audit(&mut self) -> Result<()> {
-        self.fresh().map(|_| ())
+        let audit = self.fresh()?;
+        match audit.public() {
+            Some(public) => network(
+                "three_scope_structure",
+                public
+                    .baseline()
+                    .audit_observed(public.evidence())
+                    .map(|_| ()),
+            ),
+            None => Ok(()),
+        }
     }
-    fn pin(&mut self, _declaration: Option<vprouter_network::DaemonDeclaration>) -> Result<Shape> {
-        // INTEGRATION GAP (reported, not worked around). The grammar now
-        // exists and is secret-free: [`BoundStructure`] mints this receipt from
-        // `BoundLinks::pin_daemon_observed` over two agreeing DATA
-        // observations, and the operational stage holds exactly the inputs it
-        // needs - except that they live inside this owner's custody, and the
-        // only thing that crosses the `Driver` seam is `PublicAudit`, a digest
-        // and a timestamp.
-        //
-        // Closing it needs ONE additive change outside WP-N's ownership
-        // (reported in full): `kernel/activation.rs` `PublicAudit` carries the
-        // `vprouter_network::PublicEvidence` that `audit_public` already
-        // collects, and `ActivatedOwner::audit`/`reaudit` clone it instead of
-        // copying it. `Structure`, `Driver` and `ActiveAudit::over_receipts`
-        // all keep their signatures.
-        //
-        // Until then: refuse. Falling back to `pin_daemon_metadata` would
-        // issue a GetDevice and taint the operational parent for life, which
-        // ends every later confined sample - a far worse outcome than a typed
-        // `Unavailable`.
-        self.fresh()?;
-        Err(Error::LaunchUnavailable)
+    fn pin(&mut self, declaration: Option<vprouter_network::DaemonDeclaration>) -> Result<Shape> {
+        let audit = self.observed()?;
+        let public = audit.public().ok_or(Error::LaunchUnavailable)?;
+        // Two agreeing DATA observations from ONE collection: `audit_public`
+        // always samples `MAX_EVIDENCE_SAMPLES`, so a transitional shape
+        // cannot become the retained daemon baseline.
+        let links = network(
+            "pin_actual_daemon_shape",
+            public
+                .baseline()
+                .pin_daemon_observed(public.evidence(), declaration),
+        )?;
+        Ok(Shape::Links(links))
     }
-    fn verify(&mut self, _shape: &Shape) -> Result<()> {
-        self.fresh()?;
-        Err(Error::LaunchUnavailable)
+    fn verify(&mut self, shape: &Shape) -> Result<()> {
+        let daemon = shape.links()?;
+        let audit = self.observed()?;
+        let public = audit.public().ok_or(Error::LaunchUnavailable)?;
+        network(
+            "audit_actual_daemon_shape",
+            public
+                .baseline()
+                .audit_daemon_observed(public.evidence(), daemon)
+                .map(|_| ()),
+        )
     }
-    fn health(&mut self, _shape: &Shape) -> Result<(f64, f64)> {
-        // Same gap: the handshake age lives in the sampled `PublicWireguard`'s
-        // peer, which the digest-only A5 result does not carry.
-        self.fresh()?;
-        Err(Error::LaunchUnavailable)
+    fn health(&mut self, shape: &Shape) -> Result<(f64, f64)> {
+        let daemon = shape.links()?;
+        let audit = self.observed()?;
+        let public = audit.public().ok_or(Error::LaunchUnavailable)?;
+        network(
+            "operational_structure",
+            public
+                .baseline()
+                .audit_daemon_observed_health(public.evidence(), daemon),
+        )
     }
 }
 

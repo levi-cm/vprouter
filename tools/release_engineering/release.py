@@ -946,3 +946,174 @@ def build_recipe():
                                     'memory_admission', 'source_and_cache_path_remapping',
                                     'clean_source_binding', 'repeat_binary_build_comparison']})
     return result
+
+
+# ---------------------------------------------------------------------------
+# Lab deployment provenance (WP-T). This is NOT a release.
+#
+# `build_bundle` above is the release path: both pinned musl targets, all seven
+# binaries per target, the pinned 1.97.0 toolchain, an SBOM and an in-toto
+# statement. A live-lab deployment cannot satisfy it on a host that has one
+# target and a different rustc, and silently relaxing `build_bundle` would turn
+# a deviation into a pass. So the deployment path is separate, makes no release
+# claim, and accepts a divergence from the pinned recipe only together with an
+# explicit record of it: the divergence travels with the artefacts it describes
+# instead of living in a report that can drift away from them.
+
+DEPLOY_STATUS = 'LAB_DEPLOYMENT_ONLY'
+#: The pinned release recipe this deployment is compared against.
+PINNED_TOOLCHAIN = '1.97.0'
+
+
+def deviation(identifier, expected, actual, consequence):
+    """One recorded divergence from the pinned release recipe."""
+    require(isinstance(identifier, str) and re.fullmatch(r'[a-z][a-z0-9_]{2,47}', identifier),
+            'invalid deviation id')
+    values = (expected, actual, consequence)
+    require(all(isinstance(v, str) and 1 <= len(v) <= 240 and '\n' not in v for v in values),
+            'invalid deviation text')
+    return {'id': identifier, 'expected': expected, 'actual': actual, 'consequence': consequence}
+
+
+#: Deviation ids that `(toolchain, target)` determines completely. Each must be
+#: declared exactly when it applies: a record claiming a toolchain deviation
+#: while the document claims the pinned toolchain contradicts itself, so both
+#: directions are refused and an edited document cannot be re-derived.
+GOVERNED_DEVIATIONS = ('toolchain', 'target', 'target_set', 'libc')
+
+
+def required_deviations(toolchain, target):
+    """The governed deviation ids a deployment with this toolchain/target has."""
+    require(isinstance(toolchain, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', toolchain),
+            'invalid toolchain version')
+    require(isinstance(target, str) and
+            re.fullmatch(r'[a-z0-9_]+-[a-z0-9]+-[a-z0-9]+(-[a-z0-9]+)?', target), 'invalid target')
+    needed = set()
+    if toolchain != PINNED_TOOLCHAIN:
+        needed.add('toolchain')
+    if target not in TARGETS:
+        needed.add('target')
+        # The release recipe builds both targets; one is a partial deployment.
+        needed.add('target_set')
+    elif len(TARGETS) > 1:
+        needed.add('target_set')
+    if not target.endswith('-musl'):
+        needed.add('libc')
+    return needed
+
+
+def deploy_bundle(binaries, machine, target, commit, toolchain, builder, deviations):
+    """Shape-check locally built binaries for one live-lab deployment.
+
+    `binaries` maps a bare name in `BINARIES` (no target prefix: a deployment
+    is one architecture) to its bytes. Every binary goes through the same
+    `static_elf` profile the release path uses and every role image through
+    `role_image`, so a dynamically linked role binary is refused here too.
+    Nothing is installed, signed or approved: `release_ready` and `reviewed`
+    stay False, and every id in `required_deviations` must be declared.
+    """
+    require(isinstance(commit, str) and re.fullmatch('[0-9a-f]{40}', commit))
+    identifier(builder)
+    require(type(machine) is int and machine in (62, 183))
+    require(set(binaries) == set(BINARIES), 'missing/extra deployment binaries')
+    require(isinstance(deviations, (list, tuple)), 'deviations must be a list')
+    declared = []
+    for entry in deviations:
+        if isinstance(entry, dict):
+            require(sorted(entry) == ['actual', 'consequence', 'expected', 'id'],
+                    'a deviation record has exactly id/expected/actual/consequence')
+            declared.append(deviation(entry['id'], entry['expected'], entry['actual'],
+                                      entry['consequence']))
+        else:
+            declared.append(deviation(*entry))
+    ids = [d['id'] for d in declared]
+    require(len(set(ids)) == len(ids), 'duplicate deviation id')
+    needed = required_deviations(toolchain, target)
+    governed = set(ids) & set(GOVERNED_DEVIATIONS)
+    missing = sorted(needed - governed)
+    require(not missing, 'undeclared deviation from the pinned release recipe: ' + ','.join(missing))
+    contradictory = sorted(governed - needed)
+    require(not contradictory,
+            'deviation declared that this toolchain/target does not have: ' + ','.join(contradictory))
+    for name in BINARIES:
+        static_elf(binaries[name], machine)
+    for name in ROLE_BINARIES:
+        role_image(binaries[name], machine)
+    artifacts = [{'name': n, 'bytes': len(binaries[n]), 'sha256': digest(binaries[n])}
+                 for n in sorted(binaries)]
+    document = {'schema': 1, 'status': DEPLOY_STATUS, 'release_ready': False, 'reviewed': False,
+                'signature': 'UNSIGNED', 'source_commit': commit, 'toolchain': toolchain,
+                'pinned_toolchain': PINNED_TOOLCHAIN, 'target': target, 'machine': machine,
+                'builder': builder, 'artifacts': artifacts,
+                'deviations': sorted(declared, key=lambda d: d['id']),
+                'claim': 'locally-built-inputs-for-one-lab-deployment-not-a-release'}
+    document['sha256sums'] = ''.join(a['sha256'] + '  ' + a['name'] + '\n' for a in artifacts)
+    return document
+
+
+def verify_deploy_bundle(document, binaries):
+    """Re-derive a deployment document from the bytes it describes."""
+    require(isinstance(document, dict) and document.get('status') == DEPLOY_STATUS,
+            'not a lab deployment document')
+    rebuilt = deploy_bundle(binaries, document.get('machine'), document.get('target'),
+                            document.get('source_commit'), document.get('toolchain'),
+                            document.get('builder'), document.get('deviations') or [])
+    require(canonical(rebuilt) == canonical(document), 'foreign or modified deployment document')
+    return {'status': DEPLOY_STATUS, 'release_ready': False, 'reviewed': False,
+            'deviations': [d['id'] for d in rebuilt['deviations']]}
+
+
+# ---------------------------------------------------------------------------
+# The retired v1 unit's quarantine (WP-O request 4, release/host side).
+
+V1_RETIRED_UNIT = 'host/vprouter@.service'
+#: The bytes `docs/rust-v2/baseline-source-inventory.json` pins and the leak
+#: lab installs as its v1 input. Both files have other owners, so the
+#: `[Install]` defect cannot be deleted from the release side; it can only be
+#: named, refused on every v2 path, and given an operator remediation.
+V1_RETIRED_UNIT_SHA256 = '6e978aaf0c00858089a74f8dfd02f1379b08f7e7a1793e965beee233c33d551d'
+#: Where a `systemctl enable vprouter@<name>` symlink would survive.
+V1_ENABLE_DIRECTORY = '/etc/systemd/system/multi-user.target.wants'
+
+
+def v1_enable_link(name):
+    """True for a wants-directory entry that would start the retired v1 unit."""
+    return isinstance(name, str) and bool(re.fullmatch(r'vprouter@[^/]*\.service', name))
+
+
+def quarantine_v1_unit(data):
+    """Describe the retired v1 systemd template as a quarantined input.
+
+    Returns the defect, not a clean bill: `enable_section` stays True while the
+    pinned bytes still carry `[Install]`. The record exists so the live-lab
+    deployment can assert the consequence that matters on a real host - that no
+    `vprouter@*.service` enable symlink exists and no v2 file names the v1
+    path - without anyone having to remember the defect.
+    """
+    require(isinstance(data, bytes) and len(data) <= MAX_FILE)
+    try:
+        text = data.decode('utf-8')
+    except UnicodeError as exc:
+        raise ValueError('retired unit is not UTF-8') from exc
+    record = {
+        'path': V1_RETIRED_UNIT,
+        'sha256': digest(data),
+        'pinned_sha256': V1_RETIRED_UNIT_SHA256,
+        'bytes_pinned': digest(data) == V1_RETIRED_UNIT_SHA256,
+        'enable_section': '[Install]' in text,
+        'wanted_by': sorted(l.strip() for l in text.splitlines() if l.strip().startswith('WantedBy=')),
+        'on_v2_product_path': False,
+        'quarantine': 'migration-baseline-and-leak-lab-input-only',
+        'enable_directory': V1_ENABLE_DIRECTORY,
+        'remediation': ['systemctl disable --now vprouter@<name>.service',
+                        'rm -f ' + V1_ENABLE_DIRECTORY + '/vprouter@<name>.service',
+                        'rm -f /etc/systemd/system/vprouter@.service'],
+    }
+    # A generated v2 file may never carry these bytes or this path: prove it
+    # with the same guard the generated product files go through.
+    try:
+        require_product_path([{'path': V1_RETIRED_UNIT, 'content': text, 'mode': 0o644,
+                               'kind': 'file'}])
+    except ValueError:
+        return record
+    raise ValueError('retired v1 unit no longer trips the product-path guard')

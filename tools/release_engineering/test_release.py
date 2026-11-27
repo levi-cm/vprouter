@@ -1471,5 +1471,215 @@ class RoleImages(unittest.TestCase):
                 self.assertNotIn(host_side, r.ROLE_BINARIES)
 
 
+class LabDeployment(unittest.TestCase):
+    """`deploy_bundle` is the live-lab path: provenance, never a release."""
+    COMMIT = 'c8b9123' + '0' * 33
+    LAB_TARGET = 'x86_64-unknown-linux-gnu'
+    LAB_DEVIATIONS = (
+        {'id': 'toolchain', 'expected': 'rustc 1.97.0', 'actual': 'rustc 1.99.0',
+         'consequence': 'not the pinned recipe'},
+        {'id': 'target', 'expected': 'x86_64-unknown-linux-musl',
+         'actual': 'x86_64-unknown-linux-gnu', 'consequence': 'glibc static link'},
+        {'id': 'target_set', 'expected': 'both pinned targets', 'actual': 'amd64 only',
+         'consequence': 'no aarch64 artefact'},
+        {'id': 'libc', 'expected': 'musl', 'actual': 'glibc', 'consequence': 'see target'},
+    )
+
+    @classmethod
+    def binaries(cls):
+        return {name: ReviewELF.fixture(62) for name in r.BINARIES}
+
+    def build(self, **over):
+        kwargs = {'binaries': self.binaries(), 'machine': 62, 'target': self.LAB_TARGET,
+                  'commit': self.COMMIT, 'toolchain': '1.99.0', 'builder': 'wpt-lab',
+                  'deviations': list(self.LAB_DEVIATIONS)}
+        kwargs.update(over)
+        return r.deploy_bundle(**kwargs)
+
+    def test_a_deployment_never_claims_to_be_a_release(self):
+        doc = self.build()
+        self.assertEqual(doc['status'], 'LAB_DEPLOYMENT_ONLY')
+        self.assertIs(doc['release_ready'], False)
+        self.assertIs(doc['reviewed'], False)
+        self.assertEqual(doc['signature'], 'UNSIGNED')
+        self.assertEqual(doc['pinned_toolchain'], r.PINNED_TOOLCHAIN)
+        # No release vocabulary leaks in: an SBOM or in-toto statement would
+        # make a lab artefact look reviewable.
+        for release_only in ('sbom', 'statement', 'provenance', 'predicate'):
+            self.assertNotIn(release_only, doc)
+        self.assertEqual({a['name'] for a in doc['artifacts']}, set(r.BINARIES))
+        self.assertEqual(doc['sha256sums'].count('\n'), len(r.BINARIES))
+
+    def test_every_divergence_from_the_pinned_recipe_must_be_declared(self):
+        # The whole point: a mismatched toolchain or target cannot be built
+        # without the record that says so travelling with the artefacts.
+        for drop in ('toolchain', 'target', 'target_set', 'libc'):
+            kept = [d for d in self.LAB_DEVIATIONS if d['id'] != drop]
+            with self.subTest(dropped=drop):
+                with self.assertRaises(ValueError) as caught:
+                    self.build(deviations=kept)
+                self.assertIn(drop, str(caught.exception))
+        # A pinned-recipe build still has to declare the partial target set.
+        self.assertEqual(r.required_deviations('1.97.0', r.TARGETS[0]), {'target_set'})
+        self.assertEqual(r.required_deviations('1.97.0', r.TARGETS[1]), {'target_set'})
+        with self.assertRaises(ValueError):
+            self.build(toolchain='1.97.0', target=r.TARGETS[0], deviations=[])
+        # And the other direction: a governed deviation the build does not have
+        # is a contradiction, not extra honesty, so a document cannot be edited
+        # to claim the pinned recipe while still carrying its deviation record.
+        pinned = [d for d in self.LAB_DEVIATIONS if d['id'] == 'target_set']
+        self.assertEqual(self.build(toolchain='1.97.0', target=r.TARGETS[0],
+                                    deviations=pinned)['toolchain'], '1.97.0')
+        for extra in ('toolchain', 'target', 'libc'):
+            spurious = pinned + [d for d in self.LAB_DEVIATIONS if d['id'] == extra]
+            with self.subTest(spurious=extra):
+                with self.assertRaises(ValueError) as caught:
+                    self.build(toolchain='1.97.0', target=r.TARGETS[0], deviations=spurious)
+                self.assertIn(extra, str(caught.exception))
+        # An ungoverned id stays free: a build may record anything else it knows.
+        noted = list(self.LAB_DEVIATIONS) + [
+            {'id': 'reviewed_programs', 'expected': 'reviewed musl programs',
+             'actual': 'locally built', 'consequence': 'image is lab-only'}]
+        self.assertIn('reviewed_programs',
+                      [d['id'] for d in self.build(deviations=noted)['deviations']])
+
+    def test_a_deviation_record_is_strictly_shaped(self):
+        good = ('toolchain', 'a', 'b', 'c')
+        self.assertEqual(r.deviation(*good)['id'], 'toolchain')
+        for bad in ('', 'ab', 'A' * 4, 'has space', 'has-dash', '9lead', 'x' * 49):
+            with self.subTest(identifier=bad), self.assertRaises(ValueError):
+                r.deviation(bad, 'a', 'b', 'c')
+        for field in range(1, 4):
+            for bad in ('', 'x' * 241, 'two\nlines', None, 7):
+                argv = list(good)
+                argv[field] = bad
+                with self.subTest(field=field, value=repr(bad)), self.assertRaises(ValueError):
+                    r.deviation(*argv)
+        with self.assertRaises(ValueError):  # a duplicate id hides one of the two
+            self.build(deviations=list(self.LAB_DEVIATIONS) + [dict(self.LAB_DEVIATIONS[0])])
+
+    def test_a_deployment_binary_goes_through_the_release_shape_checks(self):
+        # Same `static_elf` profile, same `role_image` profile: a dynamically
+        # linked role binary is refused on the lab path too.
+        import struct
+        dyn = bytearray(ReviewELF.fixture(62))
+        struct.pack_into('<H', dyn, 16, 3)  # ET_DYN
+        for name in r.ROLE_BINARIES:
+            binaries = self.binaries()
+            binaries[name] = bytes(dyn)
+            with self.subTest(role=name), self.assertRaises(ValueError):
+                self.build(binaries=binaries)
+        for name in r.BINARIES:
+            binaries = self.binaries()
+            binaries[name] = b'not an elf'
+            with self.subTest(binary=name), self.assertRaises(ValueError):
+                self.build(binaries=binaries)
+        # A deployment is one architecture, so the whole set must be present.
+        short = self.binaries()
+        short.pop('vprouter-owner')
+        with self.assertRaises(ValueError):
+            self.build(binaries=short)
+        extra = self.binaries()
+        extra['vprouter-smuggled'] = ReviewELF.fixture(62)
+        with self.assertRaises(ValueError):
+            self.build(binaries=extra)
+
+    def test_a_deployment_document_is_re_derived_from_its_bytes(self):
+        doc = self.build()
+        self.assertEqual(r.verify_deploy_bundle(doc, self.binaries()),
+                         {'status': 'LAB_DEPLOYMENT_ONLY', 'release_ready': False,
+                          'reviewed': False,
+                          'deviations': ['libc', 'target', 'target_set', 'toolchain']})
+        # Editing the document to look better than the build does not survive.
+        for key, value in (('release_ready', True), ('reviewed', True),
+                           ('toolchain', '1.97.0'), ('status', 'RELEASE')):
+            edited = dict(doc, **{key: value})
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                r.verify_deploy_bundle(edited, self.binaries())
+        # And neither does swapping a binary under a kept document.
+        swapped = self.binaries()
+        swapped['vprouter'] = ReviewELF.fixture(62, sections=True)
+        with self.assertRaises(ValueError):
+            r.verify_deploy_bundle(doc, swapped)
+        with self.assertRaises(ValueError):
+            r.verify_deploy_bundle({'status': 'RELEASE'}, self.binaries())
+
+    def test_no_secret_shaped_text_can_enter_a_deployment_document(self):
+        # A deployment document is collected into a lab report, so it must
+        # carry nothing but names, digests and sizes.
+        doc = self.build()
+        flat = r.canonical(doc).decode()
+        for secret in ('BEGIN', 'PRIVATE', 'auth_key', 'AuthKey', 'tskey-',
+                       'mullvad', 'PresharedKey', 'password'):
+            self.assertNotIn(secret.lower(), flat.lower())
+        for value in ('builder', 'target', 'toolchain'):
+            self.assertIsInstance(doc[value], str)
+        # Free text is bounded and single-line everywhere it is allowed.
+        for record in doc['deviations']:
+            self.assertEqual(sorted(record), ['actual', 'consequence', 'expected', 'id'])
+            for text in record.values():
+                self.assertNotIn('\n', text)
+                self.assertLessEqual(len(text), 240)
+
+
+class RetiredV1Quarantine(unittest.TestCase):
+    """WP-O request 4, release/host side: name the defect, refuse the path."""
+    UNIT = ('[Unit]\nDescription=vprouter v1 %i\n[Service]\nExecStart=/bin/true\n'
+            '[Install]\nWantedBy=multi-user.target\n')
+
+    def test_the_retired_unit_is_reported_with_its_defect_not_without_it(self):
+        record = r.quarantine_v1_unit(self.UNIT.encode())
+        self.assertEqual(record['path'], 'host/vprouter@.service')
+        self.assertIs(record['enable_section'], True)
+        self.assertEqual(record['wanted_by'], ['WantedBy=multi-user.target'])
+        self.assertIs(record['on_v2_product_path'], False)
+        self.assertEqual(record['quarantine'],
+                         'migration-baseline-and-leak-lab-input-only')
+        self.assertEqual(record['enable_directory'], r.V1_ENABLE_DIRECTORY)
+        self.assertTrue(all(step.startswith(('systemctl ', 'rm -f '))
+                            for step in record['remediation']))
+        self.assertEqual(record['sha256'], r.digest(self.UNIT.encode()))
+
+    def test_the_pinned_bytes_are_stated_as_a_comparison_not_assumed(self):
+        # The file's bytes are pinned by the baseline inventory and the leak
+        # lab, so a mismatch must show as a false flag, never as a refusal
+        # that would make the record unavailable to a report.
+        self.assertIs(r.quarantine_v1_unit(self.UNIT.encode())['bytes_pinned'], False)
+        self.assertEqual(len(r.V1_RETIRED_UNIT_SHA256), 64)
+        self.assertRegex(r.V1_RETIRED_UNIT_SHA256, '^[0-9a-f]{64}$')
+        repo_unit = Path(__file__).resolve().parents[2] / 'host' / 'vprouter@.service'
+        if repo_unit.is_file():
+            live = r.quarantine_v1_unit(repo_unit.read_bytes())
+            self.assertIs(live['bytes_pinned'], True)
+            self.assertIs(live['enable_section'], True)
+
+    def test_an_enable_symlink_for_the_retired_unit_is_recognised(self):
+        for name in ('vprouter@.service', 'vprouter@max.service', 'vprouter@a-b_c.service'):
+            with self.subTest(name=name):
+                self.assertIs(r.v1_enable_link(name), True)
+        for name in ('vprouter-v2-owner@' + DIGEST + '.service', 'vprouter.service',
+                     'tailscaled.service', 'vprouter@max.socket', 'vprouter@.service.d',
+                     'sub/vprouter@max.service', '', None, 7):
+            with self.subTest(name=name):
+                self.assertIs(r.v1_enable_link(name), False)
+
+    def test_the_retired_unit_can_never_be_a_generated_v2_file(self):
+        # The guard that keeps it off the v2 product path is the same one every
+        # generated file goes through, so it cannot drift apart from it.
+        with self.assertRaises(ValueError):
+            r.require_product_path([{'path': r.V1_RETIRED_UNIT, 'content': self.UNIT,
+                                     'mode': 0o644, 'kind': 'file'}])
+        with self.assertRaises(ValueError):  # not UTF-8
+            r.quarantine_v1_unit(b'\xff\xfe[Install]')
+        with self.assertRaises(ValueError):  # not bytes
+            r.quarantine_v1_unit(self.UNIT)
+        # A generated v2 unit carries no [Install] section of its own.
+        files = r.services('systemd', 'max-vprouter', 'candidate-1')
+        for entry in files:
+            self.assertNotIn('[Install]', entry.get('content') or '')
+            self.assertNotIn('vprouter@', (entry.get('content') or '').replace(
+                'vprouter@.service', ''))
+
+
 if __name__ == '__main__':
     unittest.main()

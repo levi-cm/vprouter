@@ -138,6 +138,43 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
     }
 }
 
+/// A wait belongs to the recorded boot and the original lifecycle scope set.
+/// The manager may restart the owner at its 60 s readiness bound. Keep the
+/// first observation in the deployment's private /run directory so another
+/// invocation cannot renew the 90 s wait. This stamp only measures time.
+pub(super) fn wait_elapsed(
+    dir: &super::dir::RuntimeDir,
+    key: &str,
+    now: Duration,
+) -> Result<bool, super::status::Blocked> {
+    use super::status::Blocked::Ambiguous;
+    const FILE: &str = "old-scopes-wait.json";
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stamp {
+        lifecycle_set: String,
+        first_boottime: Duration,
+    }
+    if let Some(bytes) = dir.read_small(FILE).map_err(|_| Ambiguous)? {
+        let stamp: Stamp = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
+        if !super::super::spec::digest(&stamp.lifecycle_set) {
+            return Err(Ambiguous);
+        }
+        if stamp.lifecycle_set == key {
+            let age = now.checked_sub(stamp.first_boottime).ok_or(Ambiguous)?;
+            return Ok(age >= WAIT_OLD_SCOPES);
+        }
+    }
+    let bytes = serde_json::to_vec(&Stamp {
+        lifecycle_set: key.into(),
+        first_boottime: now,
+    })
+    .map_err(|_| Ambiguous)?;
+    dir.write_atomic(FILE, &bytes, 0o600)
+        .map_err(|_| Ambiguous)?;
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +282,46 @@ mod tests {
         ] {
             assert!(seen.contains(&outcome), "{outcome:?} unreachable");
         }
+    }
+
+    #[test]
+    fn wait_deadline_survives_reopen_and_only_a_new_generation_gets_a_new_window() {
+        use super::super::dir::{
+            RuntimeDir,
+            tests::{D, Scratch},
+        };
+        let scratch = Scratch::new("wait");
+        let dir = || RuntimeDir::at(&scratch.runtime(), D).unwrap();
+        let key = "a".repeat(64);
+        let start = Duration::from_secs(100);
+        assert_eq!(wait_elapsed(&dir(), &key, start), Ok(false));
+        assert_eq!(
+            wait_elapsed(
+                &dir(),
+                &key,
+                start + WAIT_OLD_SCOPES - Duration::from_nanos(1)
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &key, start + WAIT_OLD_SCOPES),
+            Ok(true)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &key, Duration::ZERO),
+            Err(super::super::status::Blocked::Ambiguous)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &"b".repeat(64), start + WAIT_OLD_SCOPES),
+            Ok(false)
+        );
+        dir()
+            .write_atomic("old-scopes-wait.json", b"{", 0o600)
+            .unwrap();
+        assert_eq!(
+            wait_elapsed(&dir(), &key, start),
+            Err(super::super::status::Blocked::Ambiguous)
+        );
     }
 
     #[test]

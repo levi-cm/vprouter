@@ -1,6 +1,6 @@
 //! Start step 6: durable journal replay into [`super::reconcile::Inputs`].
 //!
-//! Everything here is a read-only observation by the pristine owner:
+//! The pristine owner observes the journal, scopes and staged container read-only.
 //! - the journal is `<primary exit state_dir>/namespaces.json`, the same
 //!   records directory `owned::Journal` writes under the allocation lock; it is
 //!   replayed per member by `owned::replay_member` (never adopted);
@@ -14,17 +14,30 @@
 //! Any ambiguity anywhere folds into `Journal::Ambiguous`, which reconcile
 //! turns into `ambiguous_resources`.
 use super::super::owned::{self, Replayed};
+use super::super::supervision::{Domains, OwnerDomainRecord, Role};
 use super::reconcile::{Boot, Container, Inputs, Journal, Scopes};
 use super::status::Blocked;
 use super::{Seam, Unavailable};
-use rustix::fs::{FileType, Mode, OFlags};
+use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
+use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use vprouter_core::allocation::AllocationRecord;
 
 const JOURNAL: &str = "namespaces.json";
 const MAX: u64 = 262_145;
+
+type Placements = BTreeMap<String, Option<owned::Identity>>;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct History {
+    members: Vec<Replayed>,
+    // Some(identity) for a placed guard. Older executor records identify
+    // the process and namespace, but do not record a cgroup identity.
+    placed: Placements,
+}
 
 /// Fold every member's replay with the observed scope population and staged
 /// container. Pure: the unit-tested core of step 6.
@@ -35,41 +48,52 @@ pub(crate) fn fold(
     container: Container,
 ) -> Inputs {
     let mut journal = Journal::None;
-    let mut boot: Option<Boot> = None;
+    let mut epoch = None;
     for member in members {
-        let (kind, recorded) = match member {
+        let recorded = match member {
             Replayed::None => continue,
             Replayed::Ambiguous => {
                 journal = Journal::Ambiguous;
                 break;
             }
-            Replayed::Terminal { boot, .. } => (Journal::Terminal, boot),
-            Replayed::Live { boot, .. } => (Journal::Live, boot),
+            Replayed::Terminal { boot, .. } | Replayed::Live { boot, .. } => boot.as_str(),
         };
-        let this = if recorded == current_boot {
-            Boot::Same
-        } else {
-            Boot::Previous
-        };
-        // Members of one allocation share one owner epoch: a member from
-        // another boot than its sibling is unattributable.
-        if boot.is_some_and(|b| b != this) {
+        // Comparing just Same/Previous conflates two distinct old boots.
+        if !boot_uuid(recorded) || epoch.replace(recorded).is_some_and(|old| old != recorded) {
             journal = Journal::Ambiguous;
             break;
         }
-        boot = Some(this);
-        // Live dominates terminal: one live member keeps the generation live.
-        if journal != Journal::Live {
-            journal = kind;
-        }
+        // BeginTerminal is written BEFORE spawning the executors. Replayed
+        // supplies neither verified completions nor original cgroup pins.
+        // Both forms are history only and must take the non-destructive row.
+        journal = Journal::Live;
     }
     Inputs {
-        journal,
-        boot: boot.unwrap_or(Boot::Same),
+        journal: if boot_uuid(current_boot) {
+            journal
+        } else {
+            Journal::Ambiguous
+        },
+        boot: if epoch.is_some_and(|id| id != current_boot) {
+            Boot::Previous
+        } else {
+            Boot::Same
+        },
         scopes,
         container,
         deadline_passed: false,
     }
+}
+
+fn boot_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        })
 }
 
 /// Every role scope any member recorded, deduplicated, in record order.
@@ -132,22 +156,91 @@ fn scope_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
-fn observe_scope(parent: &str, name: &str) -> Option<Option<bool>> {
+const DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+const BENEATH: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
+
+fn cgroup_dir(dir: BorrowedFd<'_>, path: &str) -> rustix::io::Result<OwnedFd> {
+    let fd = fs::openat2(dir, path, DIR, Mode::empty(), BENEATH)?;
+    let stat = fs::fstat(&fd)?;
+    if stat.st_uid != 0 || stat.st_gid != 0 || stat.st_mode & 0o022 != 0 {
+        return Err(Errno::ACCESS);
+    }
+    Ok(fd)
+}
+
+fn scope_parent(parent: &str) -> Option<OwnedFd> {
+    let root = fs::open("/sys/fs/cgroup", DIR | OFlags::NOFOLLOW, Mode::empty()).ok()?;
+    if fs::fstatfs(&root).ok()?.f_type as u64 != 0x63677270 {
+        return None;
+    }
+    cgroup_dir(root.as_fd(), parent).ok()
+}
+
+/// Only ENOENT for the scope itself under a verified parent means absent.
+/// A missing events file or manager parent is an unreadable observation.
+fn observe_scope(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    original: Option<&Option<owned::Identity>>,
+    same_boot: bool,
+) -> Option<Option<bool>> {
     if !scope_name(name) {
         return None;
     }
-    let path = Path::new("/sys/fs/cgroup").join(parent).join(name);
-    match std::fs::read_to_string(path.join("cgroup.events")) {
-        Ok(events) => populated(&events).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The directory itself must be gone too, not merely unreadable.
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-                _ => None,
-            }
-        }
-        Err(_) => None,
+    let group = match cgroup_dir(parent, name) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) if original.is_none() || !same_boot => return Some(None),
+        Err(_) => return None,
+    };
+    let identity = owned::Identity::of(&group).ok()?;
+    if same_boot && original.copied().flatten().is_some_and(|id| id != identity) {
+        return None;
     }
+    let events = fs::openat2(
+        &group,
+        "cgroup.events",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        BENEATH,
+    )
+    .ok()?;
+    let mut text = String::new();
+    let count = std::fs::File::from(events)
+        .take(4097)
+        .read_to_string(&mut text)
+        .ok()?;
+    if count > 4096
+        || owned::Identity::of(&group).ok()?
+            != owned::Identity::of(cgroup_dir(parent, name).ok()?).ok()?
+    {
+        return None;
+    }
+    let live = populated(&text)?;
+    if !live && (original.copied().flatten() != Some(identity) || !same_boot) {
+        // An empty replacement must not stand in for the original.
+        return None;
+    }
+    if !live {
+        let procs = fs::openat2(
+            &group,
+            "cgroup.procs",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        )
+        .ok()?;
+        if rustix::io::read(procs, &mut [0u8; 1]).ok()? != 0 {
+            return None;
+        }
+    }
+    if owned::Identity::of(cgroup_dir(parent, name).ok()?).ok()? != identity {
+        return None;
+    }
+    Some(Some(live))
 }
 
 /// The journal bytes, `None` when no journal (or no records directory) was
@@ -155,7 +248,7 @@ fn observe_scope(parent: &str, name: &str) -> Option<Option<bool>> {
 pub(crate) fn read_journal(records: &Path) -> Result<Option<Vec<u8>>, Blocked> {
     match std::fs::symlink_metadata(records) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Unavailable(Seam::JournalReplay).blocked()),
+        Err(_) => return Err(Blocked::Ambiguous),
         Ok(_) => {}
     }
     let dir = owned::directory(records).map_err(|_| Blocked::Ambiguous)?;
@@ -182,10 +275,135 @@ pub(crate) fn read_journal(records: &Path) -> Result<Option<Vec<u8>>, Blocked> {
     std::fs::File::from(fd)
         .take(MAX)
         .read_to_end(&mut bytes)
-        .map_err(|_| Unavailable(Seam::JournalReplay).blocked())?;
+        .map_err(|_| Blocked::Ambiguous)?;
     // Oversized bytes are passed on: `replay_member` refuses them as
     // ambiguous, exactly as the writer's own reader does.
     Ok(Some(bytes))
+}
+
+// replay_member decodes the complete deny_unknown_fields writer schema,
+// but it selects one exit at a time. Check cross-member ownership before
+// using ANY returned scope name or comparing the recorded boot.
+#[derive(serde::Deserialize)]
+struct Header {
+    primary_exit_id: String,
+    owner_epoch: Option<OwnerDomainRecord>,
+    entries: Vec<Member>,
+}
+
+#[derive(serde::Deserialize)]
+struct Member {
+    exit_id: String,
+    data_name: String,
+    transport_name: String,
+    phase: String,
+    attempt: Option<Attempt>,
+    terminal: Option<Terminal>,
+}
+#[derive(serde::Deserialize)]
+struct Attempt {
+    exit_id: String,
+    owner: OwnerDomainRecord,
+    lifecycle: String,
+    allocation: String,
+    scopes: [String; 4],
+    guard_group: Option<owned::Identity>,
+}
+#[derive(serde::Deserialize)]
+struct Terminal {
+    lifecycle: String,
+    binding: vprouter_core::health::Binding,
+    executors: Vec<owned::ExecutorIdentity>,
+}
+
+fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, Blocked> {
+    let Some(bytes) = bytes else {
+        return Ok(History::default());
+    };
+    let primary = record.exits.first().ok_or(Blocked::Ambiguous)?;
+    if bytes.len() as u64 >= MAX {
+        return Err(Blocked::Ambiguous);
+    }
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| Blocked::Ambiguous)?;
+    if header.primary_exit_id != primary.exit_id || header.entries.len() > record.exits.len() {
+        return Err(Blocked::Ambiguous);
+    }
+    if let Some(epoch) = &header.owner_epoch {
+        let domains = Domains::from_record(record, &primary.exit_id, &"0".repeat(64))
+            .map_err(|_| Blocked::Ambiguous)?;
+        epoch.validate(&domains).map_err(|_| Blocked::Ambiguous)?;
+    }
+    let mut placed = Placements::new();
+    for member in &header.entries {
+        let exit = record
+            .exits
+            .iter()
+            .find(|e| e.exit_id == member.exit_id)
+            .ok_or(Blocked::Ambiguous)?;
+        if member.data_name != exit.data_namespace
+            || member.transport_name != exit.transport_namespace
+            || member.phase == "creating"
+        {
+            return Err(Blocked::Ambiguous);
+        }
+        if let Some(attempt) = &member.attempt {
+            let domains = Domains::from_record(record, &member.exit_id, &attempt.lifecycle)
+                .map_err(|_| Blocked::Ambiguous)?;
+            let scopes = [
+                Role::Guard,
+                Role::ExpiryHost,
+                Role::ExpiryTransport,
+                Role::ExpiryData,
+            ]
+            .map(|role| domains.unit(role));
+            if header.owner_epoch.as_ref() != Some(&attempt.owner)
+                || attempt.exit_id != member.exit_id
+                || attempt.allocation != domains.allocation()
+                || attempt.scopes != scopes
+            {
+                return Err(Blocked::Ambiguous);
+            }
+            if let Some(group) = attempt.guard_group {
+                if group.ino == 0 || placed.insert(scopes[0].clone(), Some(group)).is_some() {
+                    return Err(Blocked::Ambiguous);
+                }
+            }
+        }
+        if let Some(terminal) = &member.terminal {
+            let attempt = member.attempt.as_ref().ok_or(Blocked::Ambiguous)?;
+            let binding = &terminal.binding;
+            if binding.validate().is_err()
+                || terminal.lifecycle != attempt.lifecycle
+                || binding.boot_id != attempt.owner.boot
+                || binding.exit_id != exit.exit_id
+                || binding.mode != exit.mode
+                || binding.deployment_id != record.deployment_id
+                || binding.generation != record.generation
+            {
+                return Err(Blocked::Ambiguous);
+            }
+            for executor in &terminal.executors {
+                let name = attempt
+                    .scopes
+                    .get(1 + usize::from(executor.scope))
+                    .ok_or(Blocked::Ambiguous)?;
+                if placed.insert(name.clone(), None).is_some() {
+                    return Err(Blocked::Ambiguous);
+                }
+            }
+        }
+    }
+    let members = record
+        .exits
+        .iter()
+        .map(
+            |exit| match owned::replay_member(Some(bytes), record, &exit.exit_id) {
+                Replayed::Ambiguous => Err(Blocked::Ambiguous),
+                member => Ok(member),
+            },
+        )
+        .collect::<Result<_, _>>()?;
+    Ok(History { members, placed })
 }
 
 /// Step 6 end to end for one deployment.
@@ -199,17 +417,69 @@ pub(crate) fn replay(
         .first()
         .ok_or(Unavailable(Seam::JournalReplay).blocked())?;
     let bytes = read_journal(&primary.state_dir)?;
-    let members: Vec<Replayed> = record
-        .exits
+    let boot = super::status::boot_id().map_err(|_| Blocked::Ambiguous)?;
+    let history = members(record, bytes.as_deref())?;
+    let inputs = observed(&history, scope_parent, &boot, container);
+    // A staged spec identifies the container but does not attest that it is
+    // stopped. Step 6b accepts Docker's 304 for an already-running process.
+    // Until it can prove a new DATA netns, retain quarantine at that seam.
+    if matches!(
+        super::reconcile::reconcile(inputs),
+        super::reconcile::Outcome::RestartContainer | super::reconcile::Outcome::TerminalByReboot
+    ) && container != Container::Absent
+    {
+        return Err(Unavailable(Seam::Lifecycle).blocked());
+    }
+    if !matches!(
+        super::reconcile::reconcile(inputs),
+        super::reconcile::Outcome::WaitOldScopes { .. }
+    ) {
+        return Ok(inputs);
+    }
+    let digest = vprouter_core::status_document::deployment_digest(&record.deployment_id);
+    let dir = super::dir::RuntimeDir::product(&digest).map_err(|_| Blocked::Ambiguous)?;
+    time_wait(&dir, inputs, &history.members, &boot)
+}
+
+fn observed(history: &History, parent: &str, boot: &str, container: Container) -> Inputs {
+    let mut inputs = fold(&history.members, boot, Scopes::Absent, container);
+    if inputs.journal != Journal::Ambiguous {
+        inputs.scopes = observe_scopes(parent, history, inputs.boot == Boot::Same);
+    }
+    inputs
+}
+
+fn time_wait(
+    dir: &super::dir::RuntimeDir,
+    mut inputs: Inputs,
+    members: &[Replayed],
+    boot: &str,
+) -> Result<Inputs, Blocked> {
+    let mut names = recorded_scopes(members);
+    names.sort();
+    let key = vprouter_worker::bootstrap::digest(
+        &serde_json::to_vec(&(boot, names)).map_err(|_| Blocked::Ambiguous)?,
+    );
+    let now =
+        std::time::Duration::try_from(rustix::time::clock_gettime(rustix::time::ClockId::Boottime))
+            .map_err(|_| Blocked::Ambiguous)?;
+    inputs.deadline_passed = super::reconcile::wait_elapsed(dir, &key, now)?;
+    Ok(inputs)
+}
+
+fn observe_scopes(parent: &str, history: &History, same_boot: bool) -> Scopes {
+    let names = recorded_scopes(&history.members);
+    if names.is_empty() {
+        return Scopes::Absent;
+    }
+    let Some(dir) = scope_parent(parent) else {
+        return Scopes::Unreadable;
+    };
+    let observed: Vec<_> = names
         .iter()
-        .map(|exit| owned::replay_member(bytes.as_deref(), record, &exit.exit_id))
+        .map(|name| observe_scope(dir.as_fd(), name, history.placed.get(name), same_boot))
         .collect();
-    let observed: Vec<_> = recorded_scopes(&members)
-        .iter()
-        .map(|scope| observe_scope(scope_parent, scope))
-        .collect();
-    let boot = super::status::boot_id().map_err(|_| Unavailable(Seam::JournalReplay).blocked())?;
-    Ok(fold(&members, &boot, fold_scopes(&observed), container))
+    fold_scopes(&observed)
 }
 
 #[cfg(test)]
@@ -264,7 +534,7 @@ mod tests {
                 S::Populated,
                 C::Stopped,
                 Outcome::WaitOldScopes {
-                    kill_at_deadline: true,
+                    kill_at_deadline: false,
                 },
             ),
             (
@@ -339,9 +609,92 @@ mod tests {
             assert!(!scope_name(bad), "{bad}");
         }
         // A forged record cannot make the owner read outside the parent.
-        assert_eq!(observe_scope("x", "../../etc"), None);
+        assert_eq!(
+            observe_scopes(
+                "not-a-manager-parent",
+                &History {
+                    members: vec![live(NOW)],
+                    placed: Placements::new()
+                },
+                true
+            ),
+            Scopes::Unreadable
+        );
         let both = recorded_scopes(&[terminal(NOW), live(NOW), Replayed::Ambiguous]);
         assert_eq!(both, vec!["vprouter-v2-a-b-guard.scope".to_owned()]);
+    }
+
+    #[test]
+    fn different_previous_boots_and_invalid_boot_ids_block() {
+        let other = "33333333-3333-3333-3333-333333333333";
+        for history in [vec![live(OLD), terminal(other)], vec![live("bad-boot")]] {
+            assert_eq!(
+                reconcile(fold(&history, NOW, Scopes::Absent, Container::Stopped)),
+                Outcome::Blocked
+            );
+        }
+        assert_eq!(
+            reconcile(fold(
+                &[live(OLD)],
+                "bad-boot",
+                Scopes::Absent,
+                Container::Stopped
+            )),
+            Outcome::Blocked
+        );
+    }
+
+    #[test]
+    fn terminal_intent_does_not_authorize_a_kill_at_deadline() {
+        for history in [live(NOW), terminal(NOW)] {
+            let mut inputs = fold(&[history], NOW, Scopes::Populated, Container::Stopped);
+            assert_eq!(
+                reconcile(inputs),
+                Outcome::WaitOldScopes {
+                    kill_at_deadline: false
+                }
+            );
+            inputs.deadline_passed = true;
+            assert_eq!(reconcile(inputs), Outcome::Blocked);
+        }
+    }
+
+    #[test]
+    fn torn_malformed_and_foreign_members_are_ambiguous() {
+        use serde_json::json;
+        let record = super::super::super::tests::record();
+        let exit = &record.exits[0];
+        let good = json!({"schema_version":1,"allocation":record,"primary_exit_id":exit.exit_id,
+            "base_network":{"dev":1,"ino":1},"entries":[]});
+        let bytes = serde_json::to_vec(&good).unwrap();
+        assert!(members(&record, Some(&bytes)).is_ok());
+        for invalid in [
+            b"not a journal".as_slice(),
+            &bytes[..bytes.len() - 1],
+            b"{}",
+            b"[]",
+        ] {
+            assert_eq!(members(&record, Some(invalid)), Err(Blocked::Ambiguous));
+        }
+        for (key, value) in [
+            ("primary_exit_id", json!("foreign")),
+            (
+                "entries",
+                json!([{"exit_id":"foreign", "data_name":exit.data_namespace, "transport_name":exit.transport_namespace, "phase":"offline"}]),
+            ),
+            ("allocation", {
+                let mut other = record.clone();
+                other.generation += 1;
+                json!(other)
+            }),
+        ] {
+            let mut foreign = good.clone();
+            foreign[key] = value;
+            assert_eq!(
+                members(&record, Some(&serde_json::to_vec(&foreign).unwrap())),
+                Err(Blocked::Ambiguous)
+            );
+        }
     }
 
     #[test]

@@ -66,7 +66,8 @@ impl Writer {
         }
         self.version()?;
         let fd = self.next()?;
-        let (_, body) = fixed::exchange(&fd, &request.request()?, self.end, request.accept())?;
+        let (status, body) = fixed::exchange(&fd, &request.request()?, self.end, request.accept())?;
+        request.require_transition(status)?;
         fixed::check(self.end)?;
         match request.verb() {
             Verb::Create => WriteRequest::created(&body).map(Some),
@@ -241,15 +242,28 @@ mod tests {
         }
     }
     #[test]
-    fn already_running_and_already_stopped_are_accepted_without_a_body() {
+    fn start_requires_a_transition_and_stop_accepts_an_already_stopped_engine() {
         let id = ContainerId::parse(&"a".repeat(64)).unwrap();
         for status in ["204 No Content", "304 Not Modified"] {
             let (sockets, handle) = peer(vec![reply("200 OK", VERSION), reply(status, b"")]);
             let mut writer = Writer::new(sockets, end()).unwrap();
-            assert_eq!(writer.start(&id), Ok(()), "{status}");
+            let expected = if status.starts_with("204") {
+                Ok(())
+            } else {
+                Err(Error::DockerHttpFailure)
+            };
+            assert_eq!(writer.start(&id), expected, "{status}");
             assert_eq!(writer.finish(), Ok(()));
             handle.join().unwrap();
         }
+        let (sockets, handle) = peer(vec![
+            reply("200 OK", VERSION),
+            reply("304 Not Modified", b""),
+        ]);
+        let mut writer = Writer::new(sockets, end()).unwrap();
+        assert_eq!(writer.stop(&id, 0), Ok(()));
+        writer.finish().unwrap();
+        handle.join().unwrap();
     }
     #[test]
     fn a_no_body_status_may_not_smuggle_a_payload() {

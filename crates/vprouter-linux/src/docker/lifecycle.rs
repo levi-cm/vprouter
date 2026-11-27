@@ -354,8 +354,7 @@ pub enum Verb {
     Remove,
 }
 impl Verb {
-    /// Closed status policy. 304 means start/stop found the container already
-    /// in the requested state, which is the idempotent reconciliation case.
+    /// Recognized wire statuses. Start must also prove a fresh transition.
     fn accept(self) -> &'static [u16] {
         match self {
             Self::Create => &[201],
@@ -364,7 +363,27 @@ impl Verb {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+enum StartReply {
+    Started,
+    AlreadyRunning,
+}
+impl StartReply {
+    fn decode(status: u16) -> Result<Self> {
+        match status {
+            204 => Ok(Self::Started),
+            304 => Ok(Self::AlreadyRunning),
+            _ => Err(Error::DockerHttpFailure),
+        }
+    }
+}
 impl WriteRequest {
+    fn require_transition(&self, status: u16) -> Result<()> {
+        if self.verb == Verb::Start && StartReply::decode(status)? == StartReply::AlreadyRunning {
+            return Err(Error::DockerHttpFailure);
+        }
+        Ok(())
+    }
     pub fn create(request: &GatewayCreate) -> Result<Self> {
         Ok(Self {
             verb: Verb::Create,
@@ -454,7 +473,7 @@ impl super::DockerClient {
         let bytes = self.write(&WriteRequest::create(request)?).await?;
         WriteRequest::created(&bytes)
     }
-    /// POST …/start. 204 (started) and 304 (already running) are accepted.
+    /// POST …/start. Only 204 proves that the engine started a new init.
     pub async fn start(&self, container: &ContainerId) -> Result<()> {
         self.write(&WriteRequest::start(container)).await.map(drop)
     }
@@ -474,9 +493,10 @@ impl super::DockerClient {
         // same multiple of the per-stage budget for every verb.
         let stage = request.budget(self.stage);
         tokio::time::timeout(stage.saturating_mul(3), async {
-            let (_, bytes) =
+            let (status, bytes) =
                 transport::exchange(&self.socket, &request.request()?, stage, request.accept())
                     .await?;
+            request.require_transition(status)?;
             Ok(bytes.to_vec())
         })
         .await
@@ -746,8 +766,7 @@ mod tests {
                 let id = client.create_gateway(&create).await.unwrap();
                 let result = async {
                     client.start(&id).await?;
-                    // Idempotent reconciliation: the second start is a 304.
-                    client.start(&id).await?;
+                    assert_eq!(client.start(&id).await, Err(Error::DockerHttpFailure));
                     let c = client.launch_container(id.as_str()).await?;
                     assert!(c.state.running, "container is not running");
                     assert_eq!(c.host_config.network_mode.as_str(), "none");

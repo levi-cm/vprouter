@@ -95,8 +95,14 @@ def exported_config_digest(docker, reference, work):
     (possibly through one nested index), and the manifest names the config.
     """
     path = Path(work) / 'image.tar'
-    subprocess.run([docker, 'image', 'save', '--output', str(path), reference],
-                   check=True, timeout=600)
+    # Written through a descriptor this process opens, not `--output`: the
+    # docker CLI may legitimately run through a privilege wrapper (`sudo
+    # docker`, a rootful socket helper), and `--output` would then create a
+    # root-owned file this process cannot read back. Redirecting its stdout
+    # keeps the export owned by whoever runs the tool.
+    with open(path, 'wb') as handle:
+        subprocess.run([docker, 'image', 'save', reference],
+                       check=True, timeout=600, stdout=handle)
     with tarfile.open(path, mode='r:') as tar:
         index = json.loads(member(tar, 'index.json'))
         descriptors = index.get('manifests') or []

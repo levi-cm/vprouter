@@ -334,10 +334,23 @@ impl ProductStart {
         self.guard.take()
     }
     /// Step 7's staged read (D6): the pair `staging::write` left for this
-    /// exit, validated against the allocation step 5 committed. Nothing
-    /// staged is the custody seam, never `UnsafeInput`; a pair for another
-    /// allocation or generation is ambiguous.
-    fn staged(&self) -> std::result::Result<super::super::spec::LaunchSpec, Blocked> {
+    /// exit, read through the protected loaders the guard uses
+    /// (`staging::load` + `staging::load_evidence`) and accepted against the
+    /// allocation step 5 committed (`staging::accept`: `bind_staging`, the
+    /// gateway artifact kind, the same allocation). Nothing staged is the
+    /// custody seam, never `UnsafeInput`. `staging::write` puts the evidence
+    /// first, so a spec whose evidence is absent, truncated, substituted or
+    /// for another allocation or generation is a torn or foreign pair:
+    /// ambiguous.
+    fn staged(
+        &self,
+    ) -> std::result::Result<
+        (
+            super::super::spec::LaunchSpec,
+            super::super::spec::StagingEvidence,
+        ),
+        Blocked,
+    > {
         let record = self
             .record
             .as_ref()
@@ -350,24 +363,15 @@ impl ProductStart {
             Error::LaunchUnavailable => Unavailable(Seam::GuardExecutors).blocked(),
             _ => Blocked::Ambiguous,
         })?;
-        // The same structural comparison `staging::accept` makes.
-        let same = matches!(
-            (serde_json::to_value(&spec.allocation), serde_json::to_value(record)),
-            (Ok(a), Ok(b)) if a == b
-        );
-        if !same || spec.generation != record.generation {
+        let evidence =
+            staging::load_evidence(&self.digest, &exit.exit_id).map_err(|_| Blocked::Ambiguous)?;
+        staging::accept(&spec, &evidence, record).map_err(|_| Blocked::Ambiguous)?;
+        if spec.generation != record.generation {
             return Err(Blocked::Ambiguous);
         }
-        let evidence =
-            staging::evidence_path(&self.digest, &exit.exit_id).map_err(|_| Blocked::Ambiguous)?;
-        // `staging::write` puts evidence first, so a spec without regular-file
-        // evidence beside it is a torn or foreign pair: ambiguous.
-        match std::fs::symlink_metadata(&evidence) {
-            Ok(meta) if meta.file_type().is_file() => Ok(spec),
-            _ => Err(Blocked::Ambiguous),
-        }
+        Ok((spec, evidence))
     }
-    fn store(&self) -> std::result::Result<vprouter_core::allocation::AllocationStore, Blocked> {
+    fn store(&self) -> std::result::Result<OwnerStore, Blocked> {
         let primary = self
             .derived
             .exits
@@ -437,7 +441,7 @@ impl Start for ProductStart {
     }
     fn executors(&mut self) -> std::result::Result<(), Blocked> {
         self.read_back.executors = false;
-        let _spec = self.staged()?;
+        let _pair = self.staged()?;
         // The staged pair is present and names this allocation. The fork
         // (`PendingOwner::fork_product` with `ProductGuardInputs`) needs a
         // `PlannedAttempt` + owned `JournalServer`, and the journal plans an

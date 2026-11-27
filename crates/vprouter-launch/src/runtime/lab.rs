@@ -934,6 +934,30 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
         start.executors() == Err(Blocked::Ambiguous),
         "torn pair is ambiguous",
     )?;
+    // A truncated evidence file beside the spec is torn too: the owner reads
+    // it through the guard's protected loader, never by file type alone.
+    std::fs::write(&evidence_path, b"").map_err(|e| format!("truncate evidence: {e}"))?;
+    require(
+        start.executors() == Err(Blocked::Ambiguous),
+        "zero-length evidence is ambiguous",
+    )?;
+    // Evidence for another artifact (substituted beside a valid spec) fails
+    // `staging::accept`'s `bind_staging`.
+    let mut foreign: serde_json::Value =
+        serde_json::from_slice(&saved).map_err(|e| format!("parse evidence: {e}"))?;
+    let image = foreign
+        .get_mut("image_ref")
+        .ok_or("evidence has no image_ref")?;
+    *image = serde_json::Value::String(format!("vprouter-gateway-lab@sha256:{}", "e".repeat(64)));
+    std::fs::write(
+        &evidence_path,
+        serde_json::to_vec(&foreign).map_err(|e| format!("encode evidence: {e}"))?,
+    )
+    .map_err(|e| format!("substitute evidence: {e}"))?;
+    require(
+        start.executors() == Err(Blocked::Ambiguous),
+        "substituted evidence is ambiguous",
+    )?;
     std::fs::write(&evidence_path, saved).map_err(|e| format!("restore evidence: {e}"))?;
     require(start.executors() == unavailable, "restored pair")?;
     println!("owner_runtime_lab: step7_reads_the_staged_pair_and_refuses_typed ok");

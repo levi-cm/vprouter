@@ -16,7 +16,7 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    time::Instant,
+    time::{Duration, Instant},
 };
 const RD: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -479,6 +479,43 @@ impl<'g> LiveDaemon<'g> {
             DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
         }
     }
+    /// Stop offering the LocalAPI: `running.rs`'s `withdraw_localapi` verb.
+    ///
+    /// Deliberately not gated on `revalidate` or on `revoked`: this closes a
+    /// descriptor THIS process owns, and a stop must still be able to withdraw
+    /// the offer of a daemon that has already stopped verifying. A remotely
+    /// inspected daemon has no descriptor here to withdraw, which is reported
+    /// as nothing withdrawn rather than as a withdrawal.
+    pub(super) fn withdraw_localapi(&mut self) -> Result<bool> {
+        match &mut self.state {
+            DaemonState::Local { native, .. } => native.withdraw_localapi(),
+            DaemonState::Remote { .. } => Ok(false),
+        }
+    }
+    /// Ask tailscaled to stop and watch its pidfd: `running.rs`'s `stop_daemon`
+    /// verb. `Ok(false)` means it outlived `grace`.
+    pub(super) fn stop_target(&mut self, grace: Duration) -> Result<bool> {
+        match &self.state {
+            DaemonState::Local { native, .. } => native.stop_target(grace),
+            // An inspection token cannot carry a signal, and this process holds
+            // no pidfd for a remotely inspected daemon.
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        }
+    }
+    /// Has the pinned main process exited? The readback of `stop_daemon`.
+    pub(super) fn target_exited(&self) -> Result<bool> {
+        match &self.state {
+            DaemonState::Local { native, .. } => native.target_exited(),
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        }
+    }
+    /// Measure `/state` before a stop, for the "state kept" readback.
+    pub(super) fn state_directory(&self) -> Result<StateDirectory> {
+        match &self.state {
+            DaemonState::Local { native, .. } => native.state_directory(),
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        }
+    }
     pub(super) fn revalidate(&mut self, bundle: &ReviewedBundle) -> Result<()> {
         self.verify(bundle, &self.bootstrap_digest.clone())
     }
@@ -534,6 +571,10 @@ pub(super) struct NativeDaemon {
     /// Boxed because only a parked ladder ever has one, and an enrolled
     /// `LiveDaemon` should not grow by its size for a field it never sets.
     localapi: Option<Box<LocalApi>>,
+    /// Latched by [`NativeDaemon::withdraw_localapi`]: once this pin has
+    /// stopped offering its LocalAPI it never offers one again, so a stop that
+    /// is followed by anything at all cannot be handed a fresh endpoint.
+    withdrawn: bool,
 }
 /// The daemon's own LocalAPI endpoint, connected once and retained for the
 /// lifetime of a parked `Unenrolled` ladder.
@@ -546,6 +587,67 @@ struct LocalApi {
     /// `chain[0]` for as long as the stream is held.
     peer: u32,
 }
+/// How often a stop verb re-polls a pidfd it is waiting on. Not a budget: the
+/// budget is the caller's grace (`running/stop.rs`).
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// The daemon's `/state` as measured BEFORE a stop verb ran, so "tailscaled
+/// stopped with its state kept" is a readback instead of an assumption.
+///
+/// The directory descriptor is retained deliberately: an `O_PATH` directory
+/// descriptor keeps resolving on the mount it was opened on, so the identities
+/// can be re-measured after tailscaled and its container-side child are both
+/// gone, which `/proc/<pid>/root` cannot do.
+pub(super) struct StateDirectory {
+    dir: OwnedFd,
+    directory: Identity,
+    /// `state/tailscaled.state` as measured before the stop. `None` means the
+    /// daemon had not written one yet; that is recorded, never called "kept".
+    state: Option<Identity>,
+}
+impl StateDirectory {
+    /// `pub(super)` for the privileged `ladder_lab`, which measures a real
+    /// directory with this exact code rather than a copy of it.
+    pub(super) fn measure(root: &OwnedFd) -> Result<Self> {
+        let dir = fs::openat(
+            root,
+            "state",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::DescriptorPolicy)?;
+        let directory = Identity::of(&dir)?;
+        let state = Self::file(&dir)?;
+        Ok(Self {
+            dir,
+            directory,
+            state,
+        })
+    }
+    fn file(dir: &OwnedFd) -> Result<Option<Identity>> {
+        match fs::openat(
+            dir,
+            "tailscaled.state",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(Identity::of(&fd)?)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(_) => Err(Error::DescriptorPolicy),
+        }
+    }
+    /// `true` only if the same directory still holds the same state file (or
+    /// still holds no state file, if there was none to keep).
+    pub(super) fn kept(&self) -> Result<bool> {
+        Ok(Identity::of(&self.dir)? == self.directory && Self::file(&self.dir)? == self.state)
+    }
+    /// Whether a state file existed when the measurement was taken. A stop
+    /// that keeps nothing is reported as keeping nothing.
+    pub(super) fn had_state(&self) -> bool {
+        self.state.is_some()
+    }
+}
+
 impl NativeDaemon {
     pub(super) fn target_exited(&self) -> Result<bool> {
         self.chain[0].exited()
@@ -591,7 +693,7 @@ impl NativeDaemon {
     /// to accumulate endpoints or to replace one that stopped verifying.
     fn connect_localapi(&mut self, end: Instant) -> Result<()> {
         use rustix::net;
-        if self.localapi.is_some() {
+        if self.localapi.is_some() || self.withdrawn {
             return Err(Error::DescriptorPolicy);
         }
         let socket = self.localapi_socket()?;
@@ -667,6 +769,79 @@ impl NativeDaemon {
             return Err(Error::DescriptorPolicy);
         }
         Ok(())
+    }
+
+    /// Stop offering this daemon's LocalAPI (`running.rs` stop verb 1).
+    ///
+    /// The retained stream is shut down in both directions and closed, and the
+    /// withdrawal is latched so [`NativeDaemon::connect_localapi`] refuses for
+    /// the rest of this pin's life. `Ok(true)` means a stream was held and is
+    /// gone; `Ok(false)` that this pin never opened one.
+    ///
+    /// It writes nothing and reads nothing: the parent still never speaks the
+    /// LocalAPI conversation (see [`NativeDaemon::verify_localapi`]). What it
+    /// withdraws is the OFFER - the one descriptor `UnenrolledDaemon::localapi`
+    /// borrows - so after this verb no enrollment context can be minted and no
+    /// role can be handed an endpoint into the daemon. The readback is
+    /// [`NativeDaemon::localapi`] refusing afterwards.
+    fn withdraw_localapi(&mut self) -> Result<bool> {
+        self.withdrawn = true;
+        let Some(api) = self.localapi.take() else {
+            return Ok(false);
+        };
+        // A peer that already hung up answers `shutdown` with ENOTCONN; the
+        // close below is what ends the offer either way.
+        let _ = rustix::net::shutdown(&api.stream, rustix::net::Shutdown::Both);
+        drop(api);
+        if self.localapi().is_ok() {
+            return Err(Error::DescriptorPolicy);
+        }
+        Ok(true)
+    }
+    /// Ask the pinned main process to stop, then watch its pidfd (`running.rs`
+    /// stop verb 4).
+    ///
+    /// SIGTERM goes to the RETAINED pidfd of `chain[0]`, never to a PID number,
+    /// so a recycled PID cannot be signalled by this verb. `Ok(true)` means
+    /// tailscaled is gone (including a daemon that had already exited),
+    /// `Ok(false)` that it outlived `grace` and the caller must kill the
+    /// container-side child it is descended from.
+    fn stop_target(&self, grace: Duration) -> Result<bool> {
+        if self.target_exited()? {
+            return Ok(true);
+        }
+        match rustix::process::pidfd_send_signal(
+            &self.chain[0].pidfd,
+            rustix::process::Signal::TERM,
+        ) {
+            Ok(()) => (),
+            // It exited between the poll and the signal; the pidfd keeps that
+            // answer exact, so no PID-number fallback is needed.
+            Err(_) if self.target_exited()? => return Ok(true),
+            Err(_) => return Err(Error::PlacementFailed),
+        }
+        let end = Instant::now() + grace;
+        loop {
+            if self.target_exited()? {
+                return Ok(true);
+            }
+            if Instant::now() >= end {
+                return Ok(false);
+            }
+            std::thread::sleep(STOP_POLL);
+        }
+    }
+    /// Measure the daemon's own writable `/state` through the retained
+    /// container root, for the "state kept" readback of stop verb 4.
+    ///
+    /// The root is re-proved by identity first: `/proc/<pid>/root` is the
+    /// daemon's own mount view, and this is the only moment it can be measured,
+    /// because the path stops resolving the instant the process is gone.
+    fn state_directory(&self) -> Result<StateDirectory> {
+        if Identity::of(&self.root)? != self.root_id {
+            return Err(Error::MountIsolation);
+        }
+        StateDirectory::measure(&self.root)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -752,6 +927,7 @@ impl NativeDaemon {
             guard_pid: guard.pid,
             guard_start: guard.start,
             localapi: None,
+            withdrawn: false,
         };
         result.verify(admission, owned, producer, bundle, bootstrap_digest, guard)?;
         child.verify()?;
@@ -896,5 +1072,56 @@ mod tests {
             );
         }
         assert!(daemon_credentials(&format!("{status}Uid: 65534 65534 65534 65534\n")).is_err());
+    }
+    /// The "state kept" readback of the `stop_daemon` verb
+    /// (`attachment/operational/running/stop.rs`).
+    ///
+    /// It is measured BEFORE the daemon stops and re-read afterwards, so what
+    /// it has to detect is a directory or a state file that was replaced or
+    /// removed while tailscaled was being stopped - not merely a path that
+    /// still exists.
+    #[test]
+    fn the_state_directory_readback_detects_a_replaced_or_removed_state_file() {
+        let root = std::env::temp_dir().join(format!("vpr-w4d-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let open = |path: &std::path::Path| {
+            fs::open(
+                path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap()
+        };
+        // No `state` at all: a refusal, never "kept".
+        let fd = open(&root);
+        assert_eq!(
+            StateDirectory::measure(&fd).err(),
+            Some(Error::DescriptorPolicy)
+        );
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        // A daemon that has not written its state yet keeps nothing, and says
+        // so instead of claiming otherwise.
+        let empty = StateDirectory::measure(&fd).unwrap();
+        assert!(!empty.had_state() && empty.kept().unwrap());
+        std::fs::write(state.join("tailscaled.state"), b"x").unwrap();
+        // ... and now the empty measurement no longer reads back: a state file
+        // that APPEARED after the measurement is a change too.
+        assert!(!empty.kept().unwrap());
+        let measured = StateDirectory::measure(&fd).unwrap();
+        assert!(measured.had_state() && measured.kept().unwrap());
+        // Rewriting the same inode in place is still the same state.
+        std::fs::write(state.join("tailscaled.state"), b"yy").unwrap();
+        assert!(measured.kept().unwrap());
+        // Replacing it is not.
+        std::fs::write(root.join("other"), b"z").unwrap();
+        std::fs::rename(root.join("other"), state.join("tailscaled.state")).unwrap();
+        assert!(!measured.kept().unwrap());
+        // Nor is removing it.
+        let replaced = StateDirectory::measure(&fd).unwrap();
+        std::fs::remove_file(state.join("tailscaled.state")).unwrap();
+        assert!(!replaced.kept().unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

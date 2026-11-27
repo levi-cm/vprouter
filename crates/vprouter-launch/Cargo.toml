@@ -53,6 +53,9 @@ harness = false
 [dev-dependencies]
 vprouter-network = { path = "../vprouter-network", features = ["lab"] }
 vprouter-native-role = { path = "../vprouter-native-role", features = ["lab"] }
+# Lab builds only: `GatewayCreate::with_test_label` for privileged container
+# labs on a shared daemon. Dev-dependency features never reach a `--bin` build.
+vprouter-linux = { path = "../vprouter-linux", features = ["lab"] }
 x25519-dalek.workspace = true
 
 [[test]]
@@ -67,6 +70,11 @@ path = "src/run_main.rs"
 [[test]]
 name = "owner_runtime_lab"
 path = "src/runtime/lab_main.rs"
+harness = false
+
+[[test]]
+name = "container_lab"
+path = "src/runtime/container_lab_main.rs"
 harness = false
 
 [[bin]]

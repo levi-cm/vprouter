@@ -13,6 +13,7 @@ pub(crate) mod bootstrap;
 #[cfg(test)]
 mod capacity_lab;
 pub(super) mod cleanup;
+pub(super) mod docker_inspect;
 pub(super) mod docker_lifecycle;
 pub(super) mod docker_query;
 pub(crate) mod enrollment_role;

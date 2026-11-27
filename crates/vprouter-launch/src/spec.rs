@@ -138,6 +138,28 @@ impl StagingEvidence {
         // cannot turn arbitrary root-owned bytes into production worker evidence.
         Err(Error::LaunchUnavailable)
     }
+    /// The owner-staged gateway evidence (start step 6b), read back by the
+    /// guard through `GuardOwner::staging`. Only the one kind this runtime
+    /// mints for itself is accepted, and only for the reviewed bundle's own
+    /// gateway pid 1: what `StagingProducer::evidence` writes and nothing
+    /// else. `parse` still refuses every operator-supplied kind.
+    pub(super) fn load_staged(path: &Path) -> Result<Self> {
+        Self::parse_staged(&read(path)?)
+    }
+    pub(super) fn parse_staged(bytes: &[u8]) -> Result<Self> {
+        let value = Self::decode(bytes)?;
+        let bundle = super::programs::ReviewedBundle::current()?;
+        let (sha256, size) = bundle.init()?;
+        if value.artifact_kind != GATEWAY_KIND
+            || value.artifact_path != Path::new(WORKER)
+            || value.artifact_sha256 != sha256
+            || value.artifact_size != size
+            || value.execution_policy_sha256.is_some()
+        {
+            return Err(Error::ExecutableMismatch);
+        }
+        Ok(value)
+    }
     fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > 512 * 1024 {
             return Err(Error::TooLarge);

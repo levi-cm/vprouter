@@ -116,13 +116,33 @@ socket.
    member dominates a terminal one. Recorded scopes are observed through
    their `cgroup.events`; the container input comes from the staged spec
    (`staging::container`). An absent records directory is "no journal".
-6b. (D1) Owner-side container create-or-start and staging. `staging.rs`
-   writes the pair atomically under the allocation lock and loads it back;
-   the pair passes the same `bind_staging` checks `Admission::inspect_evidence`
-   makes. *Seam `Lifecycle`: the confined container/image inspect child that
-   yields the pid, `/proc/<pid>/stat` start time and image identity does not
-   exist (reading inspect would taint the owner), so the step refuses before
-   any Docker write.*
+6b. (D1, D6) Owner-side container create-or-start and staging
+   (`runtime/container.rs`), for the primary exit only. `gateway_image`
+   comes from the public configuration and must be `<name>@sha256:<hex>`
+   (the guard binds `spec.image_ref == gateway_image`); its content ID is
+   that same digest. Per outcome: `Fresh` verifies the image pin through the
+   confined inspect child (`kernel/docker_inspect.rs`; a `vprouter-v2-local`
+   reference also needs its pin record), then creates (`GatewayCreate`,
+   fixed name `vprouter-v2-gw-<digest[..16]>-<exit>`) and starts;
+   `RestartContainer` starts the staged container ID; `TerminalByReboot`
+   restarts the staged container if there is one and otherwise starts fresh
+   (P55 §5: the old generation is terminal; the stopped container is
+   restarted and re-inspected, never adopted). The inspect child then yields
+   running, the pid, `StartedAt`, the cgroup layout and the image ID; the
+   parent pins the pid with a pidfd and reads `/proc/<pid>/stat` and
+   `/proc/<pid>/cgroup` itself. `staging.rs` writes the minted pair under
+   the allocation lock, loads it back and accepts it against the committed
+   allocation; only then is the step `Ok`. A refusal before the create is a
+   typed `Blocked` (`ImagePin` for every pin or image failure, else seam
+   `Lifecycle`) with no Docker write. After the create the container is
+   recorded in `<exit>.created.json` until it is staged. A failure after the
+   start stops it at once (zero grace), and the next attempt stops and
+   removes a recorded, unstaged container and then refuses. Bound: every
+   child has its own deadline; the worst case is
+   inspect + create + start + inspect + stop = 3.5 + 9.5 + 9.5 + 3.5 + 9.5
+   = 35.5 s (`container::WORST_CASE`). Quarantine (10 s) plus 6b leaves
+   14.5 s of `READINESS_BOUND` (60 s), and 15 + 10 + 35.5 < 90 s keeps the
+   watchdog fed. No guard exists yet, so no guard heartbeat can be starved.
 7. `PendingOwner::fork_product` guard + three expiry executors. The guard
    closure is exactly
    `|owner| guard_lifecycle::run(owner, owner, GuardStart::new(digest))`.

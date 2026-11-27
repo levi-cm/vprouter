@@ -44,6 +44,38 @@ impl Enforcement {
     /// Inputs carry actual namespace-bound sockets. Full host quarantine is
     /// installed first, before any namespace permit table or network activation.
     pub fn quarantine(host: Actuator, transport: Actuator, data: Actuator) -> Result<Self> {
+        let mut e = Self::admit(host, transport, data)?;
+        e.offline()?;
+        Ok(e)
+    }
+    /// Enforcement source for a process that did not install the stage it
+    /// finds: the guard, after the owner's A6 bootstrap or a restart. Each
+    /// fresh actuator adopts `stage` only from an exact kernel state (see
+    /// `Actuator::adopt_stage`); HOST also adopts its exact cooperation rules
+    /// at Bootstrap. Ready is never adoptable. On any refusal every scope is
+    /// driven back to full quarantine and the ORIGINAL error is returned.
+    pub fn adopt(
+        host: Actuator,
+        transport: Actuator,
+        data: Actuator,
+        stage: Stage,
+    ) -> Result<Self> {
+        if stage == Stage::Ready {
+            return Err(Error::QuarantineRequired);
+        }
+        let mut e = Self::admit(host, transport, data)?;
+        let result = (|| {
+            e.host.adopt_stage(stage)?;
+            e.transport.adopt_stage(stage)?;
+            e.data.adopt_stage(stage)
+        })();
+        if let Err(error) = result {
+            let _ = e.offline();
+            return Err(error);
+        }
+        Ok(e)
+    }
+    fn admit(host: Actuator, transport: Actuator, data: Actuator) -> Result<Self> {
         if host.policy().scope() != Scope::Host
             || transport.policy().scope() != Scope::Transport
             || data.policy().scope() != Scope::Data
@@ -59,13 +91,11 @@ impl Enforcement {
         {
             return Err(Error::InvalidAllocation);
         }
-        let mut e = Self {
+        Ok(Self {
             host,
             transport,
             data,
-        };
-        e.offline()?;
-        Ok(e)
+        })
     }
     /// Immutable copies of the exact admitted policies for independent terminal
     /// writers. This exposes no live sockets or ready/phase construction API.

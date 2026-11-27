@@ -455,6 +455,54 @@ impl Actuator {
         )?);
         Ok(())
     }
+    /// Adopt a stage an earlier process of this exact policy left in this
+    /// namespace. Only a fresh actuator (`open`'s Offline/Ready bookkeeping, no
+    /// cooperation, not released) may adopt. A producer-bearing DATA policy is
+    /// compared against its own producer-owned bootstrap rules,, and only an exact
+    /// kernel state: Offline is quarantine+emergency Matching with no permit;
+    /// Bootstrap is bootstrap quarantine and bootstrap permit Matching with the
+    /// emergency table removed, and HOST additionally adopts its two exact
+    /// cooperation rules by marker. Nothing is written; any other state is a
+    /// typed refusal and the actuator keeps its fresh bookkeeping.
+    pub(crate) fn adopt_stage(&mut self, stage: Stage) -> Result<()> {
+        if self.released
+            || self.cooperation.is_some()
+            || self.quarantine_stage != Stage::Offline
+            || self.permit_stage != Stage::Ready
+        {
+            return Err(Error::Foreign);
+        }
+        let permit_stage = match stage {
+            Stage::Offline => Stage::Ready,
+            Stage::Bootstrap => Stage::Bootstrap,
+            Stage::Ready => return Err(Error::QuarantineRequired),
+        };
+        let end = Self::deadline();
+        self.quarantine_stage = stage;
+        self.permit_stage = permit_stage;
+        let result = (|| {
+            let s = self.snapshot(end)?;
+            let emergency = self.inspect_table(&self.policy.emergency_table(), end)?;
+            adoption_projection(stage, s.quarantine, s.permit, emergency)?;
+            if stage == Stage::Bootstrap && self.policy.scope() == crate::Scope::Host {
+                self.cooperation = Some(crate::cooperation::Cooperation::adopt(
+                    &mut self.socket,
+                    &self.policy,
+                    end,
+                )?);
+            }
+            if self.socket.generation(end)? != s.generation {
+                return Err(Error::GenerationChanged);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.quarantine_stage = Stage::Offline;
+            self.permit_stage = Stage::Ready;
+            self.cooperation = None;
+        }
+        result
+    }
     pub(crate) fn verify_cooperation(&mut self) -> Result<()> {
         self.cooperation
             .as_ref()
@@ -833,6 +881,28 @@ fn initial_quarantine_plan(
     Ok(create)
 }
 
+/// The pure adoption decision for `Actuator::adopt_stage`.
+fn adoption_projection(
+    stage: Stage,
+    quarantine: Reconciliation,
+    permit: Reconciliation,
+    emergency: Reconciliation,
+) -> Result<()> {
+    match stage {
+        Stage::Offline => {
+            require(quarantine, Reconciliation::Matching)?;
+            require(permit, Reconciliation::Absent)?;
+            require(emergency, Reconciliation::Matching)
+        }
+        Stage::Bootstrap => {
+            require(quarantine, Reconciliation::Matching)?;
+            require(permit, Reconciliation::Matching)?;
+            require(emergency, Reconciliation::Absent)
+        }
+        Stage::Ready => Err(Error::QuarantineRequired),
+    }
+}
+
 fn ready_projection(
     stage: Stage,
     quarantine: Reconciliation,
@@ -1072,6 +1142,34 @@ mod tests {
                 policy.stage_table(Stage::Offline).operations()
             );
         }
+    }
+    #[test]
+    fn adoption_accepts_only_the_exact_offline_or_bootstrap_state() {
+        use Reconciliation::*;
+        // (quarantine, permit, emergency)
+        assert!(adoption_projection(Stage::Offline, Matching, Absent, Matching).is_ok());
+        assert!(adoption_projection(Stage::Bootstrap, Matching, Matching, Absent).is_ok());
+        // A bootstrap state is never adopted as offline and vice versa.
+        assert!(adoption_projection(Stage::Offline, Matching, Matching, Absent).is_err());
+        assert!(adoption_projection(Stage::Bootstrap, Matching, Absent, Matching).is_err());
+        // Half-installed or interrupted states are refused, never repaired.
+        assert!(adoption_projection(Stage::Offline, Absent, Absent, Matching).is_err());
+        assert!(adoption_projection(Stage::Offline, Matching, Absent, Absent).is_err());
+        assert!(adoption_projection(Stage::Bootstrap, Matching, Matching, Matching).is_err());
+        assert!(adoption_projection(Stage::Bootstrap, Drifted, Matching, Absent).is_err());
+        assert_eq!(
+            adoption_projection(Stage::Bootstrap, Matching, Foreign, Absent),
+            Err(Error::Foreign)
+        );
+        assert_eq!(
+            adoption_projection(Stage::Offline, Unknown, Absent, Matching),
+            Err(Error::Drifted)
+        );
+        // Ready is never adoptable.
+        assert_eq!(
+            adoption_projection(Stage::Ready, Absent, Matching, Absent),
+            Err(Error::QuarantineRequired)
+        );
     }
     #[test]
     fn first_bootstrap_permit_requires_absence_and_uses_exclusive_creation() {

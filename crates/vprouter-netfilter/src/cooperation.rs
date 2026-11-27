@@ -121,6 +121,54 @@ impl Cooperation {
         result.verify(socket, end)?;
         Ok(result)
     }
+    /// Adopt the two exact marker rules a previous process of this binding
+    /// installed. Unlike `install`, this never creates: it requires exactly one
+    /// canonical rule per marker and no other rule carrying the binding prefix,
+    /// records their kernel handles, and re-verifies. Partial or foreign
+    /// state is refused, never repaired.
+    pub fn adopt(socket: &mut Socket, p: &Policy, end: Instant) -> Result<Self> {
+        let generation = socket.generation(end)?;
+        let (table, chain) = identity(socket, end)?;
+        let prefix = format!("{}:docker-forward:", p.binding()).into_bytes();
+        let observed = scoped(socket, 7, end)?;
+        let prefixed = observed
+            .iter()
+            .filter(|a| get(a, 7).is_ok_and(|m| m.starts_with(&prefix)))
+            .count();
+        if prefixed != 2 {
+            return Err(Error::Drifted);
+        }
+        let mut rules = Vec::new();
+        for reverse in [false, true] {
+            let mut marker = prefix.clone();
+            marker.push(u8::from(reverse));
+            let mut rule = Rule {
+                handle: 0,
+                marker,
+                expressions: crate::policy::flatten(p.flow(reverse, true)),
+            };
+            let matches: Vec<_> = observed
+                .iter()
+                .filter(|a| get(a, 7).ok() == Some(rule.marker.as_slice()))
+                .collect();
+            if matches.len() != 1 {
+                return Err(Error::Drifted);
+            }
+            check_rule(matches[0], &rule, false)?;
+            rule.handle = u64a(get(matches[0], 3)?)?;
+            rules.push(rule);
+        }
+        if socket.generation(end)? != generation {
+            return Err(Error::GenerationChanged);
+        }
+        let result = Self {
+            table,
+            chain,
+            rules,
+        };
+        result.verify(socket, end)?;
+        Ok(result)
+    }
     pub fn verify(&self, socket: &mut Socket, end: Instant) -> Result<()> {
         let generation = socket.generation(end)?;
         if identity(socket, end)? != (self.table, self.chain) {

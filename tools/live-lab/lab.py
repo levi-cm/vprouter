@@ -442,7 +442,8 @@ def _gateway_reference(pin: pathlib.Path) -> str:
 
 
 def cmd_deploy(lab: Lab, guest: str, bundle: pathlib.Path, image: pathlib.Path,
-               pin: pathlib.Path, release: str | None, observe: int, keep: bool) -> dict:
+               pin: pathlib.Path, release: str | None, observe: int, keep: bool,
+               load: int) -> dict:
     """Install and exercise one deployment in a router guest.
 
     The whole sequence runs inside the guest; the host only drives ssh and scp.
@@ -460,8 +461,9 @@ def cmd_deploy(lab: Lab, guest: str, bundle: pathlib.Path, image: pathlib.Path,
     name = release or f"lab-{lab.run_id.lower().replace('run-', '', 1)[:40].strip('-')}"
     record = ll_deploy.deploy(shell, run_dir, guest, bundle, image,
                               _gateway_reference(pin), name,
-                              observe_seconds=observe, keep=keep)
+                              observe_seconds=observe, keep=keep, load=load)
     return {"guest": guest, "manager": record["manager"], "release": name,
+            "load": record.get("load"),
             "digest": record["digest"], "gateway_image": record["gateway_image"],
             "install": record.get("install", {}).get("ok"),
             "timeline": {k: record.get("timeline", {}).get(k) for k in
@@ -528,6 +530,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seconds to sample the owner after starting it")
     s.add_argument("--keep", action="store_true",
                    help="leave the deployment installed in the guest")
+    s.add_argument("--load", type=int, default=0, metavar="N",
+                   help="run N self-limiting busy loops in the guest while measuring")
     s = sub.add_parser("report", help="write the redacted report for the run")
     s.add_argument("--forbid-file", type=pathlib.Path, action="append", default=[],
                    help="file whose content must not appear in the report (checked, never printed)")
@@ -602,7 +606,8 @@ def main(argv: list | None = None) -> int:
                 return 0 if out.get("exit", 0) == 0 else 1
         elif args.cmd == "deploy":
             out = g(f"deploy-{args.guest}", cmd_deploy, lab, args.guest, args.bundle,
-                    args.image, args.pin, args.release, args.observe, args.keep)
+                    args.image, args.pin, args.release, args.observe, args.keep,
+                    args.load)
             _print(out)
             return 0 if out["verdict"]["verdict"] in ("BLOCKED_AS_EXPECTED", "SUPERVISED") else 1
         elif args.cmd == "report":

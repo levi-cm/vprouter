@@ -13,6 +13,7 @@ import os
 import pathlib
 import shlex
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -914,7 +915,8 @@ class FakeGuest:
         if name == "collect":
             return 0, self._collected(), ""
         if name == "crash":
-            return 0, ("before_pid=900\nbefore_invocation=inv-1\nkilled_at=1100.0\n"
+            return 0, ("before_pid=900\nbefore_invocation=inv-1\n"
+                       "before_comm=vprouter-owner\nkilled_at=1100.0\n"
                        "restarted_at=1106.2\nafter_pid=931\nafter_invocation=inv-2\n"), ""
         if name == "stop":
             return 0, ("stop_begin=1200.0\nstop_code=0\nstop_end=1201.4\nafter=down\n"
@@ -942,10 +944,18 @@ class FakeGuest:
         return "\n".join(lines) + "\n"
 
     def _collected(self) -> str:
-        return ("===== status-json\n{\"phase\": \"blocked\"}\n"
-                "===== supervision-json\n{\"schema\": 1}\n"
-                "===== cli-status\n{\"phase\": \"blocked\"}\n"
-                "===== cgroup-leaves\n# vprouter-v2/x/owner\n900\n")
+        # Documents without a trailing newline, exactly as the guest writes
+        # them, so the section headers have to stand on their own line.
+        return ("\n===== status-json\n{\"phase\": \"BLOCKED\"}"
+                "\n===== supervision-json\n{\"schema\": 1}"
+                "\n===== cli-status\n{\"phase\": \"BLOCKED\"}"
+                "\n===== cgroup-leaves\n# vprouter-v2/x/owner\n900\n")
+
+
+def _sh_n(body):
+    """POSIX-shell syntax check: every generated script runs under /bin/sh."""
+    return subprocess.run(["sh", "-n"], input=body, text=True,
+                          capture_output=True, timeout=60).returncode
 
 
 class DeployContractTests(unittest.TestCase):
@@ -1157,6 +1167,20 @@ class DeployInstallerTests(unittest.TestCase):
         self.assertIn("<<'VPRLAB_EOFX'", script)
         self.assertIn("VPRLAB_EOF\nbody\n", script)
 
+    def test_an_empty_manifest_file_is_installed_empty_not_as_a_newline(self):
+        script = ll_deploy._heredoc("/etc/sv/x/down", "", 0o644)
+        self.assertIn(": > /etc/sv/x/down", script)
+        self.assertNotIn("<<", script)
+        # The runit service directory's `down` file is the manifest's one empty
+        # file; a heredoc would have installed a single newline instead and the
+        # release hash would no longer match.
+        installer = ll_deploy.install_script("runit", "lab-1", self.hashes, self.config)
+        self.assertIn(f": > /etc/sv/vprouter-v2-owner-{DEPLOY_DIGEST}/down", installer)
+
+    def test_content_without_a_trailing_newline_is_refused(self):
+        with self.assertRaises(LabError):
+            ll_deploy._heredoc("/tmp/x", "no newline", 0o644)
+
     def test_generated_scripts_are_valid_shell(self):
         import subprocess
         scripts = {
@@ -1173,6 +1197,8 @@ class DeployInstallerTests(unittest.TestCase):
             "stop-systemd": ll_deploy.stop_script("systemd", DEPLOY_DIGEST, "lab-1"),
             "cleanup-runit": ll_deploy.cleanup_script("runit", "lab-1", DEPLOY_DIGEST),
             "cleanup-systemd": ll_deploy.cleanup_script("systemd", "lab-1", DEPLOY_DIGEST),
+            "load": ll_deploy.load_script(2, 340),
+            "unload": ll_deploy.unload_script(["4011"]),
         }
         for name, body in scripts.items():
             with self.subTest(script=name):
@@ -1283,7 +1309,7 @@ class DeployTimelineTests(unittest.TestCase):
 
     def test_republication_cadence_is_measured_against_the_product_bounds(self):
         cadence = ll_deploy.parse_samples(BLOCKED_RUN)["republish"]
-        self.assertEqual(cadence["publications"], 8)
+        self.assertEqual((cadence["publications"], cadence["invocations"]), (8, 2))
         self.assertEqual(cadence["max_s"], 15.0)
         self.assertEqual(cadence["feed_interval_s"], 15)
         self.assertTrue(cadence["within_heartbeat"])
@@ -1297,6 +1323,19 @@ class DeployTimelineTests(unittest.TestCase):
         self.assertEqual(cadence["max_s"], 59.0)
         self.assertFalse(cadence["within_heartbeat"])
         self.assertTrue(cadence["within_watchdog"])
+
+    def test_a_restart_gap_is_not_counted_as_a_missed_feed(self):
+        # The owner exits at READINESS_BOUND and runsv restarts it: the silence
+        # between the two invocations is a restart, not a stalled publisher.
+        restarted = _transcript([
+            (1.0, _status_document("blocked", "guard_unavailable", "inv-1", 1001.0)),
+            (16.0, _status_document("blocked", "guard_unavailable", "inv-1", 1016.0)),
+            (80.0, _status_document("blocked", "guard_unavailable", "inv-2", 1080.0)),
+            (95.0, _status_document("blocked", "guard_unavailable", "inv-2", 1095.0))])
+        cadence = ll_deploy.parse_samples(restarted)["republish"]
+        self.assertEqual(cadence["intervals_s"], [15.0, 15.0])
+        self.assertEqual((cadence["publications"], cadence["invocations"]), (4, 2))
+        self.assertTrue(cadence["within_heartbeat"])
 
     def test_a_supervised_run_is_recognised_and_timed(self):
         timeline = ll_deploy.parse_samples(_transcript([
@@ -1474,3 +1513,186 @@ class DeployDriveTests(unittest.TestCase):
         guest.sh = shell
         record = self.run_deploy()
         self.assertIn("a retired v1 enable symlink exists in the guest", record["problems"])
+
+
+class DeployUppercasePhaseTests(unittest.TestCase):
+    """`StatusDocument` serialises its phase in upper case; `status_line`
+    prints it lower case. A measurement must not depend on which it meets."""
+
+    #: The spellings the product actually publishes, captured from a live R1
+    #: run: `"phase":"BLOCKED"`, `"reason":"guard_unavailable"`.
+    LIVE = _transcript([
+        (0.5, None),
+        (1.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+               "boot_id": "b", "manager": "runit", "written_at": 1001.0,
+               "expires_at": 1091.0, "boot_seconds": 9.0, "phase": "STARTING",
+               "reason": None, "supervised": False, "exits": []}),
+        (2.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+               "boot_id": "b", "manager": "runit", "written_at": 1002.0,
+               "expires_at": 1092.0, "boot_seconds": 10.0, "phase": "BLOCKED",
+               "reason": "guard_unavailable", "supervised": False, "exits": []}),
+        (17.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+                "boot_id": "b", "manager": "runit", "written_at": 1017.0,
+                "expires_at": 1107.0, "boot_seconds": 25.0, "phase": "BLOCKED",
+                "reason": "guard_unavailable", "supervised": False, "exits": []}),
+        (32.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+                "boot_id": "b", "manager": "runit", "written_at": 1032.0,
+                "expires_at": 1122.0, "boot_seconds": 40.0, "phase": "BLOCKED",
+                "reason": "guard_unavailable", "supervised": False, "exits": []}),
+        (47.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+                "boot_id": "b", "manager": "runit", "written_at": 1047.0,
+                "expires_at": 1137.0, "boot_seconds": 55.0, "phase": "BLOCKED",
+                "reason": "guard_unavailable", "supervised": False, "exits": []}),
+        (62.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+                "boot_id": "b", "manager": "runit", "written_at": 1062.0,
+                "expires_at": 1152.0, "boot_seconds": 70.0, "phase": "BLOCKED",
+                "reason": "guard_unavailable", "supervised": False, "exits": []}),
+        (65.0, {"schema": 1, "deployment": DEPLOY_DIGEST, "invocation": "i1",
+                "boot_id": "b", "manager": "runit", "written_at": 1065.0,
+                "expires_at": 1155.0, "boot_seconds": 73.0, "phase": "FAILED",
+                "reason": "stop_quarantine_unverified", "supervised": False, "exits": []})])
+
+    def test_uppercase_phases_do_not_fake_an_early_admission_result(self):
+        timeline = ll_deploy.parse_samples(self.LIVE)
+        # Not 1.0: `STARTING` must count as starting however it is spelled.
+        self.assertEqual(timeline["admission_result_s"], 2.0)
+        self.assertEqual(timeline["phases"], ["blocked", "failed", "starting"])
+        self.assertEqual(timeline["unknown_phases"], [])
+
+    def test_reasons_are_attributed_to_the_phase_that_carried_them(self):
+        timeline = ll_deploy.parse_samples(self.LIVE)
+        self.assertEqual(timeline["reasons_by_phase"],
+                         {"blocked": ["guard_unavailable"],
+                          "failed": ["stop_quarantine_unverified"]})
+
+    def test_the_live_shape_scores_as_the_expected_blocked_result(self):
+        result = ll_deploy.verdict({"install": {"ok": True, "problems": []},
+                                    "timeline": ll_deploy.parse_samples(self.LIVE),
+                                    "problems": []})
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertEqual(result["blocked_reasons"], ["guard_unavailable"])
+        self.assertEqual(result["problems"], [])
+
+    def test_an_unknown_phase_is_reported_as_a_problem(self):
+        timeline = ll_deploy.parse_samples(_transcript([
+            (1.0, _status_document("ASCENDED", "who_knows", "i", 1001.0))]))
+        self.assertEqual(timeline["unknown_phases"], ["ascended"])
+        result = ll_deploy.verdict({"install": {"ok": True, "problems": []},
+                                    "timeline": timeline, "problems": []})
+        self.assertTrue(any("unknown phase" in p for p in result["problems"]))
+
+    def test_typed_seam_recognises_unavailable_and_unverified_only(self):
+        for reason in ("guard_unavailable", "host_quarantine_unavailable",
+                       "stop_quarantine_unverified"):
+            self.assertTrue(ll_deploy.typed_seam(reason), reason)
+        for reason in ("host_firewall_legacy_unsupported", "admission_refused", None, 7):
+            self.assertFalse(ll_deploy.typed_seam(reason), reason)
+
+    def test_a_blocked_reason_that_is_not_a_typed_seam_is_an_admission_refusal(self):
+        result = ll_deploy.verdict({"install": {"ok": True, "problems": []},
+                                    "timeline": ll_deploy.parse_samples(_transcript([
+                                        (1.0, _status_document(
+                                            "BLOCKED", "host_firewall_legacy_unsupported",
+                                            "i", 1001.0))])),
+                                    "problems": []})
+        self.assertEqual(result["verdict"], "ADMISSION_REFUSED")
+
+
+class DeployLoadTests(unittest.TestCase):
+    """The synthetic load must expire by itself and be stopped by pid."""
+
+    def test_workers_are_bounded(self):
+        for workers in (0, -1, ll_deploy.MAX_LOAD + 1, "2", None):
+            with self.assertRaises(ll_deploy.LabError):
+                ll_deploy.load_script(workers, 300)
+
+    def test_duration_is_bounded(self):
+        for seconds in (0, 1801):
+            with self.assertRaises(ll_deploy.LabError):
+                ll_deploy.load_script(2, seconds)
+
+    def test_each_worker_is_self_limiting(self):
+        body = ll_deploy.load_script(3, 340)
+        self.assertEqual(_sh_n(body), 0, body)
+        # Without `timeout` a busy loop survives a crashed run forever.
+        self.assertIn("setsid timeout 340 sh -c", body)
+        self.assertIn("while [ $i -lt 3 ]", body)
+        self.assertEqual([], ll_deploy.secret_free(body))
+
+    def test_the_stopper_refuses_anything_that_is_not_a_pid(self):
+        for pid in ("0", "", "-1", "12x", "$(id)", "1234567890"):
+            with self.assertRaises(ll_deploy.LabError):
+                ll_deploy.unload_script([pid])
+
+    def test_the_stopper_checks_comm_before_signalling(self):
+        body = ll_deploy.unload_script(["4011", "4012"])
+        self.assertEqual(_sh_n(body), 0, body)
+        for pid in ("4011", "4012"):
+            self.assertIn(f"cat /proc/{pid}/comm", body)
+            self.assertIn(f"kill -TERM {pid}", body)
+        # Signalling is reachable only through the comm case arms.
+        for line in body.splitlines():
+            if "kill -TERM" in line:
+                self.assertIn("timeout|sh)", line)
+
+
+class DeployCollectionTests(unittest.TestCase):
+    """Collected sections survive documents that end without a newline."""
+
+    def test_sections_split_even_when_a_document_has_no_trailing_newline(self):
+        sections = ll_deploy.parse_sections(FakeGuest()._collected())
+        self.assertEqual(sorted(sections),
+                         ["cgroup-leaves", "cli-status", "status-json", "supervision-json"])
+        self.assertEqual(sections["supervision-json"], '{"schema": 1}')
+
+    def test_the_collector_prints_each_header_on_its_own_line(self):
+        script = ll_deploy.collect_script("runit", DEPLOY_DIGEST, "lab-1")
+        self.assertIn("printf '\\n===== %s\\n'", script)
+        self.assertNotIn("printf '===== %s", script)
+
+    def test_the_collector_asks_for_every_artefact_the_brief_names(self):
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")
+            for needle in ("status.json", "supervision.json", "control.sock",
+                           "vprouter status", "vprouter probe", "ps -eo",
+                           "cgroup.procs", "v1-enable-links"):
+                with self.subTest(manager=manager, needle=needle):
+                    self.assertIn(needle, script)
+        self.assertIn("sv status", ll_deploy.collect_script("runit", DEPLOY_DIGEST, "lab-1"))
+        self.assertIn("systemctl status",
+                      ll_deploy.collect_script("systemd", DEPLOY_DIGEST, "lab-1"))
+
+    def test_the_collector_only_reads(self):
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")
+            for word in ("kill", "rm ", "systemctl start", "systemctl stop", "sv up",
+                         "sv down", "chmod", "chown", "mkdir"):
+                self.assertNotIn(word, script, f"{manager}: {word}")
+
+
+class DeployCrashSafetyTests(unittest.TestCase):
+    """The crash may only ever SIGKILL the owner."""
+
+    def test_the_runit_pid_comes_from_runsv_not_from_sv_status(self):
+        script = ll_deploy.crash_script("runit", DEPLOY_DIGEST)
+        # `sv status` prints the service AND its log service on one line, so a
+        # pattern over it can pick out svlogd's pid instead of the owner's.
+        self.assertIn(f"/etc/sv/vprouter-v2-owner-{DEPLOY_DIGEST}/supervise/pid", script)
+        self.assertNotIn("sv status", script)
+
+    def test_the_pid_is_confirmed_to_be_the_owner_before_it_is_killed(self):
+        for manager in ("runit", "systemd"):
+            script = ll_deploy.crash_script(manager, DEPLOY_DIGEST)
+            guard = script.index('[ "$comm" != vprouter-owner ]')
+            self.assertLess(guard, script.index("kill -9"), manager)
+            self.assertIn("/proc/\"$before\"/comm", script)
+            self.assertIn("crash_skipped=pid-is-not-the-owner", script)
+
+    def test_a_non_numeric_or_absent_pid_skips_the_crash(self):
+        script = ll_deploy.crash_script("runit", DEPLOY_DIGEST)
+        self.assertIn("crash_skipped=owner-not-running", script)
+        self.assertIn("crash_skipped=unreadable-pid", script)
+
+    def test_the_crash_window_is_bounded(self):
+        self.assertIn("systime() + 40", ll_deploy.crash_script("runit", DEPLOY_DIGEST))
+        self.assertIn("systime() + 5", ll_deploy.crash_script("runit", DEPLOY_DIGEST, 5))

@@ -220,17 +220,30 @@ def configuration_bytes(document):
 
 
 def _heredoc(path, content, mode):
-    """One file written with its exact bytes and mode, no shell expansion."""
+    """One file written with its exact bytes and mode, no shell expansion.
+
+    A quoted heredoc always terminates its last line, so it can express a file
+    whose content ends in a newline and an empty file, and nothing else. The
+    manifest's one empty file (runit's `down`) is written by truncation, and a
+    content that does not end in a newline is refused rather than silently
+    gaining one: that would make the installed bytes differ from the manifest
+    the release path hashed.
+    """
+    quoted = shlex.quote(path)
+    tail = f"chown root:root {quoted}\nchmod {mode:04o} {quoted}\n"
+    if content == "":
+        return f"rm -f {quoted}\n: > {quoted}\n{tail}"
+    if not content.endswith("\n"):
+        raise LabError(f"{path}: manifest content does not end in a newline, which a "
+                       f"heredoc cannot install byte for byte")
     delimiter = "VPRLAB_EOF"
     while delimiter in content:
         delimiter += "X"
-    quoted = shlex.quote(path)
     return (f"rm -f {quoted}\n"
             f"cat > {quoted} <<'{delimiter}'\n"
             f"{content}"
-            f"{'' if content.endswith(chr(10)) else chr(10)}"
             f"{delimiter}\n"
-            f"chown root:root {quoted}\nchmod {mode:04o} {quoted}\n")
+            f"{tail}")
 
 
 def _directory(path, mode):
@@ -301,7 +314,10 @@ def install_script(manager, release_name, artifact_hashes, config_bytes,
         digest = deployment_digest(deployment)
         lines.append(
             "scan=\n"
-            "for d in /var/service /etc/runit/runsvdir/current /service; do\n"
+            "# Void links its services into /etc/runit/runsvdir/<stage>; /var/service\n"
+            "# and /service are the usual aliases for the running stage.\n"
+            "for d in /var/service /etc/runit/runsvdir/current /service \\\n"
+            "         /etc/runit/runsvdir/default; do\n"
             "  if [ -d \"$d\" ]; then scan=$d; break; fi\n"
             "done\n"
             "[ -n \"$scan\" ] || { echo 'no runit scan directory' >&2; exit 2; }\n"
@@ -463,6 +479,12 @@ def parse_samples(text):
         return None
 
     documents = [s["status"] for s in samples if s["status"]]
+    # `StatusDocument` serialises its phase in upper case (`BLOCKED`), while
+    # `status_line` prints it lower case. Everything here compares the lower
+    # case form so a measurement cannot depend on which spelling it met.
+    for document in documents:
+        if isinstance(document.get("phase"), str):
+            document["phase"] = document["phase"].lower()
     #: One transition row per change of (phase, reason, invocation), which is
     #: the whole observable lifecycle of the owner in this window.
     transitions, previous = [], _UNSET
@@ -479,11 +501,16 @@ def parse_samples(text):
     for document in documents:
         if document.get("invocation") not in invocations:
             invocations.append(document.get("invocation"))
+    reasons_by_phase = {}
+    for document in documents:
+        if document.get("reason"):
+            reasons_by_phase.setdefault(document.get("phase"), set()).add(document["reason"])
+    reasons_by_phase = {phase: sorted(values) for phase, values in reasons_by_phase.items()}
     return {
         "samples": len(samples),
         "window_s": None if end is None else round(end - t0, 2),
         "unparsable": sum(1 for s in samples if s.get("unparsable")),
-        # Brief item 5's two numbers. `first_status_s` is the owner reaching
+        # The two measured numbers. `first_status_s` is the owner reaching
         # step 3 (its runtime directory); `admission_result_s` is the first
         # document that is no longer `starting`, i.e. the first settled
         # admission verdict; `supervised_s` stays null while the host
@@ -493,6 +520,11 @@ def parse_samples(text):
         "supervised_s": first(lambda d: d.get("supervised") is True),
         "phases": sorted({d.get("phase") for d in documents if d.get("phase")}),
         "reasons": sorted({d.get("reason") for d in documents if d.get("reason")}),
+        "reasons_by_phase": reasons_by_phase,
+        # A phase the product does not define would mean this tool is reading a
+        # document it does not understand; that is a finding, not a parse error.
+        "unknown_phases": sorted({d.get("phase") for d in documents
+                                  if d.get("phase") and d["phase"] not in PHASES}),
         "invocations": invocations,
         "restarts_observed": max(0, len(invocations) - 1),
         "transitions": transitions,
@@ -511,13 +543,22 @@ def republish_cadence(documents):
     this reports the number and whether it is inside the bounds the product
     must keep, and never changes a constant to make it fit.
     """
-    stamps = []
+    # Grouped by invocation: an owner that exits and is restarted legitimately
+    # stops publishing in between, and that gap is a restart, not a missed
+    # feed. Only the spacing inside one invocation measures the cadence.
+    runs, total = {}, 0
     for document in documents:
         value = document.get("written_at")
-        if isinstance(value, (int, float)) and (not stamps or value != stamps[-1]):
+        if not isinstance(value, (int, float)):
+            continue
+        stamps = runs.setdefault(document.get("invocation"), [])
+        if not stamps or value != stamps[-1]:
             stamps.append(value)
-    intervals = [round(b - a, 2) for a, b in zip(stamps, stamps[1:]) if b > a]
-    body = {"publications": len(stamps), "intervals_s": intervals}
+            total += 1
+    intervals = []
+    for stamps in runs.values():
+        intervals += [round(b - a, 2) for a, b in zip(stamps, stamps[1:]) if b > a]
+    body = {"publications": total, "invocations": len(runs), "intervals_s": intervals}
     if intervals:
         body.update({"min_s": min(intervals), "max_s": max(intervals),
                      "mean_s": round(sum(intervals) / len(intervals), 2),
@@ -527,6 +568,58 @@ def republish_cadence(documents):
                      "within_heartbeat": max(intervals) < HEARTBEAT_SECONDS,
                      "within_watchdog": max(intervals) < WATCHDOG_SECONDS})
     return body
+
+
+#: Upper bound on the synthetic load. The router guests have two vcpus; more
+#: workers than this would measure the load generator, not the owner.
+MAX_LOAD = 8
+
+
+def load_script(workers, seconds):
+    """Start `workers` self-limiting busy loops in the guest.
+
+    Each worker is wrapped in `timeout`, so the load disappears on its own even
+    if the run dies before :func:`unload_script` is reached. The pids are
+    printed so they can be stopped by pid rather than by pattern.
+    """
+    if not isinstance(workers, int) or not 1 <= workers <= MAX_LOAD:
+        raise LabError(f"load must be 1..{MAX_LOAD} workers")
+    if not 1 <= seconds <= 1800:
+        raise LabError("load duration must be 1..1800 s")
+    return ("#!/bin/sh\n"
+            "set -u\n"
+            f"i=0\nwhile [ $i -lt {workers} ]; do\n"
+            f"  setsid timeout {int(seconds)} sh -c 'while : ; do : ; done' "
+            ">/dev/null 2>&1 &\n"
+            "  printf 'load_pid=%s\\n' \"$!\"\n"
+            "  i=$((i + 1))\n"
+            "done\n"
+            "sleep 2\n"
+            "printf 'loadavg=%s\\n' \"$(cut -d' ' -f1-3 /proc/loadavg)\"\n")
+
+
+def unload_script(pids):
+    """Stop exactly the load workers this run started.
+
+    Each pid is checked against its own `/proc/<pid>/comm` first: the pids came
+    from a previous command and could have been recycled, and other sessions
+    run in these guests.
+    """
+    cleaned = []
+    for pid in pids:
+        if not re.fullmatch(r"[1-9][0-9]{0,6}", str(pid)):
+            raise LabError(f"refusing to signal {pid!r}")
+        cleaned.append(str(pid))
+    body = ["#!/bin/sh", "set -u"]
+    for pid in cleaned:
+        body.append(f"comm=$(cat /proc/{pid}/comm 2>/dev/null || echo none)\n"
+                    f"case \"$comm\" in\n"
+                    f"  timeout|sh) kill -TERM {pid} 2>/dev/null || true; "
+                    f"printf 'stopped=%s\\n' {pid} ;;\n"
+                    f"  *) printf 'skipped=%s:%s\\n' {pid} \"$comm\" ;;\n"
+                    f"esac")
+    body.append("printf 'loadavg=%s\\n' \"$(cut -d' ' -f1-3 /proc/loadavg)\"")
+    return "\n".join(body) + "\n"
 
 
 def collect_script(manager, digest, release_name):
@@ -550,8 +643,10 @@ def collect_script(manager, digest, release_name):
         # for one fresh sample over control.sock. Both are public-only paths.
         ("cli-status", f"{shlex.quote(cli)} status --config {shlex.quote(CONFIG_PATH)} --json 2>&1"),
         ("cli-probe", f"{shlex.quote(cli)} probe --config {shlex.quote(CONFIG_PATH)} --json 2>&1"),
-        ("process-tree", "ps -eo pid,ppid,pgid,sid,stat,etimes,comm,args 2>/dev/null | "
-                         "sed -n '1p;/vprouter/p;/runsv/p' | grep -v ' sed ' || true"),
+        # `comm` only: runsvdir carries its whole service list in argv, which
+        # would drown the tree (and can contain the owner's own log lines).
+        ("process-tree", "ps -eo pid,ppid,pgid,sid,stat,etimes,comm 2>/dev/null | "
+                         "sed -n '1p;/vprouter/p;/runsv/p' || true"),
         ("cgroup-leaves", " ; ".join(
             f"echo '# {leaf}'; cat /sys/fs/cgroup/{leaf}/cgroup.procs 2>&1; "
             f"cat /sys/fs/cgroup/{leaf}/cgroup.type 2>&1"
@@ -587,7 +682,11 @@ def collect_script(manager, digest, release_name):
         ]
     body = "#!/bin/sh\n"
     for name, command in sections:
-        body += f"printf '===== %s\\n' {shlex.quote(name)}\n{command}\n"
+        # The leading newline is load-bearing: `status.json` and
+        # `supervision.json` are written without a trailing newline, so a header
+        # printed straight after `cat` would be glued onto the end of the
+        # document's line and the section would silently disappear.
+        body += f"printf '\\n===== %s\\n' {shlex.quote(name)}\n{command}\n"
     return body
 
 
@@ -619,7 +718,10 @@ def crash_script(manager, digest, seconds=40):
     if manager == "systemd":
         pid = f"systemctl show -p ExecMainPID --value {shlex.quote(unit)}"
     else:
-        pid = f"sv status {shlex.quote(unit)} | sed -n 's/.*(pid \\([0-9]*\\)).*/\\1/p'"
+        # runsv's own pid file, not `sv status`: that line reports the service
+        # AND its log service, and a greedy pattern over it picks out svlogd's
+        # pid instead of the owner's.
+        pid = (f"cat /etc/sv/{shlex.quote(unit)}/supervise/pid 2>/dev/null | tr -d '\\n'")
     return (
         "#!/bin/sh\n"
         "set -u\n"
@@ -629,7 +731,16 @@ def crash_script(manager, digest, seconds=40):
         "printf 'before_invocation=%s\\n' \"${inv_before:-none}\"\n"
         "case \"${before:-0}\" in\n"
         "  ''|0) echo 'crash_skipped=owner-not-running'; exit 0 ;;\n"
+        "  *[!0-9]*) echo 'crash_skipped=unreadable-pid'; exit 0 ;;\n"
         "esac\n"
+        # Only ever SIGKILL a process that is the owner. Other sessions and
+        # services run in this guest, and a pid read from a manager can be
+        # stale by the time it is used.
+        "comm=$(cat /proc/\"$before\"/comm 2>/dev/null || echo none)\n"
+        "printf 'before_comm=%s\\n' \"$comm\"\n"
+        "if [ \"$comm\" != vprouter-owner ]; then\n"
+        "  echo 'crash_skipped=pid-is-not-the-owner'; exit 0\n"
+        "fi\n"
         f"printf 'killed_at=%s\\n' \"$(date +%s.%N)\"\n"
         "kill -9 \"$before\" || { echo 'crash_skipped=kill-failed'; exit 0; }\n"
         f"end=$(awk 'BEGIN{{printf \"%d\", systime() + {int(seconds)}}}')\n"
@@ -703,7 +814,9 @@ def cleanup_script(manager, release_name, digest, deployment=DEPLOYMENT_ID):
     unit = service_name(manager, digest)
     if manager == "runit":
         body.append(f"sv -w 20 force-stop {shlex.quote(unit)} >/dev/null 2>&1 || true")
-        body.append("for d in /var/service /etc/runit/runsvdir/current /service; do "
+        body.append("for d in /var/service /etc/runit/runsvdir/current /service \
+"
+                    "         /etc/runit/runsvdir/default; do "
                     f"rm -f \"$d/{unit}\"; done")
     else:
         body.append(f"systemctl stop {shlex.quote(unit)} >/dev/null 2>&1 || true")
@@ -723,6 +836,17 @@ def cleanup_script(manager, release_name, digest, deployment=DEPLOYMENT_ID):
 # ----------------------------------------------------------------- the verdict
 
 
+def typed_seam(reason):
+    """Whether a published reason is a typed refusal from an unlanded seam.
+
+    `Unavailable(Seam::X)` reaches the status document as `<seam>_unavailable`,
+    and the stop verifier's own refusal as `<seam>_unverified`. Both mean the
+    owner declined to claim something it cannot prove, which is the honest
+    outcome today; neither is evidence that the path behind the seam works.
+    """
+    return isinstance(reason, str) and reason.endswith(("_unavailable", "_unverified"))
+
+
 def verdict(record):
     """What the run proved, and what it did not.
 
@@ -739,16 +863,19 @@ def verdict(record):
         return {"verdict": "INSTALL_FAILED", "problems": problems + install.get("problems", [])}
     reasons = timeline.get("reasons") or []
     phases = timeline.get("phases") or []
+    blocked_reasons = (timeline.get("reasons_by_phase") or {}).get("blocked") or []
     if timeline.get("supervised_s") is not None:
         state = "SUPERVISED"
-    elif any(r.startswith("host_") and r != "host_quarantine_unavailable" for r in reasons):
-        state = "ADMISSION_REFUSED"
-    elif "blocked" in phases:
+    elif "blocked" in phases and blocked_reasons and all(map(typed_seam, blocked_reasons)):
         state = "BLOCKED_AS_EXPECTED"
+    elif "blocked" in phases:
+        state = "ADMISSION_REFUSED"
     elif timeline.get("admission_result_s") is None:
         state = "NO_ADMISSION_RESULT"
     else:
         state = "UNEXPECTED"
+    for phase in timeline.get("unknown_phases") or []:
+        problems.append(f"status document carries an unknown phase {phase!r}")
     cadence = timeline.get("republish") or {}
     if cadence.get("intervals_s") and not cadence.get("within_heartbeat", True):
         problems.append(f"re-publication gap {cadence.get('max_s')}s reaches the "
@@ -756,7 +883,8 @@ def verdict(record):
     return {"verdict": state, "problems": problems,
             "admission_result_s": timeline.get("admission_result_s"),
             "supervised_s": timeline.get("supervised_s"),
-            "reasons": reasons}
+            "reasons": reasons, "blocked_reasons": blocked_reasons,
+            "restarts_observed": timeline.get("restarts_observed")}
 
 
 # -------------------------------------------------------------------- the drive
@@ -811,8 +939,17 @@ def _keyvalues(text):
     return out
 
 
+def _finish(record, run_dir, guest):
+    """Score the run and persist it. Called on every exit path, so a run that
+    stops at the installer still leaves its evidence behind."""
+    record["verdict"] = verdict(record)
+    write_json(run_dir / f"{guest}-deploy.json", record)
+    append_event(run_dir, "deploy", guest=guest, phase="verdict", **record["verdict"])
+    return record
+
+
 def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name, *,
-           observe_seconds=OBSERVE_SECONDS, keep=False, deployment=DEPLOYMENT_ID):
+           observe_seconds=OBSERVE_SECONDS, keep=False, load=0, deployment=DEPLOYMENT_ID):
     """Install, start, observe, crash, stop and verify one deployment.
 
     `shell` is a :class:`GuestShell` (or any object with the same three
@@ -875,7 +1012,7 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
     if code or "install-complete" not in out:
         record["install"] = {"ok": False, "problems": [f"installer exited {code}"]}
         append_event(run_dir, "deploy", guest=guest, phase="install", ok=False, code=code)
-        return record
+        return _finish(record, run_dir, guest)
     code, listing, _ = shell.script(verify_script(manager, release_name, artifact_hashes,
                                                   deployment), "verify", timeout=180)
     record["install"] = verify_installed(manager, release_name, artifact_hashes, listing,
@@ -883,14 +1020,16 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
     append_event(run_dir, "deploy", guest=guest, phase="install", ok=record["install"]["ok"],
                  paths=record["install"]["paths"], problems=record["install"]["problems"])
     if not record["install"]["ok"]:
-        return record
+        return _finish(record, run_dir, guest)
 
     # ---- 3. load the gateway image and check it is the pinned one.
     code, out, err = shell.sh(
         f"docker load -i {STAGE}/gateway.tar 2>&1 | tail -3; "
         "docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} "
         "{{index .Config.Labels \"io.vprouter.programs\"}}' "
-        + shlex.quote(gateway_image.split("@")[0] if "@" in gateway_image else gateway_image)
+        # Inspected by digest, not by repository: a loaded tag is `:wpt`, and a
+        # bare repository name would make the daemon look for `:latest`.
+        + shlex.quote(gateway_image.rsplit("@", 1)[-1])
         + " 2>&1", timeout=300)
     record["image"] = {"code": code, "output": (out + err).strip()[-2000:],
                        "expected_reference": gateway_image}
@@ -900,7 +1039,20 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
                  matched="the loaded gateway image id is not the pinned one"
                          not in record["problems"])
 
-    # ---- 4+5. start the owner and sample it from inside the guest.
+    # ---- 4. optional synthetic guest load, so the measurement is not taken on
+    # an idle machine. Self-limiting, and stopped by pid afterwards.
+    load_pids = []
+    if load:
+        code, out, _ = shell.script(load_script(load, observe_seconds + 240), "load",
+                                    timeout=120)
+        load_pids = [value for key, value in
+                     (line.split("=", 1) for line in out.splitlines() if "=" in line)
+                     if key == "load_pid"]
+        record["load"] = {"workers": load, "pids": load_pids,
+                          "loadavg_after_start": _keyvalues(out).get("loadavg")}
+        append_event(run_dir, "deploy", guest=guest, phase="load", **record["load"])
+
+    # ---- 5. start the owner and sample it from inside the guest.
     code, out, err = shell.script(start_and_sample_script(manager, digest, observe_seconds),
                                   "start-observe", timeout=observe_seconds + 180)
     (run_dir / f"{guest}-deploy-samples.txt").write_text(out)
@@ -936,6 +1088,12 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
                  check_code=record["stop"].get("check_code"),
                  finish_code=record["stop"].get("finish_code"))
 
+    if load_pids:
+        code, out, _ = shell.script(unload_script(load_pids), "unload", timeout=120)
+        record["load"]["stopped"] = out.strip().splitlines()
+        append_event(run_dir, "deploy", guest=guest, phase="unload",
+                     stopped=record["load"]["stopped"])
+
     # ---- 9. leave the guest as we found it unless asked to keep the install.
     if keep:
         record["cleanup"] = {"kept": True}
@@ -946,7 +1104,4 @@ def deploy(shell, run_dir, guest, bundle, image_tar, gateway_image, release_name
                              "complete": "cleanup-complete" in out}
         append_event(run_dir, "deploy", guest=guest, phase="cleanup", **record["cleanup"])
 
-    record["verdict"] = verdict(record)
-    write_json(run_dir / f"{guest}-deploy.json", record)
-    append_event(run_dir, "deploy", guest=guest, phase="verdict", **record["verdict"])
-    return record
+    return _finish(record, run_dir, guest)

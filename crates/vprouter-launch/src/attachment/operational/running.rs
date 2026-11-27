@@ -11,11 +11,16 @@
 //!   which `vprouter_native_role` preflight refuses every confined fork the
 //!   exit still needs (`audit.rs` module docs).
 //! * **O2** install the three independent expiry executors and prove their
-//!   `Registered` acks before anything can reach Ready.
-//! * **O3** `launch_daemon` -> `discover_daemon` -> `pin_daemon`.
+//!   `Registered` acks before anything can reach Ready. An UNENROLLED bundle
+//!   installs none, and cannot: see [`Native::executors`].
+//! * **O3** `launch_daemon` -> `discover_daemon` -> `pin_daemon`, with
+//!   `DaemonConfiguration::PreservedEnrollment` or, without enrollment,
+//!   `Unenrolled`.
 //! * **O4** `launch_monitor` as the operational monitor under an
-//!   `AuthorizedEnrollment`; without enrollment the daemon configuration is
-//!   `Unenrolled` and the exit is BLOCKED `enrollment_required`.
+//!   `AuthorizedEnrollment`. An unenrolled ladder never gets here: it PARKS
+//!   after O3 at BLOCKED `enrollment_required` with its `Unenrolled` daemon
+//!   alive (integrator D2), waiting for the guard to run the confined
+//!   enrollment role over [`PendingOperation::unenrolled`].
 //! * **O5** the `serve_operational` session loop, where Ready is reachable only
 //!   through a `ReadyLease` plus a lease recheck after `Enforcement::ready`.
 //!
@@ -40,13 +45,25 @@ use super::super::super::{
     publisher::Publisher,
 };
 use super::activation::{ActivatedOwner, Driver};
-use std::net::Ipv4Addr;
+use std::{
+    net::Ipv4Addr,
+    time::{Duration, Instant},
+};
 use vprouter_core::{
     health::{Binding, Snapshot, boot_seconds},
     state::VerificationResult,
     status_document::{Field, Phase, StatusReason},
 };
 use vprouter_netfilter::{Enforcement, Stage};
+
+/// How often a parked ladder re-proves what it is holding: the existing
+/// provider cadence (`vprouter_core::state::PROVIDER_CADENCE_SECONDS`, 5 s),
+/// reused rather than invented, so a park introduces no new timing budget.
+const PARK_CADENCE: f64 = vprouter_core::state::PROVIDER_CADENCE_SECONDS as f64;
+/// Deadline for the one LocalAPI connect a park performs. The same five
+/// seconds `Handoff::discover_daemon` already allows for reaching this exact
+/// socket, and by park time O3 has already connected to it once.
+const PARK_CONNECT: Duration = Duration::from_secs(5);
 
 /// Host-scope inputs the operational continuation needs and `ActivatedOwner`
 /// does not carry.
@@ -84,6 +101,14 @@ pub(crate) enum Step {
     Executors,
     /// O3 launch, discover and pin the daemon.
     Daemon,
+    /// Terminal for an UNENROLLED ladder (integrator D2): O1 and O3 ran, the
+    /// `Unenrolled` daemon is alive in DATA, and the exit is parked at BLOCKED
+    /// `enrollment_required`. `poll` refuses from here on without latching
+    /// anything, `unenrolled()` is `Some`, and `service_parked()` does the
+    /// bounded per-tick work. There is no step after this one: enrollment
+    /// produces a durable `Document` and the owner starts a FRESH lifecycle,
+    /// which takes the `PreservedEnrollment` path instead.
+    Parked,
     /// O4 the operational monitor and its publisher.
     Monitor,
     /// O5 reached: the ladder is complete and `OperationalExit` serves.
@@ -220,6 +245,10 @@ struct Native<'g, D: Driver> {
     publisher: Option<Publisher>,
     phase: Phase,
     reason: Option<StatusReason>,
+    /// Boot seconds of the last completed [`Native::service`] turn, for the
+    /// park cadence. Never a deadline: a park has no expiry, and nothing it
+    /// holds can become Ready.
+    serviced_at: f64,
     /// Latched: the ladder is one-shot and never restarts in this lifecycle.
     failure: Option<Error>,
     offline_entered: bool,
@@ -319,6 +348,7 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
                 publisher: None,
                 phase: Phase::Starting,
                 reason: Some(StatusReason::ActivationPending),
+                serviced_at: 0.,
                 failure: None,
                 offline_entered: false,
                 sessions: 0,
@@ -331,19 +361,52 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
     /// parked at BLOCKED `enrollment_required` with an `Unenrolled` daemon
     /// running in DATA (P55 WP7 step 3). While parked, `poll` keeps returning
     /// `Err(Error::DescriptorPolicy)` and the caller must RETAIN this
-    /// `PendingOperation`: dropping it stops the daemon. WP-R owns the body;
-    /// WP-Q only calls it to build the `EnrollmentContext`. Until WP-R lands
-    /// it is always `None`.
+    /// `PendingOperation`: dropping it stops the daemon.
+    ///
+    /// Both descriptors are BORROWED from this pin, so the lifetime is the
+    /// enforcement: the enrollment role's context cannot outlive the daemon it
+    /// was built from, and neither descriptor is ever duplicated out. `None`
+    /// for anything that is not a live park - a different step, a latched
+    /// failure, a foreign process, a remotely inspected daemon, or a stream
+    /// that no longer peers to the pinned process - because an absent
+    /// enrollment context is the honest answer and a stale one is not.
     pub(crate) fn unenrolled(&self) -> Option<UnenrolledDaemon<'_>> {
-        None
+        let n = self.native.as_ref()?;
+        if n.creator != std::process::id() || n.failure.is_some() || n.step != Step::Parked {
+            return None;
+        }
+        let daemon = n.daemon.as_ref()?;
+        Some(UnenrolledDaemon {
+            localapi: daemon.localapi().ok()?,
+            data: daemon.data_namespace().ok()?,
+        })
     }
     /// FROZEN wave-3 contract (integrator): one bounded, nonblocking service
-    /// turn for a ladder parked at `enrollment_required` (whatever the parked
-    /// daemon and any installed executors need on their cadence). WP-Q calls
-    /// it on every guard engine tick while parked; WP-R owns the body. It
-    /// never relaxes a timing constant.
+    /// turn for a ladder parked at `enrollment_required`. WP-Q calls it on
+    /// every guard engine tick while parked.
+    ///
+    /// Bounded means bounded: at most one `/proc` and descriptor re-proof of
+    /// the pinned daemon plus one three-scope stage readback, and only once
+    /// per [`PARK_CADENCE`]; in between it is a clock read and a return. It
+    /// relaxes nothing, because it has nothing to relax - a parked ladder
+    /// holds no lease, no watchdog and no heartbeat contract, and the cadence
+    /// it does use is the existing 5 s provider cadence, not a new budget.
+    ///
+    /// A failure here quarantines and latches like any other ladder failure:
+    /// if the park cannot be KEPT, the exit does not get to stay parked.
     pub(crate) fn service_parked(&mut self) -> Result<()> {
-        Ok(())
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        n.require_creator()?;
+        if let Some(error) = n.failure {
+            return Err(error);
+        }
+        if n.step != Step::Parked {
+            return Err(Error::DescriptorPolicy);
+        }
+        match n.service() {
+            Ok(()) => Ok(()),
+            Err(error) => Err(n.fail(error)),
+        }
     }
     /// Advance the ladder by exactly one step. `Ok(Some(..))` only once O1-O4
     /// have all completed; any failure quarantines and latches first.
@@ -358,6 +421,12 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
             Step::Executors => n.executors(),
             Step::Daemon => n.daemon(),
             Step::Monitor => n.monitor(),
+            // Parked, NOT failed: nothing is latched and nothing is
+            // quarantined, so the `Unenrolled` daemon stays alive and
+            // `unenrolled()` stays `Some` for as long as the guard retains
+            // this handle. The refusal is the ladder saying it cannot go on
+            // without an enrollment, which is exactly what the guard parks on.
+            Step::Parked => return Err(Error::DescriptorPolicy),
             Step::Serve => {
                 return Ok(Some(OperationalExit {
                     native: self.native.take(),
@@ -370,7 +439,10 @@ impl<'g, D: Driver> PendingOperation<'g, D> {
         }
     }
     /// What this exit may publish right now. Never Ready: Ready exists only
-    /// inside `OperationalExit::step`, under a live lease.
+    /// inside `OperationalExit::step`, under a live lease. A parked ladder is
+    /// therefore not merely "not Ready" - with no `Executors` behind it there
+    /// is no `ReadyLease` to take and no Ready to publish, and every
+    /// observation field stays `not_tested`.
     pub(crate) fn publication(&self) -> Result<ExitPublication> {
         let n = self.native.as_ref().ok_or(Error::Interrupted)?;
         n.require_creator()?;
@@ -434,12 +506,33 @@ impl<'g, D: Driver> Native<'g, D> {
     /// which borrows these same `Executors`.
     fn executors(&mut self) -> Result<()> {
         if !self.enrolled {
-            // No enrollment: the daemon configuration will be `Unenrolled` and
-            // there is nothing to supervise into Ready. Publish the refusal
-            // rather than a generic guard failure.
-            self.phase = Phase::Blocked;
-            self.reason = Some(StatusReason::EnrollmentRequired);
-            return Err(Error::DescriptorPolicy);
+            // INTEGRATOR D2, "whatever O2 means without enrollment": it means
+            // NO executors, and that is the stronger answer, not the weaker
+            // one.
+            //
+            // 1. The executors exist to expire a Ready stage back to Offline.
+            //    `Enforcement::ready` is reachable only through a `ReadyLease`
+            //    that borrows an `Executors` set, so with none installed Ready
+            //    is not representable at all - there is no Ready for them to
+            //    bound. The fail-closed property an unenrolled exit needs is
+            //    already held, structurally: A2/A3/A4 proved three-scope
+            //    Offline and then DATA at exactly lo + the WireGuard link, O1
+            //    put the three scopes at Bootstrap, and nothing below ever
+            //    advertises, because O4's monitor is what advertises and an
+            //    unenrolled ladder never launches it.
+            // 2. Installing them anyway would manufacture an obligation the
+            //    park cannot honour. An executor set is a lease clock, and a
+            //    lease must be renewed: `gate::MAX_RENEWALS` is 256 at a 1.5 s
+            //    renewal window, so `service_parked` would exhaust the set in
+            //    minutes and quarantine a perfectly healthy parked exit for
+            //    the sole reason that nobody had typed an auth key yet. A park
+            //    waits for a human; it must not carry a human-scale deadline.
+            // 3. `Handoff::install_executors` refuses without enrollment
+            //    anyway (`handoff.rs`), because the lease clock is derived
+            //    from the health binding of an enrolled exit. Forcing it would
+            //    mean weakening that refusal.
+            self.step = Step::Daemon;
+            return Ok(());
         }
         let handoff = self.handoff.as_mut().ok_or(Error::Interrupted)?;
         handoff.install_executors()?;
@@ -460,9 +553,82 @@ impl<'g, D: Driver> Native<'g, D> {
         let daemon = handoff.pin_daemon(programs, &child, pid)?;
         self.daemon_child = Some(child);
         self.daemon = Some(daemon);
+        if !self.enrolled {
+            return self.park();
+        }
         self.phase = Phase::Supervised;
         self.reason = Some(StatusReason::ProviderUnverified);
         self.step = Step::Monitor;
+        Ok(())
+    }
+    /// Park an unenrolled ladder after O3 (integrator D2).
+    ///
+    /// O3 has already launched, discovered, pinned and VERIFIED an
+    /// `Unenrolled` daemon - `pin_daemon` bound its shape through
+    /// `ActiveAudit::pin()` and re-audited it through `verify_daemon`, which is
+    /// the same proof an enrolled ladder gets minus the enrollment's
+    /// `DaemonDeclaration`. What is left is to open the one thing the confined
+    /// enrollment role needs and cannot open for itself (this parent holds the
+    /// container root descriptor; the role holds nothing), and then to publish
+    /// the refusal.
+    ///
+    /// No publisher is spawned. The publisher is O4's, it exists to carry
+    /// worker evidence, and a parked exit has no worker and no evidence: the
+    /// guard reports BLOCKED `enrollment_required` through its own link.
+    fn park(&mut self) -> Result<()> {
+        let programs = self.programs.ok_or(Error::Interrupted)?;
+        let daemon = self.daemon.as_mut().ok_or(Error::Interrupted)?;
+        daemon.open_localapi(programs, Instant::now() + PARK_CONNECT)?;
+        let now = boot_seconds();
+        if !now.is_finite() || now < 0. {
+            return Err(Error::Deadline);
+        }
+        self.serviced_at = now;
+        self.phase = Phase::Blocked;
+        self.reason = Some(StatusReason::EnrollmentRequired);
+        self.step = Step::Parked;
+        Ok(())
+    }
+    /// One bounded park service turn. See
+    /// [`PendingOperation::service_parked`].
+    ///
+    /// Due or not, this never relaxes anything and never extends anything: the
+    /// cadence only decides whether the re-proof runs on THIS tick. When it
+    /// does run it is the full pin re-proof - the daemon child is still live,
+    /// the pinned chain, confinement, executable, root, `Unenrolled`
+    /// configuration bytes and DATA namespace all still verify, the retained
+    /// LocalAPI stream still peers to the pinned process (folded into
+    /// `revalidate` by `daemon.rs`) - plus a three-scope stage readback, which
+    /// must still read back as Bootstrap. Not Ready, which a park cannot
+    /// reach, and not Offline, which would mean the park had already lost its
+    /// own quarantine and must not be published as a healthy park.
+    fn service(&mut self) -> Result<()> {
+        let now = boot_seconds();
+        if !now.is_finite() || now < 0. || now < self.serviced_at {
+            return Err(Error::Deadline);
+        }
+        if now - self.serviced_at < PARK_CADENCE {
+            return Ok(());
+        }
+        let programs = self.programs.ok_or(Error::Interrupted)?;
+        self.daemon_child
+            .as_ref()
+            .ok_or(Error::Interrupted)?
+            .require_live()?;
+        self.daemon
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .revalidate(programs)?;
+        if self
+            .handoff
+            .as_mut()
+            .ok_or(Error::Interrupted)?
+            .operational_phase()?
+            != Phase::Supervised
+        {
+            return Err(Error::NetworkPolicy);
+        }
+        self.serviced_at = now;
         Ok(())
     }
     /// O4: the operational monitor under its authorized enrollment, plus the

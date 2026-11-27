@@ -15,7 +15,8 @@ use rustix::{
 use std::{
     fs::File,
     io::Read,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    time::Instant,
 };
 const RD: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -84,6 +85,61 @@ fn daemon_credentials(status: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Connect to a unix socket through the `/proc/self/fd` alias of a descriptor
+/// we have already measured, never through the path we measured it at.
+///
+/// The daemon owns its own writable `/state` as uid 65534, so between an
+/// `openat` and a `connect` by name it could replace `tailscaled.sock` with
+/// anything. Connecting to `/proc/self/fd/<n>` connects to THAT inode, so the
+/// endpoint cannot be swapped under us, and the socket we measured is the
+/// socket we reach. (`actual.rs` `connect_pinned_socket` does the same for the
+/// O3 pid hint; that one keeps nothing, this one keeps the stream.)
+///
+/// Nonblocking throughout, under the caller's deadline: a parked ladder is
+/// serviced from a guard tick and must never block one.
+fn connect_measured(socket: impl AsFd, end: Instant) -> Result<OwnedFd> {
+    use rustix::net;
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    let stream = net::socket_with(
+        net::AddressFamily::UNIX,
+        net::SocketType::STREAM,
+        net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(|_| Error::DescriptorPolicy)?;
+    let address = net::SocketAddrUnix::new(format!("/proc/self/fd/{}", socket.as_fd().as_raw_fd()))
+        .map_err(|_| Error::DescriptorPolicy)?;
+    match net::connect(&stream, &address) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::INPROGRESS) => {
+            let mut descriptors = [PollFd::new(&stream, PollFlags::OUT)];
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || poll(
+                    &mut descriptors,
+                    Some(&Timespec::try_from(remaining).map_err(|_| Error::Deadline)?),
+                )
+                .map_err(|_| Error::DescriptorPolicy)?
+                    == 0
+            {
+                return Err(Error::Deadline);
+            }
+            // A zero `SO_ERROR` only means something after the socket polled
+            // writable: on UNIX, EAGAIN means no connection was even started.
+            net::sockopt::socket_error(&stream)
+                .map_err(|_| Error::DescriptorPolicy)?
+                .map_err(|_| Error::DescriptorPolicy)?;
+        }
+        Err(_) => return Err(Error::DescriptorPolicy),
+    }
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    Ok(stream)
+}
+
 pub(super) struct Process {
     proc: OwnedFd,
     pidfd: OwnedFd,
@@ -377,6 +433,52 @@ impl<'g> LiveDaemon<'g> {
         }
         self.shape.as_ref().ok_or(Error::PlacementFailed)
     }
+    /// Open and retain this daemon's own LocalAPI stream, once, for a ladder
+    /// parked at `enrollment_required` (`running.rs` O3 park, integrator D2).
+    ///
+    /// The confined enrollment role is handed this CONNECTED stream and never
+    /// a path, so nothing the daemon can write into its own writable `/state`
+    /// can redirect the endpoint the role talks to. The whole daemon pin is
+    /// re-proved first, and the stream is then bound to the pinned main
+    /// process by `SO_PEERCRED`; after this every `verify` re-proves that
+    /// binding too.
+    pub(super) fn open_localapi(&mut self, bundle: &ReviewedBundle, end: Instant) -> Result<()> {
+        self.revalidate(bundle)?;
+        let result = match &mut self.state {
+            DaemonState::Local { native, .. } => native.connect_localapi(end),
+            // A remotely inspected daemon has no descriptor in THIS process to
+            // hand out, and an inspection token cannot be turned into one.
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        };
+        if result.is_err() {
+            self.revoked = true;
+        }
+        result
+    }
+    /// The retained LocalAPI stream. Borrowed, never duplicated out: the
+    /// descriptor lives and dies with this pin.
+    pub(super) fn localapi(&self) -> Result<BorrowedFd<'_>> {
+        if self.revoked {
+            return Err(Error::PlacementFailed);
+        }
+        match &self.state {
+            DaemonState::Local { native, .. } => native.localapi(),
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        }
+    }
+    /// The daemon's DATA network namespace as pinned. `verify` proves on every
+    /// call that this is still `OwnedNamespaces::data` AND still the namespace
+    /// the daemon's main process is in, so handing it out borrows the pin
+    /// instead of re-deriving the scope.
+    pub(super) fn data_namespace(&self) -> Result<BorrowedFd<'_>> {
+        if self.revoked {
+            return Err(Error::PlacementFailed);
+        }
+        match &self.state {
+            DaemonState::Local { native, .. } => native.data_namespace(),
+            DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
+        }
+    }
     pub(super) fn revalidate(&mut self, bundle: &ReviewedBundle) -> Result<()> {
         self.verify(bundle, &self.bootstrap_digest.clone())
     }
@@ -427,6 +529,22 @@ pub(super) struct NativeDaemon {
     bootstrap_digest: String,
     guard_pid: u32,
     guard_start: u64,
+    /// Set once, by [`NativeDaemon::connect_localapi`], for a parked
+    /// `Unenrolled` ladder. `verify` re-proves it whenever it is present.
+    /// Boxed because only a parked ladder ever has one, and an enrolled
+    /// `LiveDaemon` should not grow by its size for a field it never sets.
+    localapi: Option<Box<LocalApi>>,
+}
+/// The daemon's own LocalAPI endpoint, connected once and retained for the
+/// lifetime of a parked `Unenrolled` ladder.
+struct LocalApi {
+    _inventory: inventory::Registration,
+    stream: OwnedFd,
+    /// The (device, inode) of the socket we measured and connected to.
+    socket_id: Identity,
+    /// The pinned main process `SO_PEERCRED` reported, which must stay
+    /// `chain[0]` for as long as the stream is held.
+    peer: u32,
 }
 impl NativeDaemon {
     pub(super) fn target_exited(&self) -> Result<bool> {
@@ -434,6 +552,121 @@ impl NativeDaemon {
     }
     pub(super) fn bootstrap_digest(&self) -> &str {
         &self.bootstrap_digest
+    }
+
+    /// The DATA network namespace, as pinned. `verify` proves on every call
+    /// that `namespaces[0]` is still `OwnedNamespaces::data` and still the
+    /// namespace the daemon's main process is in.
+    pub(super) fn data_namespace(&self) -> Result<BorrowedFd<'_>> {
+        let (name, fd) = self.namespaces.first().ok_or(Error::NamespaceMismatch)?;
+        if *name != "net" {
+            return Err(Error::NamespaceMismatch);
+        }
+        Ok(fd.as_fd())
+    }
+    /// The daemon's LocalAPI socket, measured through the RETAINED container
+    /// root (`/proc/<pid>/root`, whose identity `verify` re-proves) at the one
+    /// path `kernel.rs` gives tailscaled on its argv (`--socket=`). Opened
+    /// `O_PATH | O_NOFOLLOW` and required to be a socket owned by the nobody
+    /// uid the daemon runs as: this is the measurement, never the endpoint.
+    fn localapi_socket(&self) -> Result<OwnedFd> {
+        let fd = fs::openat(
+            &self.root,
+            "state/tailscaled.sock",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| Error::DescriptorPolicy)?;
+        let s = fs::fstat(&fd).map_err(|_| Error::DescriptorPolicy)?;
+        if fs::FileType::from_raw_mode(s.st_mode) != fs::FileType::Socket
+            || s.st_uid != 65534
+            || s.st_gid != 65534
+        {
+            return Err(Error::DescriptorPolicy);
+        }
+        Ok(fd)
+    }
+    /// Connect the retained LocalAPI stream. Refuses a second connect: the
+    /// enrollment role gets the one stream this pin opened, so there is no way
+    /// to accumulate endpoints or to replace one that stopped verifying.
+    fn connect_localapi(&mut self, end: Instant) -> Result<()> {
+        use rustix::net;
+        if self.localapi.is_some() {
+            return Err(Error::DescriptorPolicy);
+        }
+        let socket = self.localapi_socket()?;
+        let socket_id = Identity::of(&socket)?;
+        let stream = connect_measured(&socket, end)?;
+        let inventory = inventory::Registration::owned(&[stream.as_fd()])?;
+        let peer = net::sockopt::socket_peercred(&stream).map_err(|_| Error::DescriptorPolicy)?;
+        let main = self.chain.first().ok_or(Error::PlacementFailed)?;
+        // The peer credentials are the whole authority here: they prove this
+        // stream reaches the process this pin verifies, not merely something
+        // listening at a path inside a container root the daemon can write.
+        if peer.uid.as_raw() != 65534
+            || peer.gid.as_raw() != 65534
+            || peer.pid.as_raw_pid() != main.pid as i32
+            || Identity::of(&self.localapi_socket()?)? != socket_id
+            || Identity::of(&socket)? != socket_id
+        {
+            return Err(Error::DescriptorPolicy);
+        }
+        main.verify()?;
+        self.localapi = Some(Box::new(LocalApi {
+            _inventory: inventory,
+            stream,
+            socket_id,
+            peer: main.pid,
+        }));
+        Ok(())
+    }
+    pub(super) fn localapi(&self) -> Result<BorrowedFd<'_>> {
+        Ok(self
+            .localapi
+            .as_ref()
+            .ok_or(Error::DescriptorPolicy)?
+            .stream
+            .as_fd())
+    }
+    /// Re-prove the retained stream: still the measured socket inode, still
+    /// peered to the pinned main process, and still a live endpoint rather
+    /// than a hung-up or errored one. Called from `verify` whenever a stream
+    /// is held, so a parked ladder's cadence check covers it for free.
+    ///
+    /// It never reads a byte from the stream. The enrollment role owns the
+    /// LocalAPI conversation; this parent only proves whose stream it is.
+    fn verify_localapi(&self) -> Result<()> {
+        use rustix::net;
+        let Some(api) = &self.localapi else {
+            return Ok(());
+        };
+        let main = self.chain.first().ok_or(Error::PlacementFailed)?;
+        let peer =
+            net::sockopt::socket_peercred(&api.stream).map_err(|_| Error::DescriptorPolicy)?;
+        if api.peer != main.pid
+            || peer.uid.as_raw() != 65534
+            || peer.gid.as_raw() != 65534
+            || peer.pid.as_raw_pid() != api.peer as i32
+            || Identity::of(&self.localapi_socket()?)? != api.socket_id
+        {
+            return Err(Error::DescriptorPolicy);
+        }
+        let mut descriptors = [PollFd::new(&api.stream, PollFlags::empty())];
+        poll(
+            &mut descriptors,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .map_err(|_| Error::DescriptorPolicy)?;
+        if descriptors[0]
+            .revents()
+            .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+        {
+            return Err(Error::DescriptorPolicy);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,6 +751,7 @@ impl NativeDaemon {
             bootstrap_digest: bootstrap_digest.to_owned(),
             guard_pid: guard.pid,
             guard_start: guard.start,
+            localapi: None,
         };
         result.verify(admission, owned, producer, bundle, bootstrap_digest, guard)?;
         child.verify()?;
@@ -616,6 +850,7 @@ impl NativeDaemon {
         if n != expected.len() || &bytes[..n] != expected {
             return Err(Error::MountIsolation);
         }
+        self.verify_localapi()?;
         for p in &self.chain {
             p.verify()?;
             producer.membership(p.pid, &p.proc, &a.spec)?;

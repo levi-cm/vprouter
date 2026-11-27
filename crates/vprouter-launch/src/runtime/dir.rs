@@ -25,6 +25,11 @@ const MAX_SMALL: usize = 4096;
 
 pub(crate) struct RuntimeDir {
     fd: OwnedFd,
+    /// Exact RAII custody of `fd` in the owner's descriptor inventory, owner
+    /// private (never selected into `GuardInputs`): without it every native
+    /// the owner drives (6b's inspect, the 6c spine, the step 7 fork) refuses
+    /// the directory as an unregistered descriptor (`DescriptorPolicy`).
+    _inventory: super::super::inventory::Registration,
     uid: u32,
     path: std::path::PathBuf,
 }
@@ -96,8 +101,10 @@ impl RuntimeDir {
         }
         let parent_fd = ensure(grand.as_fd(), name, 0o755, false, uid)?;
         let fd = ensure(parent_fd.as_fd(), digest, 0o700, true, uid)?;
+        let _inventory = super::super::inventory::Registration::owned(&[fd.as_fd()])?;
         Ok(Self {
             fd,
+            _inventory,
             uid,
             path: parent.join(digest),
         })

@@ -35,6 +35,12 @@ fn pristine(step: &str) -> Result<(), String> {
     super::pristine_single_threaded().map_err(|e| format!("{step}: not pristine: {e:?}"))
 }
 
+/// The owner's descriptor inventory, as every confined child and the guard
+/// fork check it (`inventory::verify()`).
+fn owner_inventory(step: &str) -> Result<(), String> {
+    super::super::inventory::verify().map_err(|e| format!("{step}: inventory: {e:?}"))
+}
+
 pub fn run() -> Result<(), String> {
     pristine("entry")?;
     // Verdicts travel only as exit codes.
@@ -107,10 +113,21 @@ pub fn run() -> Result<(), String> {
     term_stops_the_guard_first_and_retains_quarantine()?;
     guard_kill_is_the_guard_death_path()?;
     guard_exit_zero_is_an_immediate_new_lifecycle()?;
+    // Steps 5-7 run with the product owner's own descriptors open (runtime
+    // dir, control listener, runit feed socket, notify socket), opened by the
+    // product constructors, so an owner descriptor that drops out of the
+    // inventory fails `inventory::verify()` here as it would in the product.
+    let scratch = super::dir::tests::Scratch::new("owner-lab");
+    let held = super::manager::lab_owner_descriptors(&scratch.runtime())
+        .map_err(|e| format!("owner descriptors: {e:?}"))?;
+    owner_inventory("owner descriptors held")?;
     // W4-B: the staged pair (D6) in a private mount namespace.
     let staged = staged_pair_scenarios()?;
     // Last: it moves this lab process into a fresh network namespace.
     host_quarantine_in_a_disposable_netns()?;
+    owner_inventory("after steps 5-7")?;
+    drop(held);
+    drop(scratch);
     pristine("exit")?;
     println!("owner_runtime_lab: {} scenarios ok", 19 + staged);
     Ok(())
@@ -884,6 +901,8 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
     use super::manager::Start;
     let (mut start, store, record) =
         super::manager::lab_committed_start().map_err(|e| format!("commit: {e:?}"))?;
+    // The held store is owner-private in the inventory (`OwnerStore`).
+    owner_inventory("step 7 with the store held")?;
     let unavailable = Err(Blocked::Seam(super::Seam::GuardExecutors));
     require(
         start.executors() == unavailable,

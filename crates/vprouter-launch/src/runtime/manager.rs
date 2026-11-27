@@ -278,6 +278,22 @@ impl ReadyContext {
     }
 }
 
+/// The allocation store as the owner holds it. Its one directory handle is
+/// owner-private in the descriptor inventory while the store lives, so the
+/// confined children 6b runs while holding it (the Docker inspect and
+/// lifecycle verbs) pass `inventory::verify()`. Steps 5 and 6b open it
+/// transiently; nothing holds it across ticks.
+pub(super) struct OwnerStore {
+    store: vprouter_core::allocation::AllocationStore,
+    _inventory: super::super::inventory::Registration,
+}
+impl std::ops::Deref for OwnerStore {
+    type Target = vprouter_core::allocation::AllocationStore;
+    fn deref(&self) -> &Self::Target {
+        &self.store
+    }
+}
+
 /// Product start. Steps 5 and 6 are real: the allocation is committed (or
 /// re-derived) in the primary exit's records directory, the host quarantine
 /// is installed and read back by a confined child, and the journal is
@@ -358,12 +374,20 @@ impl ProductStart {
             .first()
             .ok_or(Unavailable(Seam::HostQuarantine).blocked())?;
         // The records directory is host provisioning; a missing or unsafe one
-        // is the quarantine producer's typed refusal, never created here.
-        vprouter_core::allocation::AllocationStore::open(
-            &primary.state_dir,
-            &self.derived.deployment_id,
-        )
-        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())
+        // is the quarantine producer's typed refusal, never created here. An
+        // inventory refusal (a second new descriptor) is refused the same way.
+        let (store, inventory) = super::super::inventory::Registration::store(|| {
+            vprouter_core::allocation::AllocationStore::open(
+                &primary.state_dir,
+                &self.derived.deployment_id,
+            )
+            .map_err(|_| Error::LaunchUnavailable)
+        })
+        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?;
+        Ok(OwnerStore {
+            store,
+            _inventory: inventory,
+        })
     }
     fn derive(&self, generation: u64) -> Result<AllocationRecord> {
         let mut record = self.derived.clone();
@@ -1009,11 +1033,7 @@ pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
 /// (lab-mounted) records directory, as step 7 sees it. The host quarantine is
 /// not installed and not marked read back.
 #[cfg(test)]
-pub(super) fn lab_committed_start() -> Result<(
-    ProductStart,
-    vprouter_core::allocation::AllocationStore,
-    AllocationRecord,
-)> {
+pub(super) fn lab_committed_start() -> Result<(ProductStart, OwnerStore, AllocationRecord)> {
     let mut start = lab_product_start()?;
     let record = start.allocation().map_err(|_| Error::AllocationMismatch)?;
     let store = start.store().map_err(|_| Error::LaunchUnavailable)?;
@@ -1043,6 +1063,44 @@ pub(super) fn lab_domains() -> Result<Domains> {
         deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
     };
     deployment(&argv, &bytes).map(|d| d.domains)
+}
+
+/// Test and lab only: every descriptor the product owner holds open from
+/// `run`'s step 3 to its exit, opened the way `run` opens them: the runtime
+/// directory, the bound control listener, the runit feed socket (its watcher
+/// end leaves with the watchdog fork and closes here, as in `fork_watchdog`)
+/// and a notify socket. Each one is owner-private in the descriptor
+/// inventory, so `inventory::verify()` (the 6b Docker inspect child, every
+/// spine native, `GuardInputs::seal`) sees exactly what a product owner
+/// would. The allocation store is not held across steps: steps 5 and 6b open
+/// it transiently (`ProductStart::store`) and close it before returning.
+#[cfg(test)]
+pub(super) struct OwnerDescriptors {
+    _dir: RuntimeDir,
+    _listener: Listener,
+    _feed: Feed,
+    _notify: super::super::supervision::SdNotify,
+}
+#[cfg(test)]
+pub(super) fn lab_owner_descriptors(root: &std::path::Path) -> Result<OwnerDescriptors> {
+    use super::super::supervision::{NotifyTarget, SdNotify};
+    let config = status::tests::config();
+    let digest = vprouter_core::status_document::deployment_digest(&config.deployment_id);
+    let dir = RuntimeDir::at(root, &digest)?;
+    let listener = Listener::bind(&dir)?;
+    let (feed, watcher) = Feed::pair()?;
+    drop(watcher);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let name = format!("vprouter-v2-test-owner-{}-{nanos:x}", std::process::id());
+    let notify = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes()))?;
+    Ok(OwnerDescriptors {
+        _dir: dir,
+        _listener: listener,
+        _feed: feed,
+        _notify: notify,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1505,6 +1563,56 @@ mod tests {
         }
         assert!(!leaves(ManagerKind::Systemd).contains(&Leaf::Watchdog));
         assert!(leaves(ManagerKind::Runit).contains(&Leaf::Watchdog));
+    }
+
+    /// Integrator ask 3: the product owner's whole descriptor set passes
+    /// `inventory::verify()`, an unregistered descriptor beside it still
+    /// fails, and dropping the set leaves no stale registration behind. A
+    /// fresh process: libtest's own threads and other tests' descriptors
+    /// would otherwise be open too.
+    #[test]
+    fn the_product_owner_descriptor_set_passes_inventory_verify() {
+        use super::super::super::inventory;
+        const CHILD: &str = "VPROUTER_OWNER_INVENTORY_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: this re-executed process runs only this test, and nothing
+        // in it owns a descriptor above stdio yet; the harness's inherited
+        // ones (a jobserver, say) are closed so the inventory starts empty.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
+        }
+        inventory::verify().unwrap();
+        let scratch = super::super::dir::tests::Scratch::new("owner-inventory");
+        let set = lab_owner_descriptors(&scratch.runtime()).unwrap();
+        inventory::verify().unwrap();
+        // The rejection of unknown descriptors is kept.
+        let stray = std::fs::File::open("/dev/null").unwrap();
+        assert!(matches!(inventory::verify(), Err(Error::DescriptorPolicy)));
+        drop(stray);
+        inventory::verify().unwrap();
+        // Each registration leaves with its descriptor.
+        drop(set);
+        inventory::verify().unwrap();
     }
 
     #[test]

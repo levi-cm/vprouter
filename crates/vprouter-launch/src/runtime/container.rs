@@ -681,7 +681,15 @@ pub mod lab {
             evidence: BTreeMap::new(),
             created: None,
         };
+        // 6b runs with the product owner's own descriptors open and
+        // inventoried, as `run` holds them: every confined Docker child
+        // checks `inventory::verify()` against them.
+        let scratch = super::super::dir::tests::Scratch::new("container-lab");
+        let held = super::super::manager::lab_owner_descriptors(&scratch.runtime())
+            .map_err(|e| format!("owner descriptors: {e:?}"))?;
         let result = scenarios(&digest, &record, &image_ref, &mut docker, &mut host);
+        drop(held);
+        drop(scratch);
         // Cleanup by ID, then prove nothing with this nonce is left.
         for id in docker.created.clone() {
             let _ = docker.inner.stop(&id);

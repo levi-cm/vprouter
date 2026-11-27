@@ -989,10 +989,38 @@ pub(super) struct ExternalOwner {
     /// Latest `guard_link::OwnerLink::report` (latest wins).
     reported: Option<super::guard_link::GuardProgress>,
     /// Owner → guard requests, taken by `Operation::Take`, oldest first.
-    requests: std::collections::VecDeque<super::guard_link::GuardRequest>,
+    requests: std::collections::VecDeque<QueuedRequest>,
 }
 /// Bound on queued owner → guard requests (enrollments + one stop).
 const MAX_GUARD_REQUESTS: usize = 4;
+/// One queued request. An enrollment key waits here across owner ticks, so
+/// it is registered owner-private while queued: a native the owner drives
+/// meanwhile (the activation journal service) must not see it as an unknown
+/// descriptor. It is never selected into any `GuardInputs`; the guard gets
+/// its own copy by `SCM_RIGHTS` at `Take`, and both close together here.
+struct QueuedRequest {
+    request: super::guard_link::GuardRequest,
+    _inventory: Option<super::inventory::Registration>,
+}
+impl QueuedRequest {
+    fn new(
+        request: super::guard_link::GuardRequest,
+    ) -> std::result::Result<Self, super::guard_link::GuardRequest> {
+        let registered = match &request {
+            super::guard_link::GuardRequest::Enroll { key, .. } => {
+                super::inventory::Registration::owned(&[key.as_fd()]).map(Some)
+            }
+            super::guard_link::GuardRequest::Stop => Ok(None),
+        };
+        match registered {
+            Ok(_inventory) => Ok(Self {
+                request,
+                _inventory,
+            }),
+            Err(_) => Err(request),
+        }
+    }
+}
 /// Consuming retirement never relinquishes its canonical service on Err/Drop.
 /// Beginning is borrowed: mismatched or busy inputs stay untouched in their slots.
 pub(super) struct Retirement {
@@ -2503,7 +2531,7 @@ impl ExternalOwner {
         if foreign || self.terminal.is_some() || self.requests.len() >= MAX_GUARD_REQUESTS {
             return Err(request);
         }
-        self.requests.push_back(request);
+        self.requests.push_back(QueuedRequest::new(request)?);
         Ok(())
     }
     /// One nonblocking service turn for a caller-driven loop (the owner
@@ -2544,7 +2572,7 @@ impl ExternalOwner {
             &self.allocation,
             &self.exit_id,
             progress,
-            self.requests.pop_front(),
+            self.requests.pop_front().map(|queued| queued.request),
         )
     }
     /// Setup errors terminalize in place. The caller retains this same owner,

@@ -796,6 +796,30 @@ impl Verified {
         }
         Ok(())
     }
+    /// Only a fork copy of the acknowledged launch receipt reaches this
+    /// accessor. The network transfer checks the fork origin and a fresh
+    /// readback before allowing consumption of the copied DOWN token.
+    pub(crate) fn inherited_move(&mut self, owner: u32) -> Result<&mut VerifiedWireguardMove> {
+        let native = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if native.creator != owner
+            || owner == std::process::id()
+            || !native.acknowledged
+            || native.failure.is_some()
+            || native.result.is_none()
+            || native.accepted_at.is_none_or(|at| {
+                !at.is_finite()
+                    || at >= native.request.deadline()
+                    || native.birth.as_ref().is_none_or(|birth| at < birth.born_at)
+            })
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        match native.complete.as_mut() {
+            Some(Complete::Move(Some(receipt))) => Ok(receipt),
+            _ => Err(Error::OwnershipMismatch),
+        }
+    }
+
     /// W4-C (P3): hand the verified move to `RetainedCustody`. Only an
     /// acknowledged, historically complete Move child yields it, exactly once;
     /// this record keeps every original registration and its history, and the

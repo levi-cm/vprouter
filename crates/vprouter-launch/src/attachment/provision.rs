@@ -297,6 +297,23 @@ pub(super) struct ProvisionedTransport {
     native: Option<Box<Native>>,
 }
 impl ProvisionedTransport {
+    pub(crate) fn inherited_wireguard_move(
+        &mut self,
+        creator: u32,
+    ) -> Result<&mut vprouter_network::VerifiedWireguardMove> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if n.creator != creator
+            || n.failure.is_some()
+            || !(matches!(n.step, Step::Complete) && n.previous.len() == 5)
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        n.previous
+            .last_mut()
+            .ok_or(Error::Interrupted)?
+            .inherited_move(creator)
+    }
+
     pub(super) fn assembly_operations(&self) -> Result<&[Verified]> {
         let n = self.native.as_ref().ok_or(Error::Interrupted)?;
         if n.creator != std::process::id()

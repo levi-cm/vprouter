@@ -209,6 +209,34 @@ pub(super) struct HostLinkedAssembly {
     native: Option<Box<Owner>>,
 }
 impl HostLinkedAssembly {
+    pub(super) fn inherited_moves(
+        &mut self,
+        creator: u32,
+    ) -> Result<super::super::operational::InheritedMoves<'_>> {
+        let n = self.native.as_mut().ok_or(Error::Interrupted)?;
+        if n.creator != creator
+            || n.failure.is_some()
+            || !matches!(n.step, Step::Complete)
+            || n.previous.len() != 4
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        let veth = n
+            .previous
+            .last_mut()
+            .ok_or(Error::Interrupted)?
+            .inherited_move(creator)?;
+        let observed = n.input.native.as_mut().ok_or(Error::Interrupted)?;
+        if observed.creator != creator
+            || observed.failure.is_some()
+            || observed.generation.is_none()
+        {
+            return Err(Error::OwnershipMismatch);
+        }
+        let wireguard = observed.input.inherited_wireguard_move(creator)?;
+        Ok(super::super::operational::InheritedMoves { veth, wireguard })
+    }
+
     pub(super) fn bootstrap_previous(
         &mut self,
         scope: super::super::quarantine::Scope,

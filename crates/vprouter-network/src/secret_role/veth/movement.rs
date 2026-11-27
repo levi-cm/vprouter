@@ -1,10 +1,11 @@
 //! One fixed original TRANSPORT pair endpoint -> declared HOST DOWN move. The parent owns
 //! no release endpoint; only launch's exact durable movement Birth releases it.
+use super::super::movement::{check_guard_history, verify_guard_link};
 use super::{VerifiedSocketPreparation, VerifiedVethCreation, end_instant, mapped};
 use crate::{
     DownLink, Error, HostAdditionPlan, HostObservation, HostRead, Link, NativeNetwork, Result,
 };
-use std::{cell::RefCell, os::fd::BorrowedFd};
+use std::{cell::RefCell, os::fd::BorrowedFd, time::Instant};
 use vprouter_native_role::{
     Birth, ConfinedVeth, PreparedVeth, ReapWitness, VethChild, VethCompleted, VethDescriptors,
     VethFork, VethMoveTarget, WireguardChildGate,
@@ -520,6 +521,45 @@ impl PendingVethHostMove {
     }
 }
 impl VerifiedVethHostMove {
+    /// Consume the fork child's copy of the acknowledged veth move, after
+    /// reading back both DOWN ends in the journal-bound namespaces.
+    pub fn take_guard_links(
+        &mut self,
+        host: &mut NativeNetwork,
+        transport: &mut NativeNetwork,
+        expected: [((u64, u64), u32); 2],
+        end: Instant,
+    ) -> Result<(DownLink, DownLink)> {
+        let n = self.inner.as_mut().ok_or(Error::Interrupted)?;
+        check_guard_history(n.creator, n.failed, n.accepted_at, n.end, end)?;
+        if !n.validated
+            || !n.preparation_bound
+            || n.completed.is_none()
+            || n.final_observed.is_none()
+            || n.accepted_sequences.is_none()
+            || host.plan != n.target.plan
+            || transport.plan != n.target.plan
+        {
+            return Err(Error::Foreign);
+        }
+        let moved = n.moved.as_ref().ok_or(Error::Interrupted)?;
+        let peer = n.peer.as_ref().ok_or(Error::Interrupted)?;
+        let report = n.report.as_ref().ok_or(Error::Interrupted)?;
+        if report.link != moved.link
+            || report.peer != peer.link
+            || moved.link.peer_index != Some(peer.index())
+            || peer.link.peer_index != Some(moved.index())
+        {
+            return Err(Error::Drifted);
+        }
+        verify_guard_link(host, moved, expected[0], end)?;
+        verify_guard_link(transport, peer, expected[1], end)?;
+        Ok((
+            n.moved.take().ok_or(Error::Interrupted)?,
+            n.peer.take().ok_or(Error::Interrupted)?,
+        ))
+    }
+
     /// Read-only (HOST, TRANSPORT) receipts: the moved DOWN host end and its
     /// DOWN transport peer, each bound to its verified namespace. Borrowed, so
     /// custody stays here (WP-K).

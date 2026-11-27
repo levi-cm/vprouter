@@ -63,6 +63,10 @@ pub(crate) enum Seam {
     GuardExecutors,
     /// Step 6b refusal: image pin, create/start, or the post-start inspect/stage failed.
     Lifecycle,
+    /// The absolute readiness deadline (`manager::Deadline`, review finding
+    /// 4): the next start step's success-path worst case plus every later
+    /// one's no longer fits before it, or READY would be sent after it.
+    ReadinessDeadline,
     /// Activation pending: attested and READY sent (step 8), the guard
     /// (D11) has not reported its activation yet. Its progress replaces it.
     Activation,

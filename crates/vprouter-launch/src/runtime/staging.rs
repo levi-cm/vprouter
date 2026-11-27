@@ -252,7 +252,17 @@ pub(crate) fn write(
 /// The staged spec for `exit`, re-bound to the current record. Used by
 /// `GuardOwner::launch_spec`.
 pub(crate) fn load(digest: &str, exit: &str) -> Result<LaunchSpec> {
-    let spec = LaunchSpec::load(&spec_path(digest, exit)?)?;
+    let path = spec_path(digest, exit)?;
+    // Nothing staged yet is the owner-custody seam (`LaunchUnavailable`, the
+    // guard's `Blocked{Container, guard_unavailable}`), not a hostile input.
+    // Every other read or parse refusal stays fail-closed.
+    if matches!(
+        std::fs::symlink_metadata(&path),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Err(Error::LaunchUnavailable);
+    }
+    let spec = LaunchSpec::load(&path)?;
     if spec.exit.exit_id != exit {
         return Err(Error::AllocationMismatch);
     }
@@ -274,6 +284,19 @@ mod tests {
             .spec(&"a".repeat(64), "2026-11-18T09:15:00.000000001Z", 4242)
             .unwrap();
         (record, spec, producer.evidence().unwrap())
+    }
+
+    #[test]
+    fn nothing_staged_is_the_owner_custody_seam() {
+        // No owner-staged spec exists for this digest on any test host.
+        assert_eq!(
+            load(&"e".repeat(64), "exit-a").err(),
+            Some(Error::LaunchUnavailable)
+        );
+        assert_eq!(
+            load(&"e".repeat(64), "../x").err(),
+            Some(Error::UnsafeInput)
+        );
     }
 
     #[test]

@@ -102,7 +102,7 @@ pub fn run() -> Result<(), String> {
     )?;
     pristine("guard")?;
     readiness_bound_after_lab_admission()?;
-    stub_guard_reports_blocked_then_dies()?;
+    product_guard_parks_blocked_then_stops()?;
     enrollment_descriptor_crosses_unread()?;
     term_stops_the_guard_first_and_retains_quarantine()?;
     guard_kill_is_the_guard_death_path()?;
@@ -157,6 +157,7 @@ struct LabSlot {
     progress: Option<GuardProgress>,
     ended: Option<Ended>,
     takes: usize,
+    beats: usize,
 }
 impl LabSlot {
     fn new((child, server): (child::Child, OwnedFd)) -> Self {
@@ -167,6 +168,7 @@ impl LabSlot {
             progress: None,
             ended: None,
             takes: 0,
+            beats: 0,
         }
     }
 }
@@ -175,6 +177,7 @@ impl Slot for LabSlot {
         // Drain every pending guard message before looking at its exit.
         while let Ok(Some(turn)) = lab_serve(&self.server, &mut self.queue) {
             match turn {
+                LabTurn::Beat => self.beats += 1,
                 LabTurn::Report(progress) => self.progress = Some(progress),
                 LabTurn::Take => self.takes += 1,
             }
@@ -263,48 +266,68 @@ fn readiness_bound_after_lab_admission() -> Result<(), String> {
     Ok(())
 }
 
-/// WP-M's current guard body over the real wire: it reports
-/// `Blocked{Container, guard_unavailable}` and returns `LaunchUnavailable`.
-fn stub_guard_reports_blocked_then_dies() -> Result<(), String> {
+/// WP-M's product guard body over the real wire. There is no protected
+/// configuration in the lab, so it heartbeats, reports `Running{Container}`,
+/// parks at `Blocked{Container, guard_unavailable}` (supervised BLOCKED), and
+/// on `Stop` reports `Running{Stopping}` and returns `Ok(())`.
+fn product_guard_parks_blocked_then_stops() -> Result<(), String> {
     let mut slot = LabSlot::new(fork_guard(
         |owner| match super::super::guard_lifecycle::run(
             owner,
             owner,
             super::super::guard_lifecycle::GuardStart::new(LAB_DIGEST),
         ) {
-            Err(super::super::Error::LaunchUnavailable) => 3,
-            _ => 4,
+            Ok(()) => 0,
+            Err(_) => 4,
         },
     )?);
-    until("stub report", Duration::from_secs(5), || {
+    let blocked = GuardProgress::Blocked {
+        step: GuardStep::Container,
+        reason: StatusReason::GuardUnavailable,
+    };
+    until("product report", Duration::from_secs(5), || {
         slot.service();
-        slot.progress.is_some()
+        slot.progress == Some(blocked) || slot.ended.is_some()
     })?;
-    let progress = slot.progress.ok_or("no report")?;
     require(
-        progress
-            == GuardProgress::Blocked {
-                step: GuardStep::Container,
-                reason: StatusReason::GuardUnavailable,
-            },
-        "stub progress",
+        slot.progress == Some(blocked),
+        "product guard parks blocked",
     )?;
-    let attested = super::status::guard_condition(progress, true);
+    require(slot.beats >= 1, "guard heartbeats before its first report")?;
+    let attested = super::status::guard_condition(blocked, true);
     require(
         attested == Condition::Supervised(Some(Blocked::Guard(StatusReason::GuardUnavailable))),
-        "attested stub maps to supervised BLOCKED",
+        "attested park maps to supervised BLOCKED",
     )?;
     let doc = document(attested)?;
     require(
         doc.supervised && doc.phase == Phase::Blocked,
         "supervised BLOCKED document",
     )?;
-    until("stub exit", Duration::from_secs(5), || {
+    // Parked, not dead: it keeps servicing the link until asked to stop.
+    std::thread::sleep(Duration::from_millis(300));
+    require(
+        slot.service().is_none() && slot.takes >= 1,
+        "parked guard stays alive and polls for requests",
+    )?;
+    require(
+        super::guard::stop(Some(&mut slot), super::guard::STOP_WAIT)
+            == super::stop::StepStatus::Verified,
+        "guard stop verified",
+    )?;
+    until("product stop", Duration::from_secs(10), || {
         slot.service().is_some()
     })?;
     require(
-        slot.ended == Some(Ended::Exited(3)),
-        "stub returned LaunchUnavailable",
+        slot.progress
+            == Some(GuardProgress::Running {
+                step: GuardStep::Stopping,
+            }),
+        "guard acknowledged Stop",
+    )?;
+    require(
+        slot.ended == Some(Ended::Exited(0)),
+        "guard stop half returned Ok",
     )?;
     let dead = super::status::guard_condition(
         GuardProgress::Failed {
@@ -316,7 +339,7 @@ fn stub_guard_reports_blocked_then_dies() -> Result<(), String> {
         document(dead)?.phase == Phase::Failed,
         "guard death is FAILED",
     )?;
-    println!("owner_runtime_lab: stub_guard_reports_blocked_then_dies ok");
+    println!("owner_runtime_lab: product_guard_parks_blocked_then_stops ok");
     Ok(())
 }
 

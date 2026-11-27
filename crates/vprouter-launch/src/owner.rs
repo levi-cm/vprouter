@@ -454,6 +454,9 @@ impl GuardOwner {
 /// does for `Report`/`Take`), over a raw socketpair end.
 #[cfg(test)]
 pub(super) enum LabTurn {
+    /// A guard heartbeat (`Operation::Progress`), acknowledged like the
+    /// product owner does.
+    Beat,
     Report(super::guard_link::GuardProgress),
     Take,
 }
@@ -465,19 +468,26 @@ pub(super) fn lab_serve(
     let Some(request) = receive::<Request>(server)? else {
         return Ok(None);
     };
-    match request.operation {
-        Operation::Report(progress) => {
-            send(
-                server,
-                &Reply {
-                    allocation: request.allocation,
-                    exit_id: request.exit_id,
-                    progress: request.progress,
-                    executor: None,
-                    inspection: None,
-                    request: None,
-                },
-            )?;
+    let acknowledge = |request: Request| {
+        send(
+            server,
+            &Reply {
+                allocation: request.allocation,
+                exit_id: request.exit_id,
+                progress: request.progress,
+                executor: None,
+                inspection: None,
+                request: None,
+            },
+        )
+    };
+    match &request.operation {
+        Operation::Progress => {
+            acknowledge(request)?;
+            Ok(Some(LabTurn::Beat))
+        }
+        &Operation::Report(progress) => {
+            acknowledge(request)?;
             Ok(Some(LabTurn::Report(progress)))
         }
         Operation::Take => {

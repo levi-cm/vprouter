@@ -793,17 +793,20 @@ impl PendingOwner {
     }
     /// Product step 7 (P55 §3.3): fork the product guard. Its body is WP-M's
     /// `guard_lifecycle::run`, linked back to this owner over the gate
-    /// channel (`GuardOwner: OwnerLink`). Not reachable from the product
-    /// runtime yet: a `PlannedAttempt` and an owned `JournalServer` both need
-    /// the `LaunchSpec` of a running container (`Seam::GuardExecutors`).
+    /// channel (`GuardOwner: OwnerLink`). Its inherited set is exactly
+    /// `inventory::ProductGuardInputs` (no `GuardTransport`, no attachment).
+    /// Not reachable from the product runtime yet: the durable journal plans
+    /// an attempt only for a member in `Phase::Bootstrap`, which needs the
+    /// attachment the guard builds later (`Seam::GuardExecutors`).
     pub(super) fn fork_product(
         domains: super::supervision::Domains,
         owner: &super::supervision::OwnerDomain,
         plan: super::owned::PlannedAttempt,
-        inputs: super::inventory::GuardInputs,
+        inputs: super::inventory::ProductGuardInputs,
         journal: &mut super::owned::JournalServer,
         digest: [u8; 32],
     ) -> Result<Self> {
+        let inputs = super::inventory::GuardInputs::product(&domains, owner, inputs)?;
         Self::fork(domains, owner, plan, inputs, journal, |owner| {
             super::guard_lifecycle::run(
                 owner,

@@ -499,6 +499,60 @@ impl GuardInputs {
         })
     }
 }
+/// Product step 7's guard inputs (`PendingOwner::fork_product`): the exact
+/// inherited set a product guard needs while it runs Container and Staging.
+/// It needs no `GuardTransport` and no attachment; the guard's Bootstrap
+/// builds the attachment itself later (D8).
+///
+/// The exact inherited descriptor set, and why each one crosses:
+/// - the gate channel, `GuardAuthority::Gate`. `kernel::fork_owned_guard`
+///   adds it at fork time, never this producer. It is the guard's only link
+///   back to this owner (`GuardOwner: OwnerLink`).
+/// - nothing else. The attempt's allocation lease stays inside
+///   `PlannedAttempt`, which hands it to placement, never to the guard. The
+///   guard opens the staged pair (`GuardOwner::launch_spec` →
+///   `staging::load`), the public configuration and its state directories
+///   by path, as root, so no owner descriptor needs to cross. No
+///   `SelectedMember` (there is no attachment yet) and no `DeploymentHold`.
+///
+/// The `AttemptBinding` is owner-minted intent, not a descriptor.
+///
+/// To extend this by one input (for example a W4-C D8 request): add one
+/// typed field holding the registered owner, and `include` it with its
+/// authority in [`GuardInputs::product`]. That function destructures this
+/// struct, so the compiler requires the new field to be handled there. Then
+/// widen [`GuardInputs::require_product`] by exactly that one authority.
+pub(super) struct ProductGuardInputs {
+    pub(super) attempt: super::owned::AttemptBinding,
+}
+impl GuardInputs {
+    /// The product producer: the owner's verified domain, the planned
+    /// attempt's binding, and the exact set described on
+    /// [`ProductGuardInputs`].
+    pub(super) fn product(
+        domains: &super::supervision::Domains,
+        owner: &super::supervision::OwnerDomain,
+        inputs: ProductGuardInputs,
+    ) -> Result<Self> {
+        let ProductGuardInputs { attempt } = inputs;
+        let mut selected = Self::for_owner(domains, owner)?;
+        selected.bind_attempt(attempt)?;
+        selected.require_product()?;
+        Ok(selected)
+    }
+    /// Refuses anything beyond the product set: any selected descriptor,
+    /// whatever its authority, and any retained producer. The fork adds the
+    /// gate after this check.
+    pub(super) fn require_product(&self) -> Result<()> {
+        if self.creator != std::process::id() {
+            return Err(Error::OwnershipMismatch);
+        }
+        if !self.selected.is_empty() || self.producer.is_some() {
+            return Err(Error::DescriptorPolicy);
+        }
+        Ok(())
+    }
+}
 pub(super) struct GuardBoundary {
     creator: u32,
     selected: BTreeMap<i32, (Slot, GuardAuthority)>,
@@ -829,6 +883,31 @@ mod tests {
         assert!(!numbers.contains(&scan_number));
         drop(real);
         assert_eq!(observed(real_number).err(), Some(Error::DescriptorPolicy));
+    }
+    #[test]
+    fn product_guard_inputs_are_exactly_the_empty_set() {
+        // Nothing selected and no producer: the product set (the fork adds
+        // only the gate afterwards).
+        GuardInputs::empty().require_product().unwrap();
+        // Any extra descriptor is refused, whatever authority it claims.
+        for authority in [
+            GuardAuthority::SelectedMember,
+            GuardAuthority::DeploymentHold,
+            GuardAuthority::Gate,
+        ] {
+            let extra = fs::open(
+                "/dev/null",
+                fs::OFlags::RDONLY | fs::OFlags::CLOEXEC,
+                fs::Mode::empty(),
+            )
+            .unwrap();
+            let registration = Registration::owned(&[extra.as_fd()]).unwrap();
+            let mut inputs = GuardInputs::empty();
+            inputs.include(&registration, authority).unwrap();
+            assert_eq!(inputs.require_product(), Err(Error::DescriptorPolicy));
+            drop(inputs);
+            drop(registration);
+        }
     }
     #[test]
     fn unregistered_directory_and_namespace_are_not_owned() {

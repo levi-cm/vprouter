@@ -1175,7 +1175,7 @@ fn stop_sequence(
 
 /// The engine's stop grace for the owner's fallback: the guard's own value,
 /// so a fallback stop is never gentler or harsher than the guard's.
-const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
+pub(super) const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
 
 /// Stop step 8 when the guard could not: the owner stops the staged
 /// container itself, bounded by the verb's own budget. Without a staged spec
@@ -1203,7 +1203,7 @@ fn owner_container_stop(digest: &str, exit: &str) -> stop::StepStatus {
 }
 /// Transport slack on top of the stop verb's budget, so the reply never
 /// races the deadline `docker_lifecycle::run` checks.
-const STOP_SLACK: Duration = Duration::from_secs(1);
+pub(super) const STOP_SLACK: Duration = Duration::from_secs(1);
 
 /// Lab only: the product start for the synthetic test configuration.
 #[cfg(test)]

@@ -644,26 +644,27 @@ mod tests {
         fn executors(&mut self) -> std::result::Result<(), super::super::status::Blocked> {
             self.executors.map_or(Ok(()), Err)
         }
-        fn attest_and_notify(&mut self) -> bool {
-            false
-        }
-        fn lifecycle(&mut self) -> super::super::lifecycle::Outcome {
-            unreachable!("never attested")
+        fn attest_and_notify(
+            &mut self,
+            _deadline: &super::super::manager::Deadline,
+        ) -> std::result::Result<(), super::super::manager::NotReady> {
+            Err(super::super::manager::NotReady::Unproven)
         }
     }
 
     #[test]
     fn a_6b_container_then_a_refused_step_7_is_stopped_at_once() {
         use super::super::admission::Verdict;
-        use super::super::manager::{Settled, advance};
+        use super::super::manager::{Deadline, Settled, advance};
         use super::super::{Seam, Unavailable};
+        let deadline = Deadline::with_clock(Duration::ZERO, || Duration::ZERO);
         for refusal in [Some(Unavailable(Seam::GuardExecutors).blocked()), None] {
             // Step 7 refuses, or step 8 does: both settle Blocked after 6b.
             let mut start = SixB {
                 executors: refusal,
                 ..SixB::default()
             };
-            let settled = advance(Verdict::Admitted, &mut start);
+            let settled = advance(Verdict::Admitted, &mut start, deadline);
             assert!(matches!(settled, Settled::Blocked(_)), "{settled:?}");
             assert!(start.custody.held(), "6b took custody");
             let mut calls = 0;
@@ -707,7 +708,7 @@ mod tests {
     #[test]
     fn readiness_expiry_and_term_stop_the_container_in_custody() {
         use super::super::admission::Verdict;
-        use super::super::manager::{READINESS_BOUND, Readiness, Settled, advance};
+        use super::super::manager::{Deadline, READINESS_BOUND, Readiness, Settled, advance};
         // Admitted, 6b ran, never supervised (step 7 refused), and the
         // retry still holds custody (the earlier stop failed).
         let mut start = SixB {
@@ -715,7 +716,8 @@ mod tests {
             ..SixB::default()
         };
         let t0 = std::time::Instant::now();
-        let settled = advance(Verdict::Admitted, &mut start);
+        let deadline = Deadline::with_clock(Duration::ZERO, || Duration::ZERO);
+        let settled = advance(Verdict::Admitted, &mut start, deadline);
         let mut readiness = Readiness::default();
         readiness.settled(Verdict::Admitted, settled, t0);
         let mut failing = || StepStatus::Failed;

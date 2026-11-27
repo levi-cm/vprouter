@@ -45,8 +45,10 @@ use super::status::{self, Blocked, Clock, Condition, Identity};
 use super::stop;
 use super::watchdog::{Cadence, Feed, Guard, Timing};
 use super::{Seam, Unavailable};
+use super::{quarantine, replay, staging};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
+use vprouter_core::allocation::AllocationRecord;
 use vprouter_core::status_document::{ExitStatus, ManagerName, StatusDocument, StatusReason};
 
 /// Operator public configuration (schema 2). Profiles are never opened.
@@ -83,14 +85,19 @@ impl Readiness {
 // ---------------------------------------------------------------------------
 // Pure start order (steps 5-9).
 
-/// What a start step reports.
+/// What a start step reports. A refusal is the typed `Blocked` reason the
+/// owner publishes: a seam that has no product producer, an ambiguous
+/// resource, or an image pin mismatch.
 pub(crate) trait Start {
     /// Step 5. Only called after admission said `Admitted`.
-    fn quarantine(&mut self) -> std::result::Result<(), Unavailable>;
+    fn quarantine(&mut self) -> std::result::Result<(), Blocked>;
     /// Step 6: replay + gather reconciliation inputs.
-    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable>;
-    /// Step 7.
-    fn executors(&mut self) -> std::result::Result<(), Unavailable>;
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked>;
+    /// Step 6b (D1): owner-side container create-or-start and staging, for a
+    /// reconcile outcome that proceeds.
+    fn container(&mut self, outcome: Outcome) -> std::result::Result<(), Blocked>;
+    /// Step 7: journal + attempt from the staged spec, guard, executors.
+    fn executors(&mut self) -> std::result::Result<(), Blocked>;
     /// Step 8: attest and send `READY=1` / the supervised stamp. `false` if
     /// attestation failed (nothing was sent).
     fn attest_and_notify(&mut self) -> bool;
@@ -128,20 +135,24 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
         Verdict::Refused(refusal) => return Settled::Blocked(Blocked::Host(refusal)),
         Verdict::Unknown => return Settled::Blocked(Blocked::AdmissionUnknown),
     }
-    if let Err(u) = start.quarantine() {
-        return Settled::Blocked(u.blocked());
+    if let Err(b) = start.quarantine() {
+        return Settled::Blocked(b);
     }
     let inputs = match start.replay() {
         Ok(inputs) => inputs,
-        Err(u) => return Settled::Blocked(u.blocked()),
+        Err(b) => return Settled::Blocked(b),
     };
-    match reconcile::reconcile(inputs) {
+    let outcome = reconcile::reconcile(inputs);
+    match outcome {
         Outcome::Blocked => return Settled::Blocked(Blocked::Ambiguous),
         Outcome::WaitOldScopes { .. } => return Settled::Waiting,
         Outcome::Fresh | Outcome::TerminalByReboot | Outcome::RestartContainer => {}
     }
-    if let Err(u) = start.executors() {
-        return Settled::Blocked(u.blocked());
+    if let Err(b) = start.container(outcome) {
+        return Settled::Blocked(b);
+    }
+    if let Err(b) = start.executors() {
+        return Settled::Blocked(b);
     }
     if !start.attest_and_notify() {
         return Settled::Blocked(Blocked::Seam(Seam::GuardExecutors));
@@ -155,17 +166,81 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     }
 }
 
-/// Product start: nothing after admission has a product producer yet.
-struct ProductStart;
+/// Product start. Steps 5 and 6 are real: the allocation is committed (or
+/// re-derived) in the primary exit's records directory, the host quarantine
+/// is installed and read back by a confined child, and the journal is
+/// replayed into reconcile. Step 6b stops typed before any Docker write: the
+/// owner has no confined image-identity or container pid/start-time reader
+/// yet (both Docker replies taint the reading process), so it cannot mint a
+/// launch spec for a container it would create, and a container without a
+/// spec would be an unsupervised one.
+pub(crate) struct ProductStart {
+    digest: String,
+    /// The public-configuration allocation at generation 1; the committed
+    /// generation is decided by the store.
+    derived: AllocationRecord,
+    scope_parent: String,
+    record: Option<AllocationRecord>,
+}
+impl ProductStart {
+    fn new(digest: &str, derived: AllocationRecord, domains: &Domains) -> Self {
+        Self {
+            digest: digest.to_owned(),
+            derived,
+            scope_parent: domains.scope_parent(),
+            record: None,
+        }
+    }
+    fn allocation(&self) -> std::result::Result<AllocationRecord, Blocked> {
+        let primary = self
+            .derived
+            .exits
+            .first()
+            .ok_or(Unavailable(Seam::HostQuarantine).blocked())?;
+        // The records directory is host provisioning; a missing or unsafe one
+        // is the quarantine producer's typed refusal, never created here.
+        let store = vprouter_core::allocation::AllocationStore::open(
+            &primary.state_dir,
+            &self.derived.deployment_id,
+        )
+        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?;
+        let derived = &self.derived;
+        staging::commit_allocation(&store, |generation| {
+            let mut record = derived.clone();
+            record.generation = generation;
+            record
+                .validate(&derived.deployment_id, &[])
+                .map_err(|_| Error::AllocationMismatch)?;
+            Ok(record)
+        })
+        .map_err(|e| match e {
+            Error::AllocationMismatch => Blocked::Ambiguous,
+            _ => Unavailable(Seam::HostQuarantine).blocked(),
+        })
+    }
+}
 impl Start for ProductStart {
-    fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
-        Err(Unavailable(Seam::HostQuarantine))
+    fn quarantine(&mut self) -> std::result::Result<(), Blocked> {
+        let record = self.allocation()?;
+        quarantine::run(quarantine::Mode::Install, &record)
+            .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?
+            .require()?;
+        self.record = Some(record);
+        Ok(())
     }
-    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
-        Err(Unavailable(Seam::JournalReplay))
+    fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked> {
+        let record = self
+            .record
+            .as_ref()
+            .ok_or(Unavailable(Seam::JournalReplay).blocked())?;
+        let container = staging::container(&self.digest, record);
+        replay::replay(record, &self.scope_parent, container)
     }
-    fn executors(&mut self) -> std::result::Result<(), Unavailable> {
-        Err(Unavailable(Seam::GuardExecutors))
+    fn container(&mut self, _outcome: Outcome) -> std::result::Result<(), Blocked> {
+        Err(Unavailable(Seam::Lifecycle).blocked())
+    }
+    fn executors(&mut self) -> std::result::Result<(), Blocked> {
+        Err(Unavailable(Seam::GuardExecutors).blocked())
     }
     fn attest_and_notify(&mut self) -> bool {
         false
@@ -184,6 +259,7 @@ struct Deployment {
     rows: Vec<ExitStatus>,
     enabled: Vec<(String, bool)>,
     domains: Domains,
+    allocation: AllocationRecord,
 }
 
 fn load(argv: &Argv) -> Result<Deployment> {
@@ -204,8 +280,9 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
     if vprouter_core::status_document::deployment_digest(&config.deployment_id) != argv.deployment {
         return Err(Error::OwnershipMismatch);
     }
-    // Generation 0 is invalid by construction; the owner only needs the
-    // deterministic per-exit names, which do not depend on the generation.
+    // Generation 0 is invalid by construction. The per-exit names do not
+    // depend on the generation; the committed one is read from the store at
+    // start step 5 (`ProductStart::allocation`).
     let allocation = vprouter_core::allocation::AllocationRecord::from_structure(&structured, 1)
         .map_err(|_| Error::InvalidSpec)?;
     let first = config.exits.first().ok_or(Error::InvalidSpec)?;
@@ -228,6 +305,7 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
             .map(|e| (e.id.clone(), e.enabled))
             .collect(),
         domains,
+        allocation,
     })
 }
 
@@ -345,6 +423,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
         return fail("install", e);
     }
     let domains = deployment.domains.clone().with_manager(manager.clone());
+    let mut start = ProductStart::new(&argv.deployment, deployment.allocation.clone(), &domains);
     if let Err(e) = manager.probe_removal(&domains) {
         return fail("probe_removal", e);
     }
@@ -487,7 +566,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
         }
         if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
             probe = None;
-            let settled = advance(verdict, &mut ProductStart);
+            let settled = advance(verdict, &mut start);
             readiness.settled(verdict, settled, now);
             lifecycle_started |= matches!(settled, Settled::Supervised(_));
             owner.attested |= matches!(settled, Settled::Supervised(_));
@@ -573,10 +652,30 @@ fn stop_sequence(owner: &mut Owner, notify: &mut Notify, lifecycle_started: bool
     report.exit_code()
 }
 
+/// Lab only: the product start for the synthetic test configuration.
+#[cfg(test)]
+pub(super) fn lab_product_start() -> Result<ProductStart> {
+    let config = status::tests::config();
+    let bytes = serde_json::to_vec(&config).map_err(|_| Error::InvalidSpec)?;
+    let argv = Argv {
+        command: super::argv::Command::Run,
+        manager: ManagerKind::Runit,
+        deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
+    };
+    let d = deployment(&argv, &bytes)?;
+    Ok(ProductStart::new(
+        &argv.deployment,
+        d.allocation,
+        &d.domains,
+    ))
+}
 /// Lab only: steps 5-9 of the product start after a lab verdict.
 #[cfg(test)]
 pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
-    advance(verdict, &mut ProductStart)
+    match lab_product_start() {
+        Ok(mut start) => advance(verdict, &mut start),
+        Err(_) => Settled::Failed,
+    }
 }
 /// Lab only: the product `Domains` for the synthetic test configuration.
 #[cfg(test)]
@@ -716,9 +815,10 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Vec<&'static str>,
-        quarantine: Option<Unavailable>,
+        quarantine: Option<Blocked>,
         inputs: Option<Inputs>,
-        executors: Option<Unavailable>,
+        container: Option<Blocked>,
+        executors: Option<Blocked>,
         attest: bool,
         lifecycle: Option<lifecycle::Outcome>,
     }
@@ -730,15 +830,19 @@ mod tests {
         deadline_passed: false,
     };
     impl Start for Fake {
-        fn quarantine(&mut self) -> std::result::Result<(), Unavailable> {
+        fn quarantine(&mut self) -> std::result::Result<(), Blocked> {
             self.calls.push("quarantine");
             self.quarantine.map_or(Ok(()), Err)
         }
-        fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Unavailable> {
+        fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked> {
             self.calls.push("replay");
-            self.inputs.ok_or(Unavailable(Seam::JournalReplay))
+            self.inputs.ok_or(Blocked::Seam(Seam::JournalReplay))
         }
-        fn executors(&mut self) -> std::result::Result<(), Unavailable> {
+        fn container(&mut self, _outcome: Outcome) -> std::result::Result<(), Blocked> {
+            self.calls.push("container");
+            self.container.map_or(Ok(()), Err)
+        }
+        fn executors(&mut self) -> std::result::Result<(), Blocked> {
             self.calls.push("executors");
             self.executors.map_or(Ok(()), Err)
         }
@@ -790,7 +894,9 @@ mod tests {
     #[test]
     fn readiness_is_only_sent_after_quarantine_and_attest() {
         // Product today: quarantine unavailable -> BLOCKED, never attested.
-        let settled = advance(Verdict::Admitted, &mut ProductStart);
+        // Product without a provisioned records directory: the allocation
+        // cannot be committed, so the quarantine producer refuses typed.
+        let settled = advance(Verdict::Admitted, &mut lab_product_start().unwrap());
         assert_eq!(
             settled,
             Settled::Blocked(Blocked::Seam(Seam::HostQuarantine))
@@ -802,7 +908,7 @@ mod tests {
         for (fake, expect, calls) in [
             (
                 Fake {
-                    quarantine: Some(Unavailable(Seam::HostQuarantine)),
+                    quarantine: Some(Blocked::Seam(Seam::HostQuarantine)),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::HostQuarantine)),
@@ -818,11 +924,35 @@ mod tests {
             ),
             (
                 Fake {
-                    executors: Some(Unavailable(Seam::GuardExecutors)),
+                    quarantine: Some(Blocked::Ambiguous),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Ambiguous),
+                &["quarantine"][..],
+            ),
+            (
+                Fake {
+                    container: Some(Blocked::Seam(Seam::Lifecycle)),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::Seam(Seam::Lifecycle)),
+                &["quarantine", "replay", "container"][..],
+            ),
+            (
+                Fake {
+                    container: Some(Blocked::ImagePin),
+                    ..happy()
+                },
+                Settled::Blocked(Blocked::ImagePin),
+                &["quarantine", "replay", "container"][..],
+            ),
+            (
+                Fake {
+                    executors: Some(Blocked::Seam(Seam::GuardExecutors)),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
-                &["quarantine", "replay", "executors"][..],
+                &["quarantine", "replay", "container", "executors"][..],
             ),
             (
                 Fake {
@@ -830,12 +960,19 @@ mod tests {
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
-                &["quarantine", "replay", "executors", "attest"][..],
+                &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
             (
                 happy(),
                 Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
             (
                 Fake {
@@ -843,7 +980,14 @@ mod tests {
                     ..happy()
                 },
                 Settled::Supervised(None),
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
             (
                 Fake {
@@ -853,7 +997,14 @@ mod tests {
                     ..happy()
                 },
                 Settled::Failed,
-                &["quarantine", "replay", "executors", "attest", "lifecycle"][..],
+                &[
+                    "quarantine",
+                    "replay",
+                    "container",
+                    "executors",
+                    "attest",
+                    "lifecycle",
+                ][..],
             ),
         ] {
             let mut fake = fake;

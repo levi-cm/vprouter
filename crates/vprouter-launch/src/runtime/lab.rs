@@ -107,10 +107,12 @@ pub fn run() -> Result<(), String> {
     term_stops_the_guard_first_and_retains_quarantine()?;
     guard_kill_is_the_guard_death_path()?;
     guard_exit_zero_is_an_immediate_new_lifecycle()?;
+    // W4-B: the staged pair (D6) in a private mount namespace.
+    let staged = staged_pair_scenarios()?;
     // Last: it moves this lab process into a fresh network namespace.
     host_quarantine_in_a_disposable_netns()?;
     pristine("exit")?;
-    println!("owner_runtime_lab: 19 scenarios ok");
+    println!("owner_runtime_lab: {} scenarios ok", 19 + staged);
     Ok(())
 }
 
@@ -143,6 +145,30 @@ fn fork_guard(body: impl FnOnce(&GuardOwner) -> i32) -> Result<(child::Child, Ow
     let domains = super::manager::lab_domains().map_err(|e| format!("domains: {e:?}"))?;
     let (guard_end, owner_end) = pair()?;
     let child = child::fork(Confine::DeathBound, move || {
+        // The product guard holds only its gate channel. Close every other
+        // inherited descriptor (this owner end, other lab slots' ends) so the
+        // guard's inventory check sees what a product guard would.
+        use std::os::fd::AsRawFd;
+        let keep = guard_end.as_raw_fd() as libc::c_uint;
+        // SAFETY: the forked child is single-threaded; no Rust object in it
+        // other than `guard_end` (kept) is used after these descriptors close.
+        #[allow(unsafe_code)]
+        unsafe {
+            if keep > 3 {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    keep - 1,
+                    0 as libc::c_uint,
+                );
+            }
+            libc::syscall(
+                libc::SYS_close_range,
+                keep + 1,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
+        }
         match GuardOwner::lab_over(guard_end, domains) {
             Ok(owner) => body(&owner),
             Err(_) => 90,
@@ -212,6 +238,14 @@ impl Slot for LabSlot {
     }
     fn ended(&self) -> Option<super::guard::GuardEnd> {
         self.ended
+    }
+    fn verify_leaf(
+        &self,
+        _domains: &super::super::supervision::Domains,
+        _role: super::super::supervision::Role,
+    ) -> Result<(), super::super::Error> {
+        // A lab guard is a plain fork with no role scope: never contained.
+        Err(super::super::Error::LaunchUnavailable)
     }
 }
 
@@ -685,5 +719,390 @@ fn host_quarantine_in_a_disposable_netns() -> Result<(), String> {
         "quarantine retained after the refusals",
     )?;
     println!("owner_runtime_lab: host_quarantine_in_a_disposable_netns ok");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// W4-B: steps 7-8 over a staged pair written by `staging::write` (D6).
+
+/// True when this process runs in a user namespace that does not map the
+/// host root (`unshare -Un --map-users=0:<uid>:1`): host-owned ancestors of
+/// `/var/lib` then read as the overflow uid and every store refuses them.
+fn partial_userns() -> bool {
+    std::fs::read_to_string("/proc/self/uid_map").map_or(true, |map| {
+        map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"]
+    })
+}
+
+/// A private mount namespace with a fresh tmpfs over `/var/lib`, so the
+/// records directory and `/var/lib/vprouter-v2` exist only for this process.
+fn private_var_lib() -> Result<(), String> {
+    pristine("before mount namespace")?;
+    // SAFETY: single-threaded (`pristine`); the strings are NUL-terminated
+    // literals; nothing else observes the namespace change.
+    #[allow(unsafe_code)]
+    unsafe {
+        if libc::unshare(libc::CLONE_NEWNS) != 0 {
+            return Err("unshare(CLONE_NEWNS) failed".into());
+        }
+        if libc::mount(
+            c"none".as_ptr(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err("make / rprivate failed".into());
+        }
+        if libc::mount(
+            c"tmpfs".as_ptr(),
+            c"/var/lib".as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            c"mode=0755,size=4m".as_ptr().cast(),
+        ) != 0
+        {
+            return Err("tmpfs over /var/lib failed".into());
+        }
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    for dir in [
+        "/var/lib/v",
+        "/var/lib/v/a",
+        "/var/lib/.etc",
+        "/var/lib/.etc/upper",
+        "/var/lib/.etc/work",
+    ] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("{dir}: {e}"))?;
+    }
+    // The guard reads the protected configuration at the fixed product path
+    // (`manager::CONFIG`, frozen `guard_lifecycle::run`). It goes into an
+    // overlay of /etc that exists only in this private mount namespace; the
+    // host's /etc is never written.
+    // SAFETY: as above; the options string is a NUL-terminated literal.
+    #[allow(unsafe_code)]
+    unsafe {
+        if libc::mount(
+            c"overlay".as_ptr(),
+            c"/etc".as_ptr(),
+            c"overlay".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"lowerdir=/etc,upperdir=/var/lib/.etc/upper,workdir=/var/lib/.etc/work"
+                .as_ptr()
+                .cast(),
+        ) != 0
+        {
+            return Err("overlay over /etc failed".into());
+        }
+    }
+    let config = std::path::Path::new(super::manager::CONFIG);
+    let parent = config.parent().ok_or("config parent")?;
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .recursive(true)
+        .create(parent)
+        .map_err(|e| format!("{}: {e}", parent.display()))?;
+    let bytes =
+        serde_json::to_vec(&super::status::tests::config()).map_err(|e| format!("config: {e}"))?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(config)
+            .and_then(|mut f| f.write_all(&bytes))
+            .map_err(|e| format!("{}: {e}", config.display()))?;
+    }
+    Ok(())
+}
+
+/// The lab deployment's 32-byte owner digest, decoded from its hex form.
+fn lab_deployment() -> Result<[u8; 32], String> {
+    let config = super::status::tests::config();
+    let hex = vprouter_core::status_document::deployment_digest(&config.deployment_id);
+    let mut out = [0u8; 32];
+    if hex.len() != 64 {
+        return Err("digest length".into());
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte =
+            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| format!("digest: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// The staged-pair scenarios; returns how many ran.
+fn staged_pair_scenarios() -> Result<usize, String> {
+    if partial_userns() {
+        println!(
+            "owner_runtime_lab: staged pair scenarios NOT exercised: host root is \
+             unmapped in this user namespace, so the records store refuses its \
+             ancestors (run the sudo form)"
+        );
+        return Ok(0);
+    }
+    private_var_lib()?;
+    step7_reads_the_staged_pair_and_refuses_typed()?;
+    staged_guard_parks_blocked_at_staging_then_terms()?;
+    staged_guard_ends_take_d3()?;
+    Ok(3)
+}
+
+fn mint(
+    record: &vprouter_core::allocation::AllocationRecord,
+) -> Result<(super::super::LaunchSpec, super::super::StagingEvidence), String> {
+    let exit = record.exits.first().ok_or("no exit")?;
+    let producer = super::super::spec::StagingProducer::new(
+        record,
+        exit,
+        // The guard's Container step binds spec.image_ref to the
+        // configuration's gateway_image (`product::bind_spec`).
+        &super::status::tests::config().gateway_image,
+        &format!("sha256:{}", "d".repeat(64)),
+    )
+    .map_err(|e| format!("producer: {e:?}"))?;
+    let spec = producer
+        .spec(&"a".repeat(64), "2026-11-18T09:15:00.000000001Z", 4242)
+        .map_err(|e| format!("spec: {e:?}"))?;
+    let evidence = producer
+        .evidence()
+        .map_err(|e| format!("evidence: {e:?}"))?;
+    Ok((spec, evidence))
+}
+
+/// Step 7 over the staged pair: nothing staged is the custody seam, the real
+/// pair is read and bound to the committed allocation, the fork still
+/// refuses typed (`Seam::GuardExecutors`), a torn pair is ambiguous, and step
+/// 8 never notifies.
+fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
+    use super::manager::Start;
+    let (mut start, store, record) =
+        super::manager::lab_committed_start().map_err(|e| format!("commit: {e:?}"))?;
+    let unavailable = Err(Blocked::Seam(super::Seam::GuardExecutors));
+    require(
+        start.executors() == unavailable,
+        "nothing staged: typed custody seam, not Ambiguous",
+    )?;
+    let (spec, evidence) = mint(&record)?;
+    super::staging::write(start.lab_digest(), &store, &spec, &evidence)
+        .map_err(|e| format!("staging::write: {e:?}"))?;
+    let exit = &record.exits[0].exit_id;
+    require(
+        super::staging::load(start.lab_digest(), exit).is_ok(),
+        "staged spec loads",
+    )?;
+    require(
+        start.executors() == unavailable,
+        "staged pair read; the fork refuses typed (journal needs Bootstrap)",
+    )?;
+    require(
+        !start.lab_read_back().executors && !start.lab_guard(),
+        "no executors read back, no guard handed to the loop",
+    )?;
+    require(!start.attest_and_notify(), "step 8 never notifies")?;
+    // A spec without its evidence is a torn pair: ambiguous, fail-closed.
+    let evidence_path =
+        super::staging::evidence_path(start.lab_digest(), exit).map_err(|e| format!("{e:?}"))?;
+    let saved = std::fs::read(&evidence_path).map_err(|e| format!("read evidence: {e}"))?;
+    std::fs::remove_file(&evidence_path).map_err(|e| format!("rm evidence: {e}"))?;
+    require(
+        start.executors() == Err(Blocked::Ambiguous),
+        "torn pair is ambiguous",
+    )?;
+    std::fs::write(&evidence_path, saved).map_err(|e| format!("restore evidence: {e}"))?;
+    require(start.executors() == unavailable, "restored pair")?;
+    println!("owner_runtime_lab: step7_reads_the_staged_pair_and_refuses_typed ok");
+    Ok(())
+}
+
+fn staged_guard() -> Result<LabSlot, String> {
+    let deployment = lab_deployment()?;
+    Ok(LabSlot::new(fork_guard(
+        move |owner| match super::super::guard_lifecycle::run(
+            owner,
+            owner,
+            super::super::guard_lifecycle::GuardStart::new(deployment),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("owner_runtime_lab: staged guard ended {e:?}");
+                STAGED_STOP_UNVERIFIED
+            }
+        },
+    )?))
+}
+
+/// The staged guard body's exit when `guard_lifecycle::run` returns Err.
+const STAGED_STOP_UNVERIFIED: i32 = 4;
+
+const STAGING_BLOCKED: GuardProgress = GuardProgress::Blocked {
+    step: GuardStep::Staging,
+    reason: StatusReason::GuardUnavailable,
+};
+
+/// The product guard body over the staged pair: it gets past `Container`
+/// (the spec is staged and binds this allocation) and parks at
+/// `Blocked{Staging, guard_unavailable}` (D7: `GuardOwner::staging` refuses
+/// until W4-A). Unattested, the owner publishes BLOCKED, never SUPERVISED.
+/// TERM then runs the stop sequence guard-first and retains quarantine.
+fn staged_guard_parks_blocked_at_staging_then_terms() -> Result<(), String> {
+    let mut slot = staged_guard()?;
+    until("staging park", Duration::from_secs(10), || {
+        slot.service();
+        slot.progress == Some(STAGING_BLOCKED) || slot.ended.is_some()
+    })
+    .map_err(|e| format!("{e}: {:?} {:?}", slot.progress, slot.ended))?;
+    require(
+        slot.progress == Some(STAGING_BLOCKED),
+        &format!("guard parks at Staging: {:?}", slot.progress),
+    )?;
+    let unattested = super::status::guard_condition(STAGING_BLOCKED, false);
+    let doc = document(unattested)?;
+    require(
+        doc.phase == Phase::Blocked
+            && !doc.supervised
+            && doc.reason == Some(StatusReason::GuardUnavailable),
+        "unattested: BLOCKED guard_unavailable, not supervised",
+    )?;
+    require(
+        super::status::guard_condition(STAGING_BLOCKED, true)
+            == Condition::Supervised(Some(Blocked::Guard(StatusReason::GuardUnavailable))),
+        "the same park after an attest would be SUPERVISED+BLOCKED",
+    )?;
+    let mut latch = || true;
+    let mut notify = || true;
+    let report = super::stop::run(&mut super::stop::Product {
+        lifecycle_started: true,
+        latch: &mut latch,
+        guard: Some(&mut slot),
+        guard_wait: super::guard::STOP_WAIT,
+        notify: &mut notify,
+        container: None,
+        guard_stopped: None,
+    });
+    require(
+        report
+            .steps
+            .iter()
+            .map(|(s, _)| *s)
+            .eq(super::stop::SEQUENCE),
+        "fixed stop order",
+    )?;
+    require(
+        report.steps[1]
+            == (
+                super::stop::Step::GuardStop,
+                super::stop::StepStatus::Verified,
+            ),
+        "staged guard acknowledged Stop",
+    )?;
+    require(report.host_quarantine_retained, "quarantine retained")?;
+    until("staged guard exit", Duration::from_secs(10), || {
+        slot.service().is_some()
+    })?;
+    // Past Container the guard holds the spec-named container, so its stop
+    // half runs the confined ContainerStop verb. This lab has no reviewed
+    // static role image, so the verb's child fails (`ChildFailed`) and the
+    // stop half returns Err (exit 4): an unverified container stop is never
+    // reported as a clean end. ContainerStop success is NOT exercised here.
+    require(
+        slot.ended == Some(Ended::Exited(STAGED_STOP_UNVERIFIED)),
+        &format!("unverified container stop is exit 4: {:?}", slot.ended),
+    )?;
+    println!("owner_runtime_lab: staged_guard_parks_blocked_at_staging_then_terms ok");
+    Ok(())
+}
+
+/// D3 over real ends of staged guards: kill -9 and an unverified stop end
+/// (exit 4) take the backoff path; exit 0 is a new lifecycle now. Either
+/// needs proven executors first. This lab has no expiry executors
+/// (`finish_terminal` is `NotTested`), so the owner's decision is
+/// `Unproven` (exit 1), never a new lifecycle on faith.
+fn staged_guard_ends_take_d3() -> Result<(), String> {
+    use super::admission::Backoff;
+    use super::guard::{Next, classify};
+    use super::manager::{AfterTerminal, after_terminal};
+    let mut killed = staged_guard()?;
+    until("staging park", Duration::from_secs(10), || {
+        killed.service();
+        killed.progress == Some(STAGING_BLOCKED)
+    })?;
+    let pid = killed.child.pid();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid as i32).ok_or("pid")?,
+        rustix::process::Signal::KILL,
+    )
+    .map_err(|e| format!("kill: {e:?}"))?;
+    until("death seen", Duration::from_secs(5), || {
+        killed.service().is_some()
+    })?;
+    let next = classify(killed.ended(), killed.progress(), false);
+    require(next == Next::GuardDeathBackoff, "kill -9: guard-death path")?;
+    let executors = killed.finish_terminal();
+    let mut backoff = Backoff::new();
+    require(
+        after_terminal(next, executors, &mut backoff) == AfterTerminal::Unproven,
+        "no proven executors: Unproven, owner exits 1",
+    )?;
+    require(
+        after_terminal(next, super::stop::StepStatus::Verified, &mut Backoff::new())
+            == AfterTerminal::NewLifecycle(super::admission::BACKOFF_FIRST),
+        "proven executors: new lifecycle after backoff",
+    )?;
+    // A staged guard asked to stop without an owner stop: its stop half
+    // cannot verify ContainerStop here (no reviewed role image), so it ends
+    // exit 4, which D3 sends through backoff, never a new lifecycle now.
+    let mut stopped = staged_guard()?;
+    until("staging park", Duration::from_secs(10), || {
+        stopped.service();
+        stopped.progress == Some(STAGING_BLOCKED)
+    })?;
+    require(
+        super::guard::stop(Some(&mut stopped), super::guard::STOP_WAIT)
+            == super::stop::StepStatus::Verified,
+        "stop acknowledged",
+    )?;
+    until("staged stop end", Duration::from_secs(10), || {
+        stopped.service().is_some()
+    })?;
+    require(
+        stopped.ended == Some(Ended::Exited(STAGED_STOP_UNVERIFIED)),
+        &format!("unverified stop reaped as exit 4: {:?}", stopped.ended),
+    )?;
+    let next = classify(stopped.ended(), stopped.progress(), false);
+    require(
+        next == Next::GuardDeathBackoff,
+        "non-zero end: backoff path",
+    )?;
+    let unproven = stopped.finish_terminal();
+    require(
+        after_terminal(next, unproven, &mut Backoff::new()) == AfterTerminal::Unproven,
+        "non-zero end without proven executors: Unproven",
+    )?;
+    require(
+        after_terminal(next, super::stop::StepStatus::Verified, &mut Backoff::new())
+            == AfterTerminal::NewLifecycle(super::admission::BACKOFF_FIRST),
+        "non-zero end with proven executors: backoff, not now",
+    )?;
+    // Exit 0 of a real guard process is `guard_exit_zero_is_an_immediate_new_lifecycle`;
+    // here its D3 decision over proven and unproven executors.
+    let zero = classify(Some(Ended::Exited(0)), Some(STAGING_BLOCKED), false);
+    require(zero == Next::NewLifecycleNow, "exit 0: new lifecycle now")?;
+    require(
+        after_terminal(zero, unproven, &mut Backoff::new()) == AfterTerminal::Unproven,
+        "exit 0 without proven executors: Unproven",
+    )?;
+    require(
+        after_terminal(zero, super::stop::StepStatus::Verified, &mut Backoff::new())
+            == AfterTerminal::NewLifecycle(Duration::ZERO),
+        "exit 0 with proven executors: no backoff",
+    )?;
+    println!("owner_runtime_lab: staged_guard_ends_take_d3 ok");
     Ok(())
 }

@@ -34,7 +34,9 @@ mod removal;
 pub(super) mod runit;
 mod systemd;
 #[allow(unused_imports)]
-pub(super) use notify::{Notification, Notify, SdNotify, SupervisedContained};
+pub(super) use notify::{
+    Notification, Notify, NotifyTarget, SdNotify, SupervisedContained, verify_leaf,
+};
 #[allow(unused_imports)]
 pub(super) use removal::RemovalRefusal;
 #[allow(unused_imports)]

@@ -35,7 +35,8 @@
 //! new lifecycle after backoff). Unproven executors stop the owner, exit 1.
 //! A lifecycle is never resumed.
 use super::super::supervision::{
-    Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain, RunitPaths, runit,
+    Domains, Manager, ManagerKind, Notification, Notify, OwnerDomain, Role, RunitPaths,
+    SupervisedContained, runit,
 };
 use super::super::{Error, Result};
 use super::admission::{Backoff, Probe, Verdict};
@@ -50,7 +51,9 @@ use super::stop;
 use super::watchdog::{Cadence, Feed, Guard, Timing};
 use super::{Seam, Unavailable};
 use super::{quarantine, replay, staging};
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vprouter_core::allocation::AllocationRecord;
 use vprouter_core::status_document::{ExitStatus, ManagerName, StatusDocument, StatusReason};
@@ -170,6 +173,111 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Step 8: SupervisedContained over the real leaves, then READY / the stamp.
+
+/// What steps 5 and 7 read back in this start attempt. Step 8 refuses unless
+/// both are set; each is cleared when its step is re-entered, so a later
+/// refusal never leaves a stale `true` behind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReadBack {
+    /// Step 5: the host quarantine was installed and read back.
+    pub(crate) quarantine: bool,
+    /// Step 7: the guard was forked and the three expiry executors are
+    /// installed on its owner.
+    pub(crate) executors: bool,
+}
+impl ReadBack {
+    pub(crate) const fn complete(self) -> bool {
+        self.quarantine && self.executors
+    }
+}
+
+/// One cgroup leaf the step-8 proof verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Leaf {
+    /// The owner's own domain (`OwnerDomain::verify`, inside `attest`).
+    Owner,
+    /// The guard scope or one expiry executor scope (`Slot::verify_leaf`).
+    Role(Role),
+    /// runit only: the ManagerWatchdog leaf.
+    Watchdog,
+}
+
+/// Every leaf step 8 verifies before attesting, in order. systemd has no
+/// owner-forked watchdog (the manager's `WatchdogSec=` is the watchdog).
+pub(super) const fn leaves(kind: ManagerKind) -> &'static [Leaf] {
+    const SYSTEMD: [Leaf; 5] = [
+        Leaf::Owner,
+        Leaf::Role(Role::Guard),
+        Leaf::Role(Role::ExpiryHost),
+        Leaf::Role(Role::ExpiryTransport),
+        Leaf::Role(Role::ExpiryData),
+    ];
+    const RUNIT: [Leaf; 6] = [
+        Leaf::Owner,
+        Leaf::Role(Role::Guard),
+        Leaf::Role(Role::ExpiryHost),
+        Leaf::Role(Role::ExpiryTransport),
+        Leaf::Role(Role::ExpiryData),
+        Leaf::Watchdog,
+    ];
+    match kind {
+        ManagerKind::Systemd => &SYSTEMD,
+        ManagerKind::Runit => &RUNIT,
+    }
+}
+
+/// Step 8 as a pure order: nothing is verified before steps 5 and 7 read
+/// back, `attest` is reached only after every leaf of `kind` verified, and
+/// `ready` (READY=1 / the runit `supervised` stamp) only with its proof.
+/// `true` only once `ready` succeeded.
+pub(super) fn attest_gate(
+    kind: ManagerKind,
+    read_back: ReadBack,
+    mut verify: impl FnMut(Leaf) -> Result<()>,
+    attest: impl FnOnce() -> Result<SupervisedContained>,
+    ready: impl FnOnce(&SupervisedContained) -> Result<()>,
+) -> bool {
+    if !read_back.complete() {
+        return false;
+    }
+    if leaves(kind).iter().any(|leaf| verify(*leaf).is_err()) {
+        return false;
+    }
+    match attest() {
+        Ok(proof) => ready(&proof).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// What step 8 needs from `run`: the owner domain captured at step 3, the
+/// manager's notifier (shared with the loop's STATUS/WATCHDOG sends) and,
+/// on runit, the watchdog forked at step 2.
+pub(super) struct ReadyContext {
+    kind: ManagerKind,
+    domains: Domains,
+    owner: OwnerDomain,
+    notify: Rc<RefCell<Notify>>,
+    watchdog: Option<u32>,
+}
+impl ReadyContext {
+    fn verify(&self, leaf: Leaf, guard: Option<&dyn Slot>) -> Result<()> {
+        match leaf {
+            Leaf::Owner => self.owner.verify(&self.domains),
+            Leaf::Role(role) => guard
+                .ok_or(Error::LaunchUnavailable)?
+                .verify_leaf(&self.domains, role),
+            Leaf::Watchdog => match (self.domains.manager(), self.watchdog) {
+                (Manager::Runit(runit), Some(pid)) => {
+                    super::super::supervision::verify_leaf(pid, &runit.paths().watchdog_cgroup())
+                }
+                _ => Err(Error::CgroupMismatch),
+            },
+        }
+    }
+}
+
 /// Product start. Steps 5 and 6 are real: the allocation is committed (or
 /// re-derived) in the primary exit's records directory, the host quarantine
 /// is installed and read back by a confined child, and the journal is
@@ -185,6 +293,13 @@ pub(crate) struct ProductStart {
     derived: AllocationRecord,
     scope_parent: String,
     record: Option<AllocationRecord>,
+    /// Steps 5 and 7 of the current attempt.
+    read_back: ReadBack,
+    /// Step 7's guard, handed to the owner loop after `advance` settled
+    /// (`take_guard`); step 8 verifies its leaves first.
+    guard: Option<Box<dyn Slot>>,
+    /// `None` in `finish` and the labs: step 8 then never notifies.
+    ready: Option<ReadyContext>,
 }
 impl ProductStart {
     fn new(digest: &str, derived: AllocationRecord, domains: &Domains) -> Self {
@@ -193,6 +308,47 @@ impl ProductStart {
             derived,
             scope_parent: domains.scope_parent(),
             record: None,
+            read_back: ReadBack::default(),
+            guard: None,
+            ready: None,
+        }
+    }
+    /// The guard step 7 forked, once; the loop services it every tick.
+    fn take_guard(&mut self) -> Option<Box<dyn Slot>> {
+        self.guard.take()
+    }
+    /// Step 7's staged read (D6): the pair `staging::write` left for this
+    /// exit, validated against the allocation step 5 committed. Nothing
+    /// staged is the custody seam, never `UnsafeInput`; a pair for another
+    /// allocation or generation is ambiguous.
+    fn staged(&self) -> std::result::Result<super::super::spec::LaunchSpec, Blocked> {
+        let record = self
+            .record
+            .as_ref()
+            .ok_or(Unavailable(Seam::GuardExecutors).blocked())?;
+        let exit = record
+            .exits
+            .first()
+            .ok_or(Unavailable(Seam::GuardExecutors).blocked())?;
+        let spec = staging::load(&self.digest, &exit.exit_id).map_err(|e| match e {
+            Error::LaunchUnavailable => Unavailable(Seam::GuardExecutors).blocked(),
+            _ => Blocked::Ambiguous,
+        })?;
+        // The same structural comparison `staging::accept` makes.
+        let same = matches!(
+            (serde_json::to_value(&spec.allocation), serde_json::to_value(record)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !same || spec.generation != record.generation {
+            return Err(Blocked::Ambiguous);
+        }
+        let evidence =
+            staging::evidence_path(&self.digest, &exit.exit_id).map_err(|_| Blocked::Ambiguous)?;
+        // `staging::write` puts evidence first, so a spec without regular-file
+        // evidence beside it is a torn or foreign pair: ambiguous.
+        match std::fs::symlink_metadata(&evidence) {
+            Ok(meta) if meta.file_type().is_file() => Ok(spec),
+            _ => Err(Blocked::Ambiguous),
         }
     }
     fn store(&self) -> std::result::Result<vprouter_core::allocation::AllocationStore, Blocked> {
@@ -235,10 +391,12 @@ impl ProductStart {
 impl Start for ProductStart {
     fn quarantine(&mut self) -> std::result::Result<(), Blocked> {
         let record = self.allocation()?;
+        self.read_back = ReadBack::default();
         quarantine::run(quarantine::Mode::Install, &record)
             .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?
             .require()?;
         self.record = Some(record);
+        self.read_back.quarantine = true;
         Ok(())
     }
     fn replay(&mut self) -> std::result::Result<reconcile::Inputs, Blocked> {
@@ -253,10 +411,28 @@ impl Start for ProductStart {
         Err(Unavailable(Seam::Lifecycle).blocked())
     }
     fn executors(&mut self) -> std::result::Result<(), Blocked> {
+        self.read_back.executors = false;
+        let _spec = self.staged()?;
+        // The staged pair is present and names this allocation. The fork
+        // (`PendingOwner::fork_product` with `ProductGuardInputs`) needs a
+        // `PlannedAttempt` + owned `JournalServer`, and the journal plans an
+        // attempt only in `Phase::Bootstrap`, which needs links and a
+        // producer the guard binds after the fork (D8). No guard and no
+        // executors exist, so step 8 stays unreachable: typed, never faked.
         Err(Unavailable(Seam::GuardExecutors).blocked())
     }
     fn attest_and_notify(&mut self) -> bool {
-        false
+        let Some(ready) = self.ready.as_ref() else {
+            return false;
+        };
+        let guard = self.guard.as_deref();
+        attest_gate(
+            ready.kind,
+            self.read_back,
+            |leaf| ready.verify(leaf, guard),
+            || SupervisedContained::attest(&ready.domains, &ready.owner),
+            |proof| ready.notify.borrow_mut().send(Notification::Ready(proof)),
+        )
     }
     fn lifecycle(&mut self) -> lifecycle::Outcome {
         lifecycle::drive(&mut lifecycle::Product {
@@ -340,7 +516,8 @@ struct Owner {
     condition: Condition,
     document: Option<StatusDocument>,
     stopping: bool,
-    /// Step 7's guard, once forked. Empty in the product owner today.
+    /// Step 7's guard, once forked (`ProductStart::take_guard`). Empty in the
+    /// product owner today: step 7 refuses typed before the fork.
     guard: Option<Box<dyn Slot>>,
     /// `SupervisedContained` was attested in this invocation.
     attested: bool,
@@ -453,8 +630,8 @@ pub(super) fn run(argv: &Argv) -> i32 {
         },
         ManagerKind::Systemd => None,
     };
-    let mut notify = match manager.notifier(None) {
-        Ok(n) => n,
+    let notify = match manager.notifier(None) {
+        Ok(n) => Rc::new(RefCell::new(n)),
         Err(e) => return fail("notifier", e),
     };
     // Step 3.
@@ -472,6 +649,14 @@ pub(super) fn run(argv: &Argv) -> i32 {
             Err(e) => return fail("invocation", e),
         },
     };
+    // Step 8's inputs: the owner domain is re-verified, never re-captured.
+    start.ready = Some(ReadyContext {
+        kind: argv.manager,
+        domains: domains.clone(),
+        owner: owner_domain,
+        notify: Rc::clone(&notify),
+        watchdog: watchdog.as_ref().map(|(_, child)| child.pid()),
+    });
     let signals = match super::super::kernel::OwnerSignals::new() {
         Ok(s) => s,
         Err(e) => return fail("signals", e),
@@ -559,7 +744,9 @@ pub(super) fn run(argv: &Argv) -> i32 {
                 ));
             }
             if condition != owner.condition {
-                let _ = notify.send(Notification::Status(&status_line(condition)));
+                let _ = notify
+                    .borrow_mut()
+                    .send(Notification::Status(&status_line(condition)));
                 if let Err(e) = owner.publish(condition) {
                     return fail("publish", e);
                 }
@@ -576,21 +763,24 @@ pub(super) fn run(argv: &Argv) -> i32 {
                     .guard
                     .as_mut()
                     .map_or(stop::StepStatus::NotStarted, |g| g.finish_terminal());
-                if executors == stop::StepStatus::Failed {
-                    // Containment is unproven: the guard-death stop path,
-                    // exit 1, and the manager restarts the owner.
-                    guard_failed = true;
-                    break;
-                }
+                let delay = match after_terminal(next, executors, &mut backoff) {
+                    AfterTerminal::Stop => break,
+                    AfterTerminal::Unproven => {
+                        // The guard-death stop path, exit 1; the manager
+                        // restarts the owner.
+                        guard_failed = true;
+                        break;
+                    }
+                    AfterTerminal::NewLifecycle(delay) => delay,
+                };
                 owner.guard = None;
                 owner.attested = false;
                 readiness = Readiness::default();
-                next_probe = match next {
-                    guard::Next::NewLifecycleNow => now,
-                    _ => now + backoff.next_delay(),
-                };
+                next_probe = now + delay;
                 eprintln!("vprouter-owner: guard ended ({next:?}); new lifecycle");
-                let _ = notify.send(Notification::Status(&status_line(Condition::Starting)));
+                let _ = notify
+                    .borrow_mut()
+                    .send(Notification::Status(&status_line(Condition::Starting)));
                 if let Err(e) = owner.publish(Condition::Starting) {
                     return fail("publish", e);
                 }
@@ -613,6 +803,11 @@ pub(super) fn run(argv: &Argv) -> i32 {
         if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
             probe = None;
             let settled = advance(verdict, &mut start);
+            // Step 7's guard (only ever forked before a successful step 8)
+            // is serviced by the loop from the next tick on.
+            if let Some(slot) = start.take_guard() {
+                owner.guard = Some(slot);
+            }
             readiness.settled(verdict, settled, now);
             lifecycle_started |= matches!(settled, Settled::Supervised(_));
             owner.attested |= matches!(settled, Settled::Supervised(_));
@@ -623,7 +818,9 @@ pub(super) fn run(argv: &Argv) -> i32 {
             }
             let condition = settled.condition();
             if condition != owner.condition {
-                let _ = notify.send(Notification::Status(&status_line(condition)));
+                let _ = notify
+                    .borrow_mut()
+                    .send(Notification::Status(&status_line(condition)));
             }
             if let Err(e) = owner.publish(condition) {
                 return fail("publish", e);
@@ -645,7 +842,12 @@ pub(super) fn run(argv: &Argv) -> i32 {
                 Some((feed, _)) => feed.feed().map(drop),
                 None => Ok(()),
             };
-            if fed.is_err() || notify.send(Notification::Watchdog { seq }).is_err() {
+            if fed.is_err()
+                || notify
+                    .borrow_mut()
+                    .send(Notification::Watchdog { seq })
+                    .is_err()
+            {
                 eprintln!("vprouter-owner: watchdog feed failed");
                 return 1;
             }
@@ -665,11 +867,38 @@ pub(super) fn run(argv: &Argv) -> i32 {
     }
     let code = stop_sequence(
         &mut owner,
-        &mut notify,
+        &mut notify.borrow_mut(),
         lifecycle_started,
         (&argv.deployment, domains.exit_id()),
     );
     if guard_failed { 1 } else { code }
+}
+
+/// What the owner does with a terminal guard after `finish_terminal` (D3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AfterTerminal {
+    /// The operator asked to stop: the stop sequence runs.
+    Stop,
+    /// The executors are not proven to have fired: containment is unproven,
+    /// so the owner takes the stop path and exits 1 (the manager restarts it).
+    Unproven,
+    /// Drop the lifecycle; the next admission probe is due after this delay
+    /// (zero for a clean guard exit, the admission backoff otherwise).
+    NewLifecycle(Duration),
+}
+/// D3 over a classified guard end. A new lifecycle (now or after backoff)
+/// needs the executors `Verified`; `NotTested` is not proof.
+pub(super) fn after_terminal(
+    next: guard::Next,
+    executors: stop::StepStatus,
+    backoff: &mut Backoff,
+) -> AfterTerminal {
+    match next {
+        guard::Next::Stop => AfterTerminal::Stop,
+        _ if executors != stop::StepStatus::Verified => AfterTerminal::Unproven,
+        guard::Next::NewLifecycleNow => AfterTerminal::NewLifecycle(Duration::ZERO),
+        guard::Next::GuardDeathBackoff => AfterTerminal::NewLifecycle(backoff.next_delay()),
+    }
 }
 
 fn guard_step(
@@ -762,6 +991,33 @@ pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
     match lab_product_start() {
         Ok(mut start) => advance(verdict, &mut start),
         Err(_) => Settled::Failed,
+    }
+}
+/// Lab only: a product start whose step 5 allocation is committed in the
+/// (lab-mounted) records directory, as step 7 sees it. The host quarantine is
+/// not installed and not marked read back.
+#[cfg(test)]
+pub(super) fn lab_committed_start() -> Result<(
+    ProductStart,
+    vprouter_core::allocation::AllocationStore,
+    AllocationRecord,
+)> {
+    let mut start = lab_product_start()?;
+    let record = start.allocation().map_err(|_| Error::AllocationMismatch)?;
+    let store = start.store().map_err(|_| Error::LaunchUnavailable)?;
+    start.record = Some(record.clone());
+    Ok((start, store, record))
+}
+#[cfg(test)]
+impl ProductStart {
+    pub(super) fn lab_digest(&self) -> &str {
+        &self.digest
+    }
+    pub(super) fn lab_read_back(&self) -> ReadBack {
+        self.read_back
+    }
+    pub(super) fn lab_guard(&mut self) -> bool {
+        self.take_guard().is_some()
     }
 }
 /// Lab only: the product `Domains` for the synthetic test configuration.
@@ -1147,6 +1403,192 @@ mod tests {
         assert_eq!(advance(Verdict::Admitted, &mut fake), Settled::Waiting);
         assert_eq!(fake.calls, ["quarantine", "replay"]);
         assert_eq!(Settled::Waiting.condition(), Condition::Starting);
+    }
+
+    /// Step 8 over a recording sink: what was verified, attested, sent.
+    fn gate(
+        kind: ManagerKind,
+        read_back: ReadBack,
+        fail: Option<Leaf>,
+        attest_ok: bool,
+    ) -> (bool, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let ok = attest_gate(
+            kind,
+            read_back,
+            |leaf| {
+                calls.borrow_mut().push(format!("{leaf:?}"));
+                if Some(leaf) == fail {
+                    Err(Error::CgroupMismatch)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                calls.borrow_mut().push("attest".into());
+                if attest_ok {
+                    Ok(SupervisedContained::for_test())
+                } else {
+                    Err(Error::CgroupMismatch)
+                }
+            },
+            |_| {
+                calls.borrow_mut().push("ready".into());
+                Ok(())
+            },
+        );
+        (ok, calls.into_inner())
+    }
+    const READ_BACK: ReadBack = ReadBack {
+        quarantine: true,
+        executors: true,
+    };
+
+    #[test]
+    fn step8_attests_only_after_read_back_and_every_leaf_on_both_managers() {
+        let role = |r| format!("{:?}", Leaf::Role(r));
+        let systemd: Vec<String> = vec![
+            "Owner".into(),
+            role(Role::Guard),
+            role(Role::ExpiryHost),
+            role(Role::ExpiryTransport),
+            role(Role::ExpiryData),
+        ];
+        let mut runit = systemd.clone();
+        runit.push("Watchdog".into());
+        for (kind, expect) in [(ManagerKind::Systemd, systemd), (ManagerKind::Runit, runit)] {
+            assert_eq!(leaves(kind).len(), expect.len());
+            // Nothing is touched before steps 5 and 7 read back.
+            for read_back in [
+                ReadBack::default(),
+                ReadBack {
+                    quarantine: true,
+                    executors: false,
+                },
+                ReadBack {
+                    quarantine: false,
+                    executors: true,
+                },
+            ] {
+                assert_eq!(gate(kind, read_back, None, true), (false, vec![]));
+            }
+            // Every leaf, then attest, then READY / the stamp.
+            let (ok, calls) = gate(kind, READ_BACK, None, true);
+            let mut full = expect.clone();
+            full.extend(["attest".into(), "ready".into()]);
+            assert!(ok);
+            assert_eq!(calls, full);
+            // A leaf that fails stops before attest; nothing is sent.
+            for (i, leaf) in leaves(kind).iter().enumerate() {
+                let (ok, calls) = gate(kind, READ_BACK, Some(*leaf), true);
+                assert!(!ok);
+                assert_eq!(calls, expect[..=i]);
+            }
+            // A failed attest sends nothing.
+            let (ok, calls) = gate(kind, READ_BACK, None, false);
+            let mut attested = expect.clone();
+            attested.push("attest".into());
+            assert!(!ok);
+            assert_eq!(calls, attested);
+        }
+        assert!(!leaves(ManagerKind::Systemd).contains(&Leaf::Watchdog));
+        assert!(leaves(ManagerKind::Runit).contains(&Leaf::Watchdog));
+    }
+
+    #[test]
+    fn step8_ready_reaches_a_lab_notify_socket_only_with_its_proof() {
+        use super::super::super::supervision::NotifyTarget;
+        use super::super::super::supervision::SdNotify;
+        let name = format!("vprouter-v2-test-step8-{}", std::process::id());
+        let server = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::DGRAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(
+            &server,
+            &rustix::net::SocketAddrUnix::new_abstract_name(name.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let sd = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes())).unwrap();
+        let notify = RefCell::new(Notify::systemd(sd));
+        let send = |read_back, fail| {
+            attest_gate(
+                ManagerKind::Systemd,
+                read_back,
+                |leaf| {
+                    if Some(leaf) == fail {
+                        Err(Error::CgroupMismatch)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || Ok(SupervisedContained::for_test()),
+                |proof| notify.borrow_mut().send(Notification::Ready(proof)),
+            )
+        };
+        let recv = || {
+            let mut buf = [0u8; 64];
+            rustix::net::recv(&server, &mut buf, rustix::net::RecvFlags::DONTWAIT)
+                .ok()
+                .map(|(n, _)| String::from_utf8(buf[..n].to_vec()).unwrap())
+        };
+        assert!(!send(ReadBack::default(), None));
+        assert!(!send(READ_BACK, Some(Leaf::Role(Role::ExpiryData))));
+        assert_eq!(recv(), None, "no READY without read-back and every leaf");
+        assert!(send(READ_BACK, None));
+        assert_eq!(recv().as_deref(), Some("READY=1"));
+        assert_eq!(recv(), None);
+    }
+
+    #[test]
+    fn d3_new_lifecycle_needs_proven_executors() {
+        use super::super::admission::BACKOFF_FIRST;
+        use guard::Next;
+        use stop::StepStatus as S;
+        let decide = |next, executors| after_terminal(next, executors, &mut Backoff::new());
+        for executors in [
+            S::Verified,
+            S::Failed,
+            S::NotStarted,
+            S::NotTested(Seam::Executors),
+        ] {
+            assert_eq!(decide(Next::Stop, executors), AfterTerminal::Stop);
+        }
+        assert_eq!(
+            decide(Next::NewLifecycleNow, S::Verified),
+            AfterTerminal::NewLifecycle(Duration::ZERO)
+        );
+        assert_eq!(
+            decide(Next::GuardDeathBackoff, S::Verified),
+            AfterTerminal::NewLifecycle(BACKOFF_FIRST)
+        );
+        for next in [Next::NewLifecycleNow, Next::GuardDeathBackoff] {
+            for executors in [S::Failed, S::NotStarted, S::NotTested(Seam::Executors)] {
+                assert_eq!(decide(next, executors), AfterTerminal::Unproven);
+            }
+        }
+        // Repeated guard deaths walk the admission backoff, never zero.
+        let mut backoff = Backoff::new();
+        let first = after_terminal(Next::GuardDeathBackoff, S::Verified, &mut backoff);
+        let second = after_terminal(Next::GuardDeathBackoff, S::Verified, &mut backoff);
+        assert_eq!(first, AfterTerminal::NewLifecycle(BACKOFF_FIRST));
+        assert!(matches!(second, AfterTerminal::NewLifecycle(d) if d > BACKOFF_FIRST));
+    }
+
+    #[test]
+    fn product_step7_refuses_typed_and_step8_never_notifies() {
+        let mut start = lab_product_start().unwrap();
+        // No committed allocation: step 7 has no staged pair to look for.
+        assert_eq!(start.executors(), Err(Blocked::Seam(Seam::GuardExecutors)));
+        assert!(!start.read_back.executors);
+        assert!(start.take_guard().is_none());
+        // Without step 5's read-back or a ready context nothing is sent.
+        assert!(!start.attest_and_notify());
+        start.read_back = READ_BACK;
+        assert!(!start.attest_and_notify(), "no ReadyContext in labs");
     }
 
     #[test]

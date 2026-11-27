@@ -42,6 +42,19 @@ pub(crate) trait Slot {
     /// How the guard process ended, once reaped (D3); `None` while it lives
     /// or when the end cannot be attributed.
     fn ended(&self) -> Option<GuardEnd>;
+    /// Start step 8: one guard-side leaf of `SupervisedContained` (the
+    /// guard scope or one expiry executor scope), read back, never assumed.
+    ///
+    /// `supervision` sits at the crate root, so its `pub(super)` types are
+    /// crate-visible in the product; only the harness=false labs that mount
+    /// the crate as a submodule see them as narrower than this `pub(crate)`
+    /// trait.
+    #[allow(private_interfaces)]
+    fn verify_leaf(
+        &self,
+        domains: &super::super::supervision::Domains,
+        role: super::super::supervision::Role,
+    ) -> Result<(), Error>;
 }
 
 /// A reaped guard's end.
@@ -192,6 +205,14 @@ impl Slot for Forked {
     fn ended(&self) -> Option<GuardEnd> {
         self.owner.guard_end()
     }
+    #[allow(private_interfaces)]
+    fn verify_leaf(
+        &self,
+        domains: &super::super::supervision::Domains,
+        role: super::super::supervision::Role,
+    ) -> Result<(), Error> {
+        self.owner.verify_leaf(domains, role)
+    }
 }
 
 /// Stop step 5 over the owner's executor custody. `NotStarted` means "still
@@ -266,6 +287,17 @@ pub(crate) mod tests {
         }
         fn ended(&self) -> Option<GuardEnd> {
             self.ended
+        }
+        #[allow(private_interfaces)]
+        fn verify_leaf(
+            &self,
+            _domains: &super::super::super::supervision::Domains,
+            _role: super::super::super::supervision::Role,
+        ) -> Result<(), Error> {
+            match self.terminal {
+                Some(_) => Err(Error::ChildFailed),
+                None => Ok(()),
+            }
         }
     }
 

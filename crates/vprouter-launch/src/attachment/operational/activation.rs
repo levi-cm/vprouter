@@ -245,7 +245,11 @@ impl<D: Driver> Native<D> {
                 }
                 Step::Intent => {
                     let r = self.receipts.as_ref().ok_or(ActivationError::Refused)?;
-                    self.intent = Some(self.driver.start_intent(r)?);
+                    let intent = self.driver.start_intent(r)?;
+                    if intent.namespaces() != r.namespaces || intent.links() != r.links {
+                        return Err(ActivationError::Refused);
+                    }
+                    self.intent = Some(intent);
                     true
                 }
                 Step::IntentDurable => {
@@ -446,13 +450,13 @@ impl<D: Driver> ActivatedOwner<D> {
         let result = match n.links.as_ref() {
             Some(l) => n.driver.audit(l),
             None => Err(ActivationError::Refused),
-        };
+        }
+        .and_then(|audit| audit.ok_or(ActivationError::Refused));
         match result {
-            Ok(Some(a)) => {
+            Ok(a) => {
                 n.audit = Some(a.clone());
                 Ok(a)
             }
-            Ok(None) => Err(ActivationError::Refused),
             Err(e) => {
                 n.fail(e);
                 n.driver.collect();

@@ -381,6 +381,40 @@ fn scenario(
                 quarantine(quarantine::Mode::Verify, &record)?;
                 file::remove_file(path)?;
             }
+            // A crash before rename can leave only the temporary file, or
+            // leave it alongside a perfectly readable older commit.
+            for committed in [false, true] {
+                if committed {
+                    let mut journal = file::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(dir.join(JOURNAL))?;
+                    journal.write_all(&valid)?;
+                    journal.sync_all()?;
+                    require(
+                        reconcile(
+                            replay(&record, nonce, Container::Absent)
+                                .map_err(|b| format!("{b:?}"))?,
+                        ) == Outcome::Fresh,
+                        "older commit was not readable",
+                    )?;
+                }
+                for name in [
+                    ".owner-journal.pending".into(),
+                    format!(".namespaces-{}", old.pid()),
+                ] {
+                    let pending = dir.join(name);
+                    file::write(&pending, b"{")?;
+                    require(
+                        replay(&record, nonce, Container::Absent) == Err(Blocked::Ambiguous)
+                            && file::read(&pending)? == b"{",
+                        "interrupted transaction was accepted or consumed",
+                    )?;
+                    quarantine(quarantine::Mode::Verify, &record)?;
+                    file::remove_file(pending)?;
+                }
+            }
         }
         Ok(())
     })?;

@@ -289,18 +289,34 @@ pub(crate) fn read_journal(records: &Path) -> Result<Option<Vec<u8>>, Blocked> {
     if st.st_uid != 0 || st.st_gid != 0 || st.st_mode & 0o7777 != 0o700 {
         return Err(Blocked::Ambiguous);
     }
-    let fd = match rustix::fs::openat(
+    let opened = fs::openat(
         &dir,
         JOURNAL,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(_) => return Err(Blocked::Ambiguous),
+    );
+    // Both journal writers preserve interrupted transactions. Even an intact
+    // previous commit cannot settle which native side effects took place.
+    for entry in fs::Dir::read_from(&dir).map_err(|_| Blocked::Ambiguous)? {
+        let entry = entry.map_err(|_| Blocked::Ambiguous)?;
+        let name = entry.file_name().to_bytes();
+        if name == b".owner-journal.pending"
+            || name
+                .strip_prefix(b".namespaces-")
+                .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
+        {
+            return Err(Blocked::Ambiguous);
+        }
+    }
+    let named = fs::statat(&dir, JOURNAL, fs::AtFlags::SYMLINK_NOFOLLOW);
+    let (fd, named) = match (opened, named) {
+        (Ok(fd), Ok(named)) => (fd, named),
+        (Err(Errno::NOENT), Err(Errno::NOENT)) => return Ok(None),
+        _ => return Err(Blocked::Ambiguous),
     };
     let s = rustix::fs::fstat(&fd).map_err(|_| Blocked::Ambiguous)?;
-    if s.st_uid != 0
+    if (s.st_dev, s.st_ino) != (named.st_dev, named.st_ino)
+        || s.st_uid != 0
         || s.st_gid != 0
         || s.st_mode & 0o7777 != 0o600
         || s.st_nlink != 1
@@ -395,7 +411,8 @@ fn members(record: &AllocationRecord, bytes: Option<&[u8]>) -> Result<History, B
             .iter()
             .find(|e| e.exit_id == member.exit_id)
             .ok_or(Blocked::Ambiguous)?;
-        if member.data_name != exit.data_namespace
+        if header.base_network.is_none()
+            || member.data_name != exit.data_namespace
             || member.transport_name != exit.transport_namespace
             || member.phase == "creating"
             || member.data.is_none()
@@ -857,6 +874,42 @@ mod tests {
                 Err(Blocked::Ambiguous)
             );
         }
+    }
+
+    #[test]
+    fn prebirth_epoch_cannot_contain_a_populated_secondary_exit() {
+        use serde_json::json;
+        let cfg = super::super::status::tests::config();
+        let record =
+            AllocationRecord::from_structure(&cfg.validate_structure().unwrap(), 1).unwrap();
+        let primary = &record.exits[0];
+        let secondary = &record.exits[1];
+        let domains = Domains::from_record(&record, &primary.exit_id, &"0".repeat(64)).unwrap();
+        let mut journal = json!({
+            "schema_version": 1, "allocation": record, "primary_exit_id": primary.exit_id,
+            "base_network": null, "owner_network": {"dev": 1, "ino": 2}, "entries": [],
+            "owner_epoch": {"boot": OLD, "unit": domains.owner_unit(), "pid": 42,
+                "start": 1, "invocation": "1".repeat(32), "cgroup": {"dev": 3, "ino": 4}}
+        });
+        let history = members(&record, Some(&serde_json::to_vec(&journal).unwrap())).unwrap();
+        assert_eq!(
+            reconcile(fold(
+                &history.members,
+                NOW,
+                Scopes::Absent,
+                Container::Absent
+            )),
+            Outcome::TerminalByReboot
+        );
+        journal["entries"] = json!([{
+            "exit_id": secondary.exit_id, "data_name": secondary.data_namespace,
+            "transport_name": secondary.transport_namespace, "phase": "offline",
+            "data": {"dev": 1, "ino": 3}, "transport": {"dev": 1, "ino": 4}
+        }]);
+        assert_eq!(
+            members(&record, Some(&serde_json::to_vec(&journal).unwrap())),
+            Err(Blocked::Ambiguous)
+        );
     }
 
     #[test]

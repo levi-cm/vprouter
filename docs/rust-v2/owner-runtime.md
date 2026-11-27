@@ -267,6 +267,11 @@ Step 6 reads the primary exit’s root-owned, single-link, mode-0600
 readback. Replay checks the allocation, primary/member names, owner epoch,
 attempt scope names and terminal binding. It compares complete boot UUIDs
 across exits. Two different previous boots are ambiguous.
+An interrupted writer can leave `.owner-journal.pending` or
+`.namespaces-<pid>` beside the committed journal. Either file blocks replay,
+including when the first commit never reached rename. Replay leaves both
+files in place and checks that the journal name still points to the opened
+inode after inspecting the directory.
 
 | Journal and observed resources | Decision |
 |---|---|
@@ -345,6 +350,10 @@ old and new process identities, journal generation and completions, elapsed
 time, host quarantine, and per-case process, cgroup, netns, container and
 runtime-directory cleanup. Collect service status, watchdog traffic and WAN
 capture throughout.
+
+The existing `tools/live-lab/ll_faults.py::kill_process` selects by process
+name. W5-C needs a guest fault action that signals this single pinned
+process at the requested checkpoint.
 
 - Kill the owner after quarantine, after replay, inside 6b and during the
   wait. For 6b, synchronize after the exact ID is recorded and before the

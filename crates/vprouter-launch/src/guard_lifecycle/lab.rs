@@ -24,10 +24,18 @@
 //! 4. `stop_fault`: the spec names a container that no longer exists →
 //!    `Failed{Stopping}` after the four earlier stop stages.
 //!
+//! 5. `spine_entry` (W4-C): the product `ProductChain::bootstrap` run
+//!    directly over a lab-owned protected configuration, two synthetic
+//!    TEST-NET profiles and the owner's allocation store (record committed
+//!    first): BLOCKED on `OwnerCustody` with the lock held, `LockBusy` for a
+//!    second lifecycle and for the owner, `DaemonStop` releases, an absent
+//!    profile is `Unavailable(Configuration)`.
+//!
 //! Cleanup is by recorded ID first and then by label, and is checked.
-//! Bootstrap, Activation (a real `RetainedCustody` through A6) and Operation
-//! are NOT reached: the spine entry and the custody inputs are owner/role
-//! products launch cannot obtain here (guard-lifecycle.md, "WP-Q requests").
+//! Activation (a real `RetainedCustody` through A6) and Operation are NOT
+//! reached: the custody entry needs the owner's `OwnerDomain` and the
+//! custody inputs are held by modules launch's guard cannot reach here
+//! (guard-lifecycle.md, "W4-C requests").
 use super::super::guard_link::{GuardProgress, GuardRequest, GuardStep, OwnerLink};
 use super::super::{Error, LaunchSpec, StagingEvidence, audit::AuditAuthority};
 use super::BootClock;
@@ -591,6 +599,178 @@ fn stop_fault(r: &mut Resources, config: &Path, image: &str) -> LabResult<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Spine entry (W4-C): the real `ProductChain::bootstrap` over lab-owned inputs.
+
+/// The journal half of the owner: the real `JournalClient::binds` is the
+/// owner's answer; here every spec binds and the spine's own checks decide.
+struct BindsAll;
+impl product::Owner for BindsAll {
+    fn launch_spec(&self) -> super::super::Result<LaunchSpec> {
+        Err(Error::LaunchUnavailable)
+    }
+    fn binds(&self, _spec: &LaunchSpec) -> super::super::Result<()> {
+        Ok(())
+    }
+    fn staging(&self, _spec: &LaunchSpec) -> super::super::Result<StagingEvidence> {
+        Err(Error::LaunchUnavailable)
+    }
+    fn authority(&self, _spec: &LaunchSpec) -> super::super::Result<AuditAuthority> {
+        Err(Error::LaunchUnavailable)
+    }
+}
+
+/// A synthetic Mullvad-shaped profile (D9): all-zero keys, a TEST-NET-1
+/// peer. Pinned, never read, by the spine.
+const LAB_PROFILE: &[u8] =
+    b"[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+Address = 10.64.0.2/32\n\n[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+AllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.1:51820\n";
+
+fn lab_dir(path: &Path, mode: u32) -> LabResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(mode)
+        .create(path)
+        .map_err(|e| format!("mkdir {}: {e}", path.display()))
+}
+fn lab_file(path: &Path, mode: u32, bytes: &[u8]) -> LabResult<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())
+}
+
+/// Scenario 5, `spine_entry`: the product chain's Bootstrap over a root-owned
+/// configuration, two synthetic protected profiles and the owner's
+/// allocation store (committed first, as `staging::commit_allocation` does
+/// before the owner forks a guard). Expect the custody entry BLOCKED on
+/// `OwnerCustody` with the store lock HELD; a second lifecycle and the
+/// owner's own later lock both `LockBusy`; re-entry idempotent; `DaemonStop`
+/// releases the lock; an absent profile is `Unavailable(Configuration)`.
+fn spine_entry(r: &Resources) -> LabResult<()> {
+    use super::chain::ProductChain;
+    use super::engine::{STOP_ORDER, Seam, StepError, StopStage, Stopped};
+    use super::product::Chain;
+    use vprouter_core::allocation::{AllocationRecord, AllocationStore};
+    let root = r.dir.join("spine");
+    lab_dir(&root, 0o755)?;
+    lab_dir(&root.join("profiles"), 0o700)?;
+    lab_dir(&root.join("state"), 0o755)?;
+    for exit in ["a", "b", "c"] {
+        lab_dir(&root.join("state").join(exit), 0o700)?;
+    }
+    for profile in ["a.conf", "b.conf"] {
+        lab_file(&root.join("profiles").join(profile), 0o600, LAB_PROFILE)?;
+    }
+    let (bytes, deployment) = super::chain::lab_configuration(&root);
+    let config = root.join("config.json");
+    lab_file(&config, 0o644, &bytes)?;
+    let structured = vprouter_core::config::Configuration::parse(&bytes)
+        .and_then(|c| c.validate_structure())
+        .map_err(|e| format!("lab configuration: {e:?}"))?;
+    let record = AllocationRecord::from_structure(&structured, 1)
+        .map_err(|e| format!("allocation: {e:?}"))?;
+    let primary = record
+        .exits
+        .first()
+        .ok_or("allocation without exits")?
+        .state_dir
+        .clone();
+    let store = AllocationStore::open(&primary, &record.deployment_id)
+        .map_err(|e| format!("store: {:?}", e.reason()))?;
+    store
+        .lock()
+        .and_then(|mut tx| tx.commit(None, &record))
+        .map_err(|e| format!("commit: {:?}", e.reason()))?;
+    let (mut spec, staging) = super::tests::spec_and_staging();
+    spec.exit = record
+        .exits
+        .iter()
+        .find(|e| e.exit_id == "a")
+        .ok_or("exit a not allocated")?
+        .clone();
+    spec.generation = record.generation;
+    spec.allocation = record;
+    let owner = BindsAll;
+
+    let mut chain = ProductChain::new(&owner, deployment, "a", config.clone());
+    let started = std::time::Instant::now();
+    let entered = chain.bootstrap(&spec, &staging);
+    let micros = started.elapsed().as_micros();
+    expect(
+        "bootstrap",
+        entered,
+        Err(StepError::Unavailable(Seam::OwnerCustody)),
+    )?;
+    let held = chain.spine().held().ok_or("spine holds no lock")?;
+    expect("held path", held.path().to_owned(), primary.clone())?;
+    expect("pinned profiles", held.profiles(), 2)?;
+    expect(
+        "held record",
+        serde_json::to_value(held.record()).ok(),
+        serde_json::to_value(&spec.allocation).ok(),
+    )?;
+    println!("operational_lab:   spine entry {micros}us: store lock held, 2 profiles pinned");
+
+    // P55 §2.3: the guard owns the lock, so the owner's later lock is busy.
+    expect(
+        "owner lock while held",
+        store.lock().err().map(|e| e.reason()),
+        Some(vprouter_core::reason::Reason::LockBusy),
+    )?;
+    let mut second = ProductChain::new(&owner, deployment, "a", config.clone());
+    expect(
+        "second lifecycle",
+        second.bootstrap(&spec, &staging),
+        Err(StepError::Failed(Error::LockBusy)),
+    )?;
+    expect(
+        "second holds nothing",
+        second.spine().held().is_none(),
+        true,
+    )?;
+    expect(
+        "re-entry",
+        chain.bootstrap(&spec, &staging),
+        Err(StepError::Unavailable(Seam::OwnerCustody)),
+    )?;
+    expect(
+        "re-entry keeps the lock",
+        chain.spine().held().is_some(),
+        true,
+    )?;
+
+    for stage in STOP_ORDER {
+        let want = if stage == StopStage::DaemonStop {
+            Stopped::Done
+        } else {
+            Stopped::Absent
+        };
+        expect(&format!("stop {stage:?}"), chain.stop(stage), Ok(want))?;
+    }
+    expect("released", chain.spine().held().is_none(), true)?;
+    expect("owner lock after stop", store.lock().is_ok(), true)?;
+
+    std::fs::remove_file(root.join("profiles").join("a.conf")).map_err(|e| e.to_string())?;
+    let mut absent = ProductChain::new(&owner, deployment, "a", config);
+    expect(
+        "absent profile",
+        absent.bootstrap(&spec, &staging),
+        Err(StepError::Unavailable(Seam::Configuration)),
+    )?;
+    expect(
+        "absent holds nothing",
+        absent.spine().held().is_none(),
+        true,
+    )?;
+    Ok(())
+}
+
 fn scenarios(r: &mut Resources) -> LabResult<()> {
     let (bytes, _) = fixture();
     println!("operational_lab: configuration_unavailable");
@@ -603,6 +783,8 @@ fn scenarios(r: &mut Resources) -> LabResult<()> {
     blocked_then_stopped(r, &config, &image)?;
     println!("operational_lab: stop_fault");
     stop_fault(r, &config, &image)?;
+    println!("operational_lab: spine_entry");
+    spine_entry(r)?;
     Ok(())
 }
 
@@ -618,6 +800,6 @@ pub(crate) fn run() -> LabResult<()> {
     outcome?;
     cleaned?;
     expect("threads at exit", threads()?, "1".to_owned())?;
-    println!("operational_lab: 4 scenarios passed");
+    println!("operational_lab: 5 scenarios passed");
     Ok(())
 }

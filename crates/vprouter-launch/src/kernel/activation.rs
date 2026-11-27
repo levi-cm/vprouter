@@ -127,6 +127,23 @@ impl PublicAudit {
             public: None,
         }
     }
+    /// A widened audit over real, already-collected public parts, for the
+    /// privileged `ladder_lab`. It mints no verdict: the baseline still has to
+    /// accept the evidence, and the evidence came from
+    /// `BoundLinks::observe_public_evidence` in a live chain.
+    #[cfg(test)]
+    pub(crate) fn lab_observed(
+        digest: [u8; 32],
+        observed_at: f64,
+        baseline: vprouter_network::PublicBaseline,
+        evidence: vprouter_network::PublicEvidence,
+    ) -> Self {
+        Self {
+            digest,
+            observed_at,
+            public: Some(Public { baseline, evidence }),
+        }
+    }
 }
 
 fn network(e: vprouter_network::Error) -> ActivationError {

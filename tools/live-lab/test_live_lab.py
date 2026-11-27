@@ -1606,6 +1606,50 @@ class DeployUppercasePhaseTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "ADMISSION_REFUSED")
 
 
+class DeployStartTests(unittest.TestCase):
+    """The start step must distinguish a refused start from a quiet owner."""
+
+    def test_the_sampler_waits_for_the_manager_before_t0(self):
+        runit = ll_deploy.start_and_sample_script("runit", DEPLOY_DIGEST, 10)
+        # runsvdir rescans on a timer; `sv up` before that fails silently.
+        self.assertLess(runit.index("supervise/ok"), runit.index("T0"))
+        self.assertIn("scan=ready", runit)
+        systemd = ll_deploy.start_and_sample_script("systemd", DEPLOY_DIGEST, 10)
+        self.assertLess(systemd.index("LoadState"), systemd.index("T0"))
+        for body in (runit, systemd):
+            self.assertEqual(_sh_n(body), 0, body)
+            # The start's exit status must reach the transcript.
+            self.assertIn("start_rc=$?", body)
+            self.assertNotIn("|| true", body)
+
+    def test_a_refused_start_is_not_reported_as_a_quiet_owner(self):
+        timeline = ll_deploy.parse_samples(
+            "SCAN 1.0 ready\n"
+            "START 1.5 rc=1 warning: unable to open supervise/ok\n"
+            "T0 2.0\nS 2.5 -\nEND 3.0\n")
+        self.assertEqual(timeline["scan"], "ready")
+        self.assertEqual(timeline["start_rc"], 1)
+        self.assertEqual(timeline["start_output"], "warning: unable to open supervise/ok")
+        decision = ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline})
+        self.assertEqual(decision["verdict"], "START_FAILED")
+        self.assertIn("rc=1", decision["problems"][0])
+
+    def test_a_manager_that_never_scanned_is_its_own_verdict(self):
+        timeline = ll_deploy.parse_samples(
+            "SCAN 1.0 timeout\nSTART 1.5 rc=0 \nT0 2.0\nS 2.5 -\nEND 3.0\n")
+        decision = ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline})
+        self.assertEqual(decision["verdict"], "START_FAILED")
+        self.assertIn("did not pick the service up", decision["problems"][0])
+
+    def test_a_clean_start_leaves_the_verdict_to_the_owner(self):
+        timeline = ll_deploy.parse_samples(BLOCKED_RUN)
+        self.assertIn(timeline["scan"], (None, "ready"))
+        self.assertIn(timeline["start_rc"], (None, 0))
+        self.assertEqual(
+            ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline})["verdict"],
+            "BLOCKED_AS_EXPECTED")
+
+
 class DeployLoadTests(unittest.TestCase):
     """The synthetic load must expire by itself and be stopped by pid."""
 

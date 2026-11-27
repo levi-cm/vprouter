@@ -412,19 +412,39 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
     paths = runtime_paths(digest)
     unit = service_name(manager, digest)
     if manager == "systemd":
-        start = f"systemctl start --no-block {shlex.quote(unit)} || true"
+        start = f"systemctl start --no-block {shlex.quote(unit)}"
         view = (f"systemctl show -p ActiveState -p SubState -p NRestarts "
                 f"-p WatchdogTimestampMonotonic -p ExecMainPID -p Result --value "
                 f"{shlex.quote(unit)} | tr '\\n' ' '")
+        ready = (f"[ \"$(systemctl show -p LoadState --value {shlex.quote(unit)} "
+                 f"2>/dev/null)\" = loaded ]")
     else:
-        start = f"sv -w 1 up {shlex.quote(unit)} >/dev/null 2>&1 || true"
+        # No `-w`: `sv up` then reports whether the control fifo accepted the
+        # command, which is the thing worth failing on. `-w 1` would instead
+        # time out whenever a loaded guest needs more than a second to start,
+        # and that is a measurement, not an error.
+        start = f"sv up {shlex.quote(unit)}"
         view = f"sv status {shlex.quote(unit)} 2>&1 | head -2 | tr '\\n' ' '"
+        # runsvdir rescans its directory on a timer, and `sv up` on a service it
+        # has not picked up yet fails with "unable to open supervise/ok".
+        # Waiting for the control fifo before T0 keeps the scan delay out of the
+        # measured startup window and turns a silent race into a recorded fact.
+        ready = f"[ -e /etc/sv/{shlex.quote(unit)}/supervise/ok ]"
     return (
         "#!/bin/sh\n"
         "set -u\n"
         f"status={shlex.quote(paths['status'])}\n"
+        "scan=timeout\n"
+        f"scan_end=$(awk 'BEGIN{{printf \"%d\", systime() + {SCAN_BOUND_SECONDS}}}')\n"
+        "while [ \"$(date +%s)\" -le \"$scan_end\" ]; do\n"
+        f"  if {ready}; then scan=ready; break; fi\n"
+        "  sleep 0.5\n"
+        "done\n"
+        "printf 'SCAN %s %s\\n' \"$(date +%s.%N)\" \"$scan\"\n"
         f"printf 'T0 %s\\n' \"$(date +%s.%N)\"\n"
-        f"{start}\n"
+        f"start_out=$({start} 2>&1) && start_rc=0 || start_rc=$?\n"
+        "printf 'START %s rc=%s %s\\n' \"$(date +%s.%N)\" \"$start_rc\" "
+        "\"$(printf '%s' \"$start_out\" | tr '\\n' ' ')\"\n"
         f"end=$(awk 'BEGIN{{printf \"%d\", systime() + {int(seconds)}}}')\n"
         "i=0\n"
         "while [ \"$(date +%s)\" -le \"$end\" ]; do\n"
@@ -450,9 +470,16 @@ def parse_samples(text):
     independent of host clocks and ssh latency.
     """
     t0, samples, manager_views, end = None, [], [], None
+    scan, start = None, {}
     for line in text.splitlines():
         parts = line.split(" ", 2)
-        if parts[0] == "T0" and len(parts) >= 2:
+        if parts[0] == "SCAN" and len(parts) == 3:
+            scan = parts[2].strip()
+        elif parts[0] == "START" and len(parts) == 3:
+            code, _, output = parts[2].strip().partition(" ")
+            start = {"rc": int(code[3:]) if code.startswith("rc=") and code[3:].isdigit()
+                     else None, "output": output.strip()}
+        elif parts[0] == "T0" and len(parts) >= 2:
             t0 = float(parts[1])
         elif parts[0] == "END" and len(parts) >= 2:
             end = float(parts[1])
@@ -508,6 +535,11 @@ def parse_samples(text):
     reasons_by_phase = {phase: sorted(values) for phase, values in reasons_by_phase.items()}
     return {
         "samples": len(samples),
+        # Recorded, not asserted: a manager that never accepted the start
+        # command must not be reported as an owner that never published.
+        "scan": scan,
+        "start_rc": start.get("rc"),
+        "start_output": start.get("output"),
         "window_s": None if end is None else round(end - t0, 2),
         "unparsable": sum(1 for s in samples if s.get("unparsable")),
         # The two measured numbers. `first_status_s` is the owner reaching
@@ -568,6 +600,11 @@ def republish_cadence(documents):
                      "within_heartbeat": max(intervals) < HEARTBEAT_SECONDS,
                      "within_watchdog": max(intervals) < WATCHDOG_SECONDS})
     return body
+
+
+#: How long the sampler waits for the manager to have the service before it
+#: starts it. runsvdir's scan interval is 5 s; a systemd reload is immediate.
+SCAN_BOUND_SECONDS = 60
 
 
 #: Upper bound on the synthetic load. The router guests have two vcpus; more
@@ -878,8 +915,16 @@ def verdict(record):
         return {"verdict": "INSTALL_FAILED", "problems": problems + install.get("problems", [])}
     reasons = timeline.get("reasons") or []
     phases = timeline.get("phases") or []
+    if timeline.get("scan") == "timeout":
+        problems.append("the manager did not pick the service up within "
+                        f"{SCAN_BOUND_SECONDS}s")
+    if timeline.get("start_rc") not in (0, None):
+        problems.append(f"the start command failed with rc={timeline['start_rc']}: "
+                        f"{timeline.get('start_output')!r}")
     blocked_reasons = (timeline.get("reasons_by_phase") or {}).get("blocked") or []
-    if timeline.get("supervised_s") is not None:
+    if timeline.get("scan") == "timeout" or timeline.get("start_rc") not in (0, None):
+        state = "START_FAILED"
+    elif timeline.get("supervised_s") is not None:
         state = "SUPERVISED"
     elif "blocked" in phases and blocked_reasons and all(map(typed_seam, blocked_reasons)):
         state = "BLOCKED_AS_EXPECTED"

@@ -1207,6 +1207,14 @@ class DeployInstallerTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, f"{name}: {done.stderr}")
                 self.assertEqual(ll_deploy.secret_free(body), [])
 
+    def test_the_crash_waits_for_a_new_invocation_id(self):
+        for manager in ("runit", "systemd"):
+            crash = ll_deploy.crash_script(manager, DEPLOY_DIGEST)
+            # A pid change alone would also match a respawned log service.
+            self.assertIn("new_invocation_at", crash)
+            self.assertIn('[ "$inv_after" != "${inv_before:-}" ]', crash)
+            self.assertIn("after_comm", crash)
+
     def test_crash_and_stop_scripts_only_touch_this_deployment(self):
         for manager in ("runit", "systemd"):
             crash = ll_deploy.crash_script(manager, DEPLOY_DIGEST)

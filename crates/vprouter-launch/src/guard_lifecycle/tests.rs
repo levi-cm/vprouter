@@ -1120,8 +1120,10 @@ fn product_staging_and_custody_steps_block_on_their_own_seams() {
         Err(StepError::Failed(_))
     ));
 
-    // The product chain: Bootstrap and Activation are blocked on owner
-    // accessors, and its stop half holds nothing.
+    // The product chain (W4-C `ProductChain`): Bootstrap re-reads the
+    // protected CONFIG itself (absent here: `configured` feeds only the
+    // Product's read), Activation is blocked on custody, and its stop half
+    // holds nothing. Its spine refusals are in `chain.rs`/`spine.rs`.
     let owner = FakeOwner::default();
     let loaded = product::Loaded::default();
     let (bytes, deployment) = spec_config(None);
@@ -1132,7 +1134,7 @@ fn product_staging_and_custody_steps_block_on_their_own_seams() {
     assert_eq!(p.step(GuardStep::Staging), Ok(Advance::Done));
     assert_eq!(
         p.step(GuardStep::Bootstrap),
-        unavailable(Seam::OwnerCustody)
+        unavailable(Seam::Configuration)
     );
     assert_eq!(p.step(GuardStep::Activation), unavailable(Seam::Custody));
     assert_eq!(p.step(GuardStep::Operation), unavailable(Seam::Custody));

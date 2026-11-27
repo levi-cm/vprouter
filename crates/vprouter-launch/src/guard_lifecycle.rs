@@ -13,6 +13,7 @@ use super::Result;
 use super::guard_link::OwnerLink;
 use super::owner::GuardOwner;
 
+pub(crate) mod chain;
 pub(crate) mod engine;
 #[cfg(test)]
 pub(crate) mod lab;

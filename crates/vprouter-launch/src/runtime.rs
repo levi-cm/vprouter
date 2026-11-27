@@ -23,6 +23,7 @@
 pub(crate) mod admission;
 pub(crate) mod argv;
 pub(crate) mod child;
+pub(crate) mod container;
 pub(crate) mod control;
 pub(crate) mod dir;
 pub(crate) mod guard;

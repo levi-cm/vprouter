@@ -249,8 +249,9 @@ impl Start for ProductStart {
         let container = staging::container(&self.digest, record);
         replay::replay(record, &self.scope_parent, container)
     }
-    fn container(&mut self, _outcome: Outcome) -> std::result::Result<(), Blocked> {
-        Err(Unavailable(Seam::Lifecycle).blocked())
+    fn container(&mut self, outcome: Outcome) -> std::result::Result<(), Blocked> {
+        let store = self.store()?;
+        super::container::product(&self.digest, self.record.as_ref(), &store, outcome)
     }
     fn executors(&mut self) -> std::result::Result<(), Blocked> {
         Err(Unavailable(Seam::GuardExecutors).blocked())

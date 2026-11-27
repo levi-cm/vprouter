@@ -12,10 +12,11 @@
 //! | *         | *        | unreadable  | *         | Blocked(ambiguous_resources)    |
 //! | *         | *        | *           | foreign   | Blocked(ambiguous_resources)    |
 //! | none      | *        | populated   | *         | Blocked(ambiguous_resources)    |
-//! | none      | *        | absent/quiet| *         | Fresh                           |
+//! | none      | *        | absent/quiet| absent    | Fresh                           |
+//! | none      | *        | absent/quiet| stopped/running | RestartContainer (6b verifies the pair and object) |
 //! | terminal/live | previous | populated | *       | Blocked (contradiction)         |
 //! | terminal/live | previous | absent/quiet | *    | TerminalByReboot                |
-//! | terminal  | same     | populated   | *         | WaitOldScopes{kill after deadline} |
+//! | terminal  | same     | populated   | *         | WaitOldScopes; Blocked at deadline without proven drain |
 //! | live      | same     | populated   | *         | WaitOldScopes{no kill}; Blocked at deadline |
 //! | terminal/live | same | absent/quiet | stopped/running | RestartContainer         |
 //! | terminal/live | same | absent/quiet | absent  | Fresh                           |
@@ -34,7 +35,7 @@ pub(crate) const WAIT_OLD_SCOPES: Duration = Duration::from_secs(90);
 pub(crate) enum Journal {
     /// No durable record for this deployment.
     None,
-    /// The last record is terminal (clean stop or completed stop sequence).
+    /// A proven completed terminal sequence. BeginTerminal alone is live.
     Terminal,
     /// The last record is a live (non-terminal) generation.
     Live,
@@ -110,6 +111,8 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
         (Journal::None, _) => {
             if populated {
                 Blocked
+            } else if i.container != Container::Absent {
+                RestartContainer
             } else {
                 Fresh
             }
@@ -121,7 +124,10 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
         (journal, Boot::Same) => {
             if populated {
                 let kill = journal == Journal::Terminal;
-                if i.deadline_passed && !kill {
+                // A deadline and a history classification are never native stop
+                // authority. If an original scope is still populated at the
+                // deadline, refuse until a recovery stop can prove its drain.
+                if i.deadline_passed {
                     Blocked
                 } else {
                     WaitOldScopes {
@@ -136,6 +142,54 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
         }
         (Journal::Ambiguous, _) => Blocked,
     }
+}
+
+/// A wait belongs to the recorded boot and the original lifecycle scope set.
+/// The manager may restart the owner at its 60 s readiness bound. Keep the
+/// first observation in the deployment's private /run directory so another
+/// invocation cannot renew the 90 s wait. This stamp only measures time.
+pub(super) fn wait_elapsed(
+    dir: &super::dir::RuntimeDir,
+    key: &str,
+    now: Duration,
+) -> Result<bool, super::status::Blocked> {
+    use super::status::Blocked::Ambiguous;
+    const FILE: &str = "old-scopes-wait.json";
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stamp {
+        lifecycle_set: String,
+        first_boottime: Duration,
+    }
+    // Serialize the first observation even if two manager invocations
+    // overlap. A fresh open-file description releases the lock on return.
+    let lock = rustix::fs::openat(
+        dir.fd(),
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| Ambiguous)?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| Ambiguous)?;
+    if let Some(bytes) = dir.read_small(FILE).map_err(|_| Ambiguous)? {
+        let stamp: Stamp = serde_json::from_slice(&bytes).map_err(|_| Ambiguous)?;
+        if !super::super::spec::digest(&stamp.lifecycle_set) {
+            return Err(Ambiguous);
+        }
+        if stamp.lifecycle_set == key {
+            let age = now.checked_sub(stamp.first_boottime).ok_or(Ambiguous)?;
+            return Ok(age >= WAIT_OLD_SCOPES);
+        }
+    }
+    let bytes = serde_json::to_vec(&Stamp {
+        lifecycle_set: key.into(),
+        first_boottime: now,
+    })
+    .map_err(|_| Ambiguous)?;
+    dir.write_atomic(FILE, &bytes, 0o600)
+        .map_err(|_| Ambiguous)?;
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -198,14 +252,18 @@ mod tests {
             return Blocked;
         }
         if i.journal == Journal::None {
-            return if quiet { Fresh } else { Blocked };
+            return match (quiet, i.container) {
+                (false, _) => Blocked,
+                (true, Container::Absent) => Fresh,
+                (true, _) => RestartContainer,
+            };
         }
         if i.boot == Boot::Previous {
             return if quiet { TerminalByReboot } else { Blocked };
         }
         if !quiet {
             return match (i.journal, i.deadline_passed) {
-                (Journal::Terminal, _) => WaitOldScopes {
+                (Journal::Terminal, false) => WaitOldScopes {
                     kill_at_deadline: true,
                 },
                 (_, false) => WaitOldScopes {
@@ -248,6 +306,46 @@ mod tests {
     }
 
     #[test]
+    fn wait_deadline_survives_reopen_and_only_a_new_generation_gets_a_new_window() {
+        use super::super::dir::{
+            RuntimeDir,
+            tests::{D, Scratch},
+        };
+        let scratch = Scratch::new("wait");
+        let dir = || RuntimeDir::at(&scratch.runtime(), D).unwrap();
+        let key = "a".repeat(64);
+        let start = Duration::from_secs(100);
+        assert_eq!(wait_elapsed(&dir(), &key, start), Ok(false));
+        assert_eq!(
+            wait_elapsed(
+                &dir(),
+                &key,
+                start + WAIT_OLD_SCOPES - Duration::from_nanos(1)
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &key, start + WAIT_OLD_SCOPES),
+            Ok(true)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &key, Duration::ZERO),
+            Err(super::super::status::Blocked::Ambiguous)
+        );
+        assert_eq!(
+            wait_elapsed(&dir(), &"b".repeat(64), start + WAIT_OLD_SCOPES),
+            Ok(false)
+        );
+        dir()
+            .write_atomic("old-scopes-wait.json", b"{", 0o600)
+            .unwrap();
+        assert_eq!(
+            wait_elapsed(&dir(), &key, start),
+            Err(super::super::status::Blocked::Ambiguous)
+        );
+    }
+
+    #[test]
     fn invariants_hold_for_every_input() {
         for i in all() {
             let got = reconcile(i);
@@ -266,8 +364,8 @@ mod tests {
                 assert_eq!(i.journal, Journal::Terminal);
                 assert_eq!(i.boot, Boot::Same);
             }
-            // Bounded: past the deadline a live generation never waits again.
-            if i.deadline_passed && i.journal != Journal::Terminal {
+            // Bounded: no generation waits again at or after the deadline.
+            if i.deadline_passed {
                 assert!(!matches!(got, Outcome::WaitOldScopes { .. }), "{i:?}");
             }
             // Anything unreadable or foreign blocks.
@@ -277,13 +375,13 @@ mod tests {
             {
                 assert_eq!(got, Outcome::Blocked);
             }
-            // A restart needs a container and a same-boot journal.
+            // A restart needs a staged object and no old-boot journal.
             if got == Outcome::RestartContainer {
                 assert!(matches!(
                     i.container,
                     Container::Stopped | Container::Running
                 ));
-                assert_eq!(i.boot, Boot::Same);
+                assert!(i.journal == Journal::None || i.boot == Boot::Same);
             }
         }
         assert_eq!(WAIT_OLD_SCOPES, Duration::from_secs(90));

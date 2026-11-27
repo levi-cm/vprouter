@@ -80,12 +80,69 @@ impl Query {
         }
         Ok(c)
     }
+    /// Recovery GET on the exact staged ID or the deterministic gateway name.
+    /// Only Docker's matching not-found reply certifies absence. Resolve a
+    /// name to a full ID inside the confined reader before it can be used.
+    pub fn gateway(
+        &mut self,
+        name: &super::lifecycle::ContainerName,
+        id: Option<&super::lifecycle::ContainerId>,
+    ) -> Result<Option<LaunchContainer>> {
+        let selector = id.map_or(name.as_str(), super::lifecycle::ContainerId::as_str);
+        self.version()?;
+        let fd = self.sockets.pop_front().ok_or(Error::DockerProtocol)?;
+        let request = format!(
+            "GET {API}/containers/{selector}/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        );
+        let (status, bytes) = exchange(&fd, request.as_bytes(), self.end, &[200, 404])?;
+        let result = gateway_reply(status, &bytes, name, id)?;
+        check(self.end)?;
+        Ok(result)
+    }
     pub fn finish(self) -> Result<()> {
         check(self.end)?;
         if !self.sockets.is_empty() {
             return Err(Error::DockerProtocol);
         }
         Ok(())
+    }
+}
+fn gateway_reply(
+    status: u16,
+    bytes: &[u8],
+    name: &super::lifecycle::ContainerName,
+    id: Option<&super::lifecycle::ContainerId>,
+) -> Result<Option<LaunchContainer>> {
+    #[derive(serde::Deserialize)]
+    struct Missing {
+        message: super::InputString,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Named {
+        name: super::InputString,
+        id: super::InputString,
+    }
+    match status {
+        404 => {
+            let missing: Missing = super::managed_json::decode(bytes)?;
+            let selector = id.map_or(name.as_str(), super::lifecycle::ContainerId::as_str);
+            if missing.message.as_str() != format!("No such container: {selector}") {
+                return Err(Error::DockerHttpFailure);
+            }
+            Ok(None)
+        }
+        200 => {
+            let named: Named = super::managed_json::decode(bytes)?;
+            if named.name.as_str().strip_prefix('/') != Some(name.as_str())
+                || !super::id(named.id.as_str())
+                || id.is_some_and(|expected| named.id != expected.as_str())
+            {
+                return Err(Error::InvalidInventory);
+            }
+            super::managed_json::decode(bytes).map(Some)
+        }
+        _ => Err(Error::DockerHttpFailure),
     }
 }
 pub(super) fn check(end: f64) -> Result<()> {
@@ -174,6 +231,42 @@ pub(super) fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absence_requires_the_exact_gateway_selector_and_a_framed_not_found() {
+        use super::super::lifecycle::{ContainerId, ContainerName};
+        let name = ContainerName::parse("gateway-one").unwrap();
+        let id = ContainerId::parse(&"d".repeat(64)).unwrap();
+        let response = |selector: &str| format!(r#"{{"message":"No such container: {selector}"}}"#);
+        for selected in [None, Some(&id)] {
+            let matching = selected.map_or(name.as_str(), ContainerId::as_str);
+            assert!(matches!(
+                gateway_reply(404, response(matching).as_bytes(), &name, selected),
+                Ok(None)
+            ));
+            for (status, body) in [
+                (404, response("other")),
+                (404, "{".into()),
+                (500, response(matching)),
+                (200, response(matching)),
+            ] {
+                assert!(gateway_reply(status, body.as_bytes(), &name, selected).is_err());
+            }
+        }
+        for (returned_name, returned_id) in [
+            ("/gateway-one-extra", id.as_str()),
+            ("gateway-one", id.as_str()),
+            ("/gateway-one", "d"),
+            ("/gateway-one", &"c".repeat(64)),
+        ] {
+            let bytes =
+                serde_json::to_vec(&serde_json::json!({"Name": returned_name, "Id": returned_id}))
+                    .unwrap();
+            assert_eq!(
+                gateway_reply(200, &bytes, &name, Some(&id)).err(),
+                Some(Error::InvalidInventory)
+            );
+        }
+    }
     /// The read path's status policy, so each case below reads as it did
     /// before the write verbs needed a parameterised accept set.
     fn body(wire: &[u8]) -> Result<Zeroizing<Vec<u8>>> {

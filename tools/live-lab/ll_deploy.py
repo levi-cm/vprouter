@@ -418,6 +418,12 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
                 f"{shlex.quote(unit)} | tr '\\n' ' '")
         ready = (f"[ \"$(systemctl show -p LoadState --value {shlex.quote(unit)} "
                  f"2>/dev/null)\" = loaded ]")
+        # StartLimitBurst=3 over StartLimitIntervalSec=60: an owner that
+        # already failed three times fast leaves the unit refusing to start at
+        # all ("Start request repeated too quickly"), and that refusal would be
+        # recorded as this run's startup behaviour. Clearing the counter is not
+        # a relaxation of anything - the limit is still the unit's own.
+        prepare = f"systemctl reset-failed {shlex.quote(unit)} >/dev/null 2>&1 || true\n"
     else:
         # No `-w`: `sv up` then reports whether the control fifo accepted the
         # command, which is the thing worth failing on. `-w 1` would instead
@@ -430,6 +436,7 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
         # Waiting for the control fifo before T0 keeps the scan delay out of the
         # measured startup window and turns a silent race into a recorded fact.
         ready = f"[ -e /etc/sv/{shlex.quote(unit)}/supervise/ok ]"
+        prepare = ""
     return (
         "#!/bin/sh\n"
         "set -u\n"
@@ -441,6 +448,7 @@ def start_and_sample_script(manager, digest, seconds=OBSERVE_SECONDS,
         "  sleep 0.5\n"
         "done\n"
         "printf 'SCAN %s %s\\n' \"$(date +%s.%N)\" \"$scan\"\n"
+        f"{prepare}"
         f"printf 'T0 %s\\n' \"$(date +%s.%N)\"\n"
         f"start_out=$({start} 2>&1) && start_rc=0 || start_rc=$?\n"
         "printf 'START %s rc=%s %s\\n' \"$(date +%s.%N)\" \"$start_rc\" "

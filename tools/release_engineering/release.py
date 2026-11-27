@@ -116,8 +116,20 @@ def services(manager, deployment, release):
         # `%i` is the owner digest, so this deployment instantiates exactly
         # `vprouter-v2-owner@<d>.service`. `verify_owner_service`
         # (crates/vprouter-launch/src/supervision/systemd.rs:43-76) requires
-        # that unit's control group to be `/system.slice/<unit>`, so there is
-        # deliberately no `Slice=`, and it requires `KillMode=control-group`.
+        # that unit's control group to be `/system.slice/<unit>` exactly, and
+        # `Domains::verify_owner` (supervision.rs:491-499) requires the owner's
+        # own `/proc/self/cgroup` to be `0::/system.slice/<unit>`.
+        #
+        # `Slice=system.slice` is therefore load-bearing and NOT redundant.
+        # systemd places an instance of a template in a slice derived from the
+        # template's prefix, not in `system.slice`: measured on Debian 13 with
+        # systemd 257, a unit file carrying no `Slice=` put the owner in
+        # `/system.slice/system-vprouter\x2dv2\x2downer.slice/<unit>`, and the
+        # owner exited 1 at `detect: UnsupportedPlatform` before it had
+        # published anything (WP-T, live R2). Naming the slice explicitly is
+        # what makes the product's own requirement hold.
+        #
+        # `KillMode=control-group` is required by the same readback.
         #
         # Deliberately absent, because `role_credentials` for `HostRole::Setup`
         # (crates/vprouter-launch/src/process.rs) demands `NoNewPrivs: 0`,
@@ -144,7 +156,7 @@ def services(manager, deployment, release):
                 '[Service]\nType=notify\nNotifyAccess=main\nWatchdogSec=90\n'
                 'ExecStart=' + owner + ' run --manager systemd --deployment %i\n'
                 'ExecStopPost=' + owner + ' finish --manager systemd --deployment %i\n'
-                'User=root\nGroup=root\n'
+                'User=root\nGroup=root\nSlice=system.slice\n'
                 'Restart=on-failure\nRestartSec=5\n'
                 'TimeoutStartSec=' + str(OWNER_START_TIMEOUT_SECONDS) +
                 '\nTimeoutStopSec=' + str(OWNER_STOP_TIMEOUT_SECONDS) +
@@ -156,6 +168,8 @@ def services(manager, deployment, release):
                     (OWNER_START_TIMEOUT_SECONDS, OWNER_STOP_TIMEOUT_SECONDS)),
                 'owner start/stop timeouts must stay bounded')
         require('[Install]' not in unit, 'owner unit must not be enableable')
+        require('\nSlice=system.slice\n' in unit,
+                'owner unit must pin the slice the product verifies')
         add('/etc/systemd/system/vprouter-v2-owner@.service', unit)
     else:
         # `RunitPaths::product` (crates/vprouter-launch/src/supervision/runit.rs:61-65)

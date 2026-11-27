@@ -1618,9 +1618,20 @@ class DeployStartTests(unittest.TestCase):
         self.assertLess(systemd.index("LoadState"), systemd.index("T0"))
         for body in (runit, systemd):
             self.assertEqual(_sh_n(body), 0, body)
-            # The start's exit status must reach the transcript.
+            # The start's exit status must reach the transcript, so the
+            # start line itself must not swallow it.
             self.assertIn("start_rc=$?", body)
-            self.assertNotIn("|| true", body)
+            start = [line for line in body.splitlines() if line.startswith("start_out=")]
+            self.assertEqual(len(start), 1, body)
+            self.assertNotIn("|| true", start[0])
+
+    def test_a_poisoned_systemd_start_limit_is_cleared_before_t0(self):
+        systemd = ll_deploy.start_and_sample_script("systemd", DEPLOY_DIGEST, 10)
+        self.assertIn("systemctl reset-failed", systemd)
+        self.assertLess(systemd.index("reset-failed"), systemd.index("T0"))
+        # runit has no start limit, so there is nothing to clear there.
+        self.assertNotIn("reset-failed",
+                         ll_deploy.start_and_sample_script("runit", DEPLOY_DIGEST, 10))
 
     def test_a_refused_start_is_not_reported_as_a_quiet_owner(self):
         timeline = ll_deploy.parse_samples(

@@ -37,6 +37,7 @@ GOLDEN_UNIT = (
     'ExecStopPost=' + OWNER + ' finish --manager systemd --deployment %i\n'
     'User=root\n'
     'Group=root\n'
+    'Slice=system.slice\n'
     'Restart=on-failure\n'
     'RestartSec=5\n'
     'TimeoutStartSec=30\n'
@@ -135,14 +136,20 @@ class Services(unittest.TestCase):
             with self.subTest(absent=absent):
                 self.assertNotIn(absent, text)
         # ProtectControlGroups= would break WP-A's cgroupfs removal probe;
-        # Slice= would move the owner out of /system.slice/<unit>, which
-        # `verify_owner_service` requires; KillSignal=SIGKILL and Delegate=
-        # belong to the transient role scopes only (P55 §3.3); and stopping
-        # is reported by ExecStopPost, never by an ExecStop= command.
-        for absent in ('ProtectControlGroups=', 'Slice=', 'KillSignal=', 'Delegate=',
+        # KillSignal=SIGKILL and Delegate= belong to the transient role scopes
+        # only (P55 §3.3); and stopping is reported by ExecStopPost, never by
+        # an ExecStop= command.
+        for absent in ('ProtectControlGroups=', 'KillSignal=', 'Delegate=',
                        'ExecStop=', '/usr/bin/false'):
             with self.subTest(absent=absent):
                 self.assertNotIn(absent, text)
+        # `Slice=system.slice` is required, not forbidden: systemd derives a
+        # template instance's default slice from the template prefix, so
+        # without this line the owner lands in
+        # `/system.slice/system-vprouter\\x2dv2\\x2downer.slice/<unit>` and
+        # `Domains::verify_owner` refuses it as UnsupportedPlatform (measured
+        # on Debian 13 / systemd 257, live R2).
+        self.assertIn('\nSlice=system.slice\n', text)
 
     def test_runit_generates_exactly_the_golden_owner_service_directory(self):
         files = self.generated('runit')

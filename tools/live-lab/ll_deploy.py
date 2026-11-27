@@ -1206,6 +1206,7 @@ def collect_script(manager, digest, release_name, log_offset=None,
         ("lsm", "cat /sys/kernel/security/lsm"),
         ("docker-default", "grep -Fx 'docker-default (enforce)' /sys/kernel/security/apparmor/profiles"),
         ("docker-security", "docker info --format '{{json .SecurityOptions}}'"),
+        ("docker-driver-status", "docker info --format '{{json .DriverStatus}}'"),
         ("runtime-dir", f"stat -c '%n %a %U:%G %F' {shlex.quote(paths['dir'])} "
                         f"{shlex.quote(paths['status'])} {shlex.quote(paths['supervision'])} "
                         f"{shlex.quote(paths['invocation'])} {shlex.quote(paths['control'])} "
@@ -1822,9 +1823,11 @@ def verdict(record):
     # the same `guard_unavailable`, and the installed tables are the only thing
     # that tells them apart. Missing evidence is a failure, never a pass.
     quarantine = record.get("quarantine")
-    if state in ("BLOCKED_AS_EXPECTED", "SUPERVISED") and quarantine is not None \
-            and not quarantine.get("installed"):
-        state = f"{state}_WITHOUT_QUARANTINE"
+    if state in ("BLOCKED_AS_EXPECTED", "SUPERVISED"):
+        if not (quarantine or {}).get("installed"):
+            state += "_WITHOUT_QUARANTINE"
+        elif not record.get("apparmor_enforced"):
+            state += "_WITHOUT_APPARMOR"
     for phase in timeline.get("unknown_phases") or []:
         problems.append(f"status document carries an unknown phase {phase!r}")
     cadence = timeline.get("republish") or {}

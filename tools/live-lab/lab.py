@@ -654,8 +654,7 @@ def main(argv: list | None = None) -> int:
                     args.image, args.pin, args.release, args.observe, args.keep,
                     args.load)
             _print(out)
-            return 0 if (out["apparmor_enforced"] and out["verdict"]["verdict"]
-                         in ("BLOCKED_AS_EXPECTED", "SUPERVISED")) else 1
+            return 0 if out["verdict"]["verdict"] in ("BLOCKED_AS_EXPECTED", "SUPERVISED") else 1
         elif args.cmd == "measure":
             sys.stdout.write(cmd_measure(lab, args.guest))
         elif args.cmd == "report":

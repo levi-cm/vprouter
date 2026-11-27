@@ -1002,6 +1002,7 @@ class FakeGuest:
                 "\n===== lsm\ncapability,apparmor"
                 "\n===== docker-default\ndocker-default (enforce)"
                 '\n===== docker-security\n["name=apparmor","name=cgroupns"]'
+                '\n===== docker-driver-status\n[["driver-type","io.containerd.snapshotter.v1"]]'
                 "\n===== cli-status\n{\"phase\": \"BLOCKED\"}"
                 "\n===== cgroup-leaves\n# vprouter-v2/x/owner\n900"
                 "\n===== nft-tables\n" + "\n".join(tables) +
@@ -1033,6 +1034,7 @@ class DeployContractTests(unittest.TestCase):
                 "docker-security": '["name=apparmor","name=cgroupns"]'}
         for manager in ll_deploy.MANAGERS.values():
             script = ll_deploy.collect_script(manager, DEPLOY_DIGEST, "lab-1")
+            self.assertIn("docker info --format '{{json .DriverStatus}}'", script)
             for name in good:
                 self.assertIn(name, script)
         self.assertTrue(ll_deploy.apparmor_enforced(good))
@@ -1556,8 +1558,9 @@ class DeployTimelineTests(unittest.TestCase):
 class DeployVerdictTests(unittest.TestCase):
     """A typed BLOCKED from an unlanded seam is today's pass."""
 
-    def verdict(self, transcript, install_ok=True, quarantine=True):
+    def verdict(self, transcript, install_ok=True, quarantine=True, apparmor=True):
         record = {"install": {"ok": install_ok, "problems": []},
+                  "apparmor_enforced": apparmor,
                   "timeline": ll_deploy.parse_samples(transcript), "problems": []}
         if quarantine is not None:
             record["quarantine"] = {"installed": quarantine, "problems":
@@ -1581,12 +1584,12 @@ class DeployVerdictTests(unittest.TestCase):
             quarantine=False)
         self.assertEqual(result["verdict"], "SUPERVISED_WITHOUT_QUARANTINE")
 
-    def test_an_absent_quarantine_section_leaves_the_verdict_alone(self):
-        # A run that died before anything was collected has no evidence either
-        # way; its verdict comes from the phase it reached, not from a guess.
+    def test_missing_platform_readbacks_do_not_pass(self):
         result = self.verdict(BLOCKED_RUN, quarantine=None)
-        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
+        self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED_WITHOUT_QUARANTINE")
         self.assertIsNone(result["quarantine_installed"])
+        self.assertEqual(self.verdict(BLOCKED_RUN, apparmor=False)["verdict"],
+                         "BLOCKED_AS_EXPECTED_WITHOUT_APPARMOR")
 
     def test_blocked_on_the_unlanded_seam_is_the_expected_result(self):
         result = self.verdict(BLOCKED_RUN)
@@ -1812,6 +1815,7 @@ class DeployUppercasePhaseTests(unittest.TestCase):
 
     def test_the_live_shape_scores_as_the_expected_blocked_result(self):
         result = ll_deploy.verdict({"install": {"ok": True, "problems": []},
+                                    "quarantine": {"installed": True}, "apparmor_enforced": True,
                                     "timeline": ll_deploy.parse_samples(self.LIVE),
                                     "problems": []})
         self.assertEqual(result["verdict"], "BLOCKED_AS_EXPECTED")
@@ -1894,7 +1898,8 @@ class DeployStartTests(unittest.TestCase):
         self.assertIn(timeline["scan"], (None, "ready"))
         self.assertIn(timeline["start_rc"], (None, 0))
         self.assertEqual(
-            ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline})["verdict"],
+            ll_deploy.verdict({"install": {"ok": True}, "timeline": timeline,
+                               "quarantine": {"installed": True}, "apparmor_enforced": True})["verdict"],
             "BLOCKED_AS_EXPECTED")
 
 
@@ -1943,7 +1948,7 @@ class DeployCollectionTests(unittest.TestCase):
         sections = ll_deploy.parse_sections(FakeGuest()._collected())
         self.assertEqual(sorted(sections),
                          ["allocation-record", "cgroup-leaves", "cli-status", "cli-validate",
-                          "docker-default", "docker-security", "lsm",
+                          "docker-default", "docker-driver-status", "docker-security", "lsm",
                           "nft-tables", "profile-shape", "staged-pair", "status-json",
                           "supervision-json", "vprouter-nft-tables"])
         self.assertEqual(sections["supervision-json"], '{"schema": 1}')
@@ -2075,6 +2080,7 @@ class ImagePinCheckTests(unittest.TestCase):
         self.assertIn("docker load -i", script)
         self.assertIn("# pinned-inspect", script)
         self.assertIn("# guest-store", script)
+        self.assertIn("docker image inspect --format '{{.Id}} {{json .RepoDigests}}'", script)
         self.assertIn("pinned_rc=", script)
         # The reference is inspected by digest, never by bare repository.
         self.assertIn("sha256:" + "ab" * 32, script)

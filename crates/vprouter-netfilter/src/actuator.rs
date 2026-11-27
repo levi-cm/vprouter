@@ -296,8 +296,15 @@ impl Actuator {
         self.socket.accept_original_sequence(c, seq[0])?;
         self.emergency.accept_original_sequence(c, seq[1])
     }
-    /// Fresh initial creation only: matching existing tables never count as our
-    /// original creation. The durable owner retains all ambiguity on error.
+    /// Absent-or-Matching initial quarantine (W4-C), mirroring
+    /// `host_quarantine::plan`: each absent table of the (emergency,
+    /// quarantine) pair is created in ONE atomic batch, an exactly matching
+    /// one retained from an earlier lifecycle (a guard restart) is accepted
+    /// unchanged, and a Foreign or Drifted table is refused, never
+    /// overwritten. The permit table must still be absent: a restart lands in
+    /// Offline, not in a later stage. The final generation-bracketed readback
+    /// requires both tables exact either way. The durable owner retains all
+    /// ambiguity on error.
     pub(crate) fn install_initial_quarantine(&mut self) -> Result<()> {
         self.socket.require_paired_deadline(&self.emergency)?;
         if self.policy.producer.is_some() || self.released || self.cooperation.is_some() {
@@ -305,16 +312,21 @@ impl Actuator {
         }
         let end = Self::deadline();
         let before = self.snapshot(end)?;
-        require(before.quarantine, Reconciliation::Absent)?;
-        require(before.permit, Reconciliation::Absent)?;
         let emergency = self.policy.emergency_table();
-        require(self.inspect_table(&emergency, end)?, Reconciliation::Absent)?;
+        let emergency_state = self.inspect_table(&emergency, end)?;
         if self.socket.generation(end)? != before.generation {
             return Err(Error::GenerationChanged);
         }
-        let mut ops = emergency.operations();
-        ops.extend(self.policy.table(true).operations());
-        self.socket.batch(&ops, before.generation, end)?;
+        let create = initial_quarantine_plan(before.quarantine, before.permit, emergency_state)?;
+        let ops: Vec<_> = [emergency, self.policy.table(true)]
+            .iter()
+            .zip(create)
+            .filter(|(_, create)| *create)
+            .flat_map(|(table, _)| table.operations())
+            .collect();
+        if !ops.is_empty() {
+            self.socket.batch(&ops, before.generation, end)?;
+        }
         self.verify_initial_quarantine()
     }
     pub(crate) fn verify_initial_quarantine(&mut self) -> Result<()> {
@@ -808,6 +820,19 @@ pub(crate) fn inspect_table_from(
     )
 }
 
+/// The pure initial-quarantine decision: which of (emergency, quarantine) to
+/// create. Delegates the pair to `host_quarantine::plan` so both installers
+/// share one Absent-or-Matching grammar; the permit must be absent.
+fn initial_quarantine_plan(
+    quarantine: Reconciliation,
+    permit: Reconciliation,
+    emergency: Reconciliation,
+) -> Result<[bool; 2]> {
+    let create = crate::host_quarantine::plan([emergency, quarantine])?;
+    require(permit, Reconciliation::Absent)?;
+    Ok(create)
+}
+
 fn ready_projection(
     stage: Stage,
     quarantine: Reconciliation,
@@ -983,6 +1008,71 @@ fn canonical_data(data: &[Attr], schema: &[(u16, u8)]) -> Result<Vec<Attr>> {
 mod tests {
     use super::*;
     use crate::policy::{Scope, fixture};
+    #[test]
+    fn initial_quarantine_is_absent_or_matching_and_accepts_a_restart() {
+        use Reconciliation::*;
+        // Fresh: both created, emergency first.
+        assert_eq!(
+            initial_quarantine_plan(Absent, Absent, Absent),
+            Ok([true, true])
+        );
+        // Restart: the pair a previous lifecycle installed is exact, so
+        // nothing is rewritten and the readback alone decides.
+        assert_eq!(
+            initial_quarantine_plan(Matching, Absent, Matching),
+            Ok([false, false])
+        );
+        // A half-installed pair is completed, never recreated.
+        assert_eq!(
+            initial_quarantine_plan(Matching, Absent, Absent),
+            Ok([true, false])
+        );
+        assert_eq!(
+            initial_quarantine_plan(Absent, Absent, Matching),
+            Ok([false, true])
+        );
+        // Foreign or drifted tables still refuse, in either slot.
+        for bad in [Foreign, Drifted, Owned, Unknown] {
+            for (q, e) in [
+                (bad, Absent),
+                (Absent, bad),
+                (bad, Matching),
+                (Matching, bad),
+            ] {
+                assert!(
+                    initial_quarantine_plan(q, Absent, e).is_err(),
+                    "{q:?} {e:?}"
+                );
+            }
+        }
+        assert_eq!(
+            initial_quarantine_plan(Foreign, Absent, Matching),
+            Err(Error::Foreign)
+        );
+        assert_eq!(
+            initial_quarantine_plan(Matching, Absent, Drifted),
+            Err(Error::Drifted)
+        );
+        // A restart never lands past Offline: any permit table refuses.
+        for permit in [Matching, Owned, Drifted, Foreign, Unknown] {
+            assert!(initial_quarantine_plan(Matching, permit, Matching).is_err());
+            assert!(initial_quarantine_plan(Absent, permit, Absent).is_err());
+        }
+        assert_eq!(
+            initial_quarantine_plan(Matching, Foreign, Matching),
+            Err(Error::Foreign)
+        );
+        // The emergency/quarantine pair this installer writes is the one the
+        // offline stage table names, so a restart readback compares like with
+        // like.
+        for scope in [Scope::Host, Scope::Transport, Scope::Data] {
+            let policy = fixture(scope);
+            assert_eq!(
+                policy.table(true).operations(),
+                policy.stage_table(Stage::Offline).operations()
+            );
+        }
+    }
     #[test]
     fn first_bootstrap_permit_requires_absence_and_uses_exclusive_creation() {
         use Reconciliation::*;

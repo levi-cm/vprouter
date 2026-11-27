@@ -67,6 +67,17 @@ chain, so the product reports `Blocked{Activation, activation_pending}`.
   netfilter readbacks), `a5_public_audit` (2 bounded samples),
   `a5_drift_detected`, `a6_bootstrap`, `cleanup`.
 
+## Guard seam (WP-Q)
+
+The product guard reaches activation through `Chain::activation`
+(`guard_lifecycle/product.rs:280`). The product `OwnerChain` answers
+`Unavailable(Custody)` -> `Blocked{Activation, activation_pending}`: nothing in
+launch calls `RetainedCustody::new` (it needs verified veth/WireGuard moves,
+an `Enforcement` and a `HostAuthority` outside `host_admission`, refused on
+this host), and the guard has no spine entry to an `ActivatedOwner`. When
+both exist, `Chain::activation` builds
+`PendingActivation::new(slot, RetainedCustody)` and polls it to A6.
+
 ## NOT_TESTED
 
 - `RetainedCustody` against a live chain. It exists (WP-M) but no product

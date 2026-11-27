@@ -322,6 +322,7 @@ mod unenrolled {
                 handoff: None,
                 daemon_child: None,
                 daemon: None,
+                daemon_stop_failure: None,
                 monitor: None,
                 publisher: None,
                 phase: if parked {

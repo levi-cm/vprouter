@@ -339,7 +339,7 @@ impl<D: Driver> Native<'_, D> {
     /// Idempotent and `Absent` when this ladder never launched a daemon (it
     /// failed before O3).
     fn stop_daemon(&mut self, end: Instant) -> Result<Stop> {
-        let Some(mut daemon) = self.daemon.take() else {
+        let Some(daemon) = self.daemon.as_mut() else {
             // No pin, but possibly a launch child from a failed O3: that
             // process still has to stop, and it is still a stop, not an
             // absence.
@@ -367,7 +367,7 @@ impl<D: Driver> Native<'_, D> {
         }
         check_stop_deadline(end)?;
         daemon.revoke();
-        drop(daemon);
+        self.daemon = None;
         Ok(Stop::Done)
     }
     /// One stop verb. The creator gate applies as it does to every method
@@ -380,7 +380,14 @@ impl<D: Driver> Native<'_, D> {
             StopVerb::Withdraw => self.withdraw_localapi(),
             StopVerb::Offline => self.enter_offline_verb(end),
             StopVerb::Monitor => self.stop_monitor(end),
-            StopVerb::Daemon => self.stop_daemon(end),
+            StopVerb::Daemon => {
+                if let Some(error) = self.daemon_stop_failure {
+                    return Err(error);
+                }
+                let result = self.stop_daemon(end);
+                self.daemon_stop_failure = result.as_ref().err().copied();
+                result
+            }
         }
     }
 }

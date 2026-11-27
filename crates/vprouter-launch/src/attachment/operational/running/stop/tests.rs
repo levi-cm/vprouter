@@ -47,6 +47,7 @@ fn native(step: Step, creator: u32, failure: Option<Error>) -> Box<Native<'stati
         handoff: None,
         daemon_child: None,
         daemon: None,
+        daemon_stop_failure: None,
         monitor: None,
         publisher: None,
         phase: if failure.is_some() {
@@ -318,4 +319,16 @@ fn expired_stop_deadline_refuses_before_signalling_or_reaping() {
 fn launcher_term_uses_only_the_time_left_before_the_reap_reserve() {
     let end = Instant::now() + REAP_RESERVE + Duration::from_millis(10);
     assert_eq!(term_deadline(LAUNCHER_GRACE, end), Ok(end - REAP_RESERVE));
+}
+
+#[test]
+fn repeated_daemon_stop_refuses_if_either_readback_failed() {
+    for error in [Error::PlacementFailed, Error::MountState] {
+        let mut pending = pending(Step::Parked);
+        // The launch child has been reaped, but its pin or state proof
+        // failed. Even with empty process slots this obligation survives.
+        pending.native.as_mut().unwrap().daemon_stop_failure = Some(error);
+        assert_eq!(pending.stop(StopVerb::Daemon), Err(error));
+        assert_eq!(pending.stop(StopVerb::Daemon), Err(error));
+    }
 }

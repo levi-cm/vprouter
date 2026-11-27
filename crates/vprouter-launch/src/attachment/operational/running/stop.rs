@@ -89,6 +89,10 @@ const LAUNCHER_GRACE: Duration = Duration::from_secs(1);
 /// `wait_ready(.., 3 s)`). Named, not introduced. `pub(crate)` for the
 /// privileged `ladder_lab`, which reaps its own peers to the same bound.
 pub(crate) const REAP_BOUND: Duration = Duration::from_secs(3);
+/// Keep dispatch and post-reap verification inside the stage window.
+const REAP_SLACK: Duration = Duration::from_millis(100);
+const REAP_RESERVE: Duration =
+    Duration::from_millis(REAP_BOUND.as_millis() as u64 + REAP_SLACK.as_millis() as u64);
 /// How often a grace re-polls a retained pidfd. Not a budget.
 const STOP_POLL: Duration = Duration::from_millis(50);
 
@@ -109,13 +113,10 @@ impl StopVerb {
 /// Everything the four ladder verbs may spend together: 1 + 3 + (2+3) +
 /// (3+1+3) = 16 s.
 pub(crate) const STOP_VERB_BUDGET: Duration = Duration::from_secs(
-    WITHDRAW_BOUND.as_secs()
-        + OFFLINE_BOUND.as_secs()
-        + MONITOR_GRACE.as_secs()
-        + REAP_BOUND.as_secs()
-        + DAEMON_GRACE.as_secs()
-        + LAUNCHER_GRACE.as_secs()
-        + REAP_BOUND.as_secs(),
+    StopVerb::Withdraw.bound().as_secs()
+        + StopVerb::Offline.bound().as_secs()
+        + StopVerb::Monitor.bound().as_secs()
+        + StopVerb::Daemon.bound().as_secs(),
 );
 /// The container stop's bound as `product.rs` derives it from the frozen
 /// `STOP_GRACE`: three transport stages of `3 s + grace`, plus [`STOP_SLACK`].
@@ -125,7 +126,10 @@ const CONTAINER_STOP: u64 = 3 * (3 + STOP_GRACE as u64) + STOP_SLACK.as_secs();
 // The whole stop half against the owner's contract: 16 + 28 = 44 <= 45.
 // Nothing here may be relaxed to make this hold - if a verb needs more, the
 // stop half no longer fits and the guard would be declared lost mid-stop.
-const _: () = assert!(STOP_VERB_BUDGET.as_secs() == 16 && CONTAINER_STOP == 28);
+const _: () = assert!(REAP_RESERVE.as_millis() < StopVerb::Monitor.bound().as_millis());
+const _: () = assert!(
+    REAP_RESERVE.as_millis() + DAEMON_GRACE.as_millis() < StopVerb::Daemon.bound().as_millis()
+);
 const _: () = assert!(STOP_VERB_BUDGET.as_secs() + CONTAINER_STOP <= HEARTBEAT_CONTRACT.as_secs());
 // And per stage, the rule `stop_container` already enforces for the container:
 // a stage's bound plus one beat interval must fit the contract. The widest
@@ -156,7 +160,7 @@ pub(crate) trait StopTarget {
     fn ask_stop(&self) -> Result<()>;
     /// SIGKILL and reap within [`REAP_BOUND`]. Consuming: the handle is gone
     /// afterwards, which is what makes a second verb call [`Stop::Absent`].
-    fn force(self) -> Result<()>
+    fn force(self, end: Instant) -> Result<()>
     where
         Self: Sized;
 }
@@ -174,7 +178,12 @@ impl StopTarget for kernel::Child {
     fn ask_stop(&self) -> Result<()> {
         self.signal(libc::SIGTERM)
     }
-    fn force(self) -> Result<()> {
+    fn force(self, end: Instant) -> Result<()> {
+        // The kernel handle has a fixed three-second native reap. Reserve
+        // that whole window before handing off the consuming reap.
+        if end.saturating_duration_since(Instant::now()) < REAP_BOUND {
+            return Err(Error::Deadline);
+        }
         self.terminate()
     }
 }
@@ -187,30 +196,45 @@ pub(crate) struct Reaped {
     /// ended it - recorded, never hidden.
     pub(crate) graceful: bool,
 }
-/// Ask, watch, force, prove - the one stop algorithm.
-///
-/// `grace` bounds the SIGTERM wait and [`REAP_BOUND`] the reap inside
-/// `force`, so the whole call is bounded by `grace + REAP_BOUND`. The reap IS
-/// the readback: a `Child` that cannot be reaped refuses instead of reporting
-/// a stop, and the caller keeps every other resource retained.
-pub(crate) fn stop_and_reap<T: StopTarget>(target: T, grace: Duration) -> Result<Reaped> {
+/// Ask, watch, force and verify under one stage deadline. The launch
+/// child gets only the remainder after the pinned daemon's TERM window.
+pub(crate) fn stop_and_reap<T: StopTarget>(
+    target: T,
+    grace: Duration,
+    end: Instant,
+) -> Result<Reaped> {
+    check_stop_deadline(end)?;
     let mut graceful = !target.live()?;
     if !graceful {
+        let term_end = term_deadline(grace, end)?;
         target.ask_stop()?;
-        let end = Instant::now() + grace;
         loop {
             if !target.live()? {
                 graceful = true;
                 break;
             }
-            if Instant::now() >= end {
+            let left = term_end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 break;
             }
-            std::thread::sleep(STOP_POLL);
+            std::thread::sleep(STOP_POLL.min(left));
         }
     }
-    target.force()?;
+    target.force(end)?;
+    check_stop_deadline(end)?;
     Ok(Reaped { graceful })
+}
+
+fn term_deadline(grace: Duration, end: Instant) -> Result<Instant> {
+    let reap_start = end.checked_sub(REAP_RESERVE).ok_or(Error::Deadline)?;
+    Ok(reap_start.min(Instant::now() + grace))
+}
+
+fn check_stop_deadline(end: Instant) -> Result<()> {
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    Ok(())
 }
 
 impl<D: Driver> Native<'_, D> {
@@ -263,15 +287,15 @@ impl<D: Driver> Native<'_, D> {
     ///
     /// Keep the executor channels armed while the guard stops its children.
     /// Both policy paths return only after a native quarantine readback.
-    fn enter_offline_verb(&mut self) -> Result<Stop> {
+    fn enter_offline_verb(&mut self, end: Instant) -> Result<Stop> {
         if let Some(handoff) = &mut self.handoff {
-            handoff.offline_for_stop()?;
+            handoff.offline_for_stop(end)?;
         } else {
             let bundle = self.bundle.as_mut().ok_or(Error::Interrupted)?;
             bundle
                 .enforcement
-                .offline()
-                .map_err(|_| Error::NetworkPolicy)?;
+                .offline_until(end)
+                .map_err(super::super::super::super::handoff::stop_policy_error)?;
         }
         self.offline_entered = true;
         self.reason = Some(StatusReason::Stopping);
@@ -287,11 +311,11 @@ impl<D: Driver> Native<'_, D> {
     /// The publisher is deliberately left alone: it is this parent's own
     /// status writer, not the monitor's, and the stop half still has stages to
     /// publish through.
-    fn stop_monitor(&mut self) -> Result<Stop> {
+    fn stop_monitor(&mut self, end: Instant) -> Result<Stop> {
         let Some(monitor) = self.monitor.take() else {
             return Ok(Stop::Absent);
         };
-        stop_and_reap(monitor, MONITOR_GRACE)?;
+        stop_and_reap(monitor, MONITOR_GRACE, end)?;
         Ok(Stop::Done)
     }
     /// Stop verb 4: tailscaled stops inside the gateway, with its state kept.
@@ -314,7 +338,7 @@ impl<D: Driver> Native<'_, D> {
     ///
     /// Idempotent and `Absent` when this ladder never launched a daemon (it
     /// failed before O3).
-    fn stop_daemon(&mut self) -> Result<Stop> {
+    fn stop_daemon(&mut self, end: Instant) -> Result<Stop> {
         let Some(mut daemon) = self.daemon.take() else {
             // No pin, but possibly a launch child from a failed O3: that
             // process still has to stop, and it is still a stop, not an
@@ -322,21 +346,15 @@ impl<D: Driver> Native<'_, D> {
             let Some(child) = self.daemon_child.take() else {
                 return Ok(Stop::Absent);
             };
-            stop_and_reap(child, DAEMON_GRACE)?;
+            stop_and_reap(child, LAUNCHER_GRACE, end)?;
             return Ok(Stop::Done);
         };
         let state = daemon.state_directory()?;
-        let stopped = daemon.stop_target(DAEMON_GRACE)?;
+        daemon.stop_target(term_deadline(DAEMON_GRACE, end)?)?;
         if let Some(child) = self.daemon_child.take() {
-            stop_and_reap(
-                child,
-                if stopped {
-                    LAUNCHER_GRACE
-                } else {
-                    DAEMON_GRACE
-                },
-            )?;
+            stop_and_reap(child, LAUNCHER_GRACE, end)?;
         }
+        check_stop_deadline(end)?;
         // Readback 1: the process this pin named is gone. Asked AFTER the
         // launch child was reaped, so a daemon that outlived its own SIGTERM
         // is still reported as stopped once its host is gone.
@@ -347,6 +365,7 @@ impl<D: Driver> Native<'_, D> {
         if !state.kept()? {
             return Err(Error::MountState);
         }
+        check_stop_deadline(end)?;
         daemon.revoke();
         drop(daemon);
         Ok(Stop::Done)
@@ -356,11 +375,12 @@ impl<D: Driver> Native<'_, D> {
     /// exactly what a failed ladder still owes.
     fn stop_verb(&mut self, verb: StopVerb) -> Result<Stop> {
         self.require_creator()?;
+        let end = Instant::now() + verb.bound();
         match verb {
             StopVerb::Withdraw => self.withdraw_localapi(),
-            StopVerb::Offline => self.enter_offline_verb(),
-            StopVerb::Monitor => self.stop_monitor(),
-            StopVerb::Daemon => self.stop_daemon(),
+            StopVerb::Offline => self.enter_offline_verb(end),
+            StopVerb::Monitor => self.stop_monitor(end),
+            StopVerb::Daemon => self.stop_daemon(end),
         }
     }
 }

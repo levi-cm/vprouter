@@ -493,10 +493,10 @@ impl<'g> LiveDaemon<'g> {
         }
     }
     /// Ask tailscaled to stop and watch its pidfd: `running.rs`'s `stop_daemon`
-    /// verb. `Ok(false)` means it outlived `grace`.
-    pub(super) fn stop_target(&mut self, grace: Duration) -> Result<bool> {
+    /// verb. `Ok(false)` means it outlived its TERM window.
+    pub(super) fn stop_target(&mut self, end: Instant) -> Result<bool> {
         match &self.state {
-            DaemonState::Local { native, .. } => native.stop_target(grace),
+            DaemonState::Local { native, .. } => native.stop_target(end),
             // An inspection token cannot carry a signal, and this process holds
             // no pidfd for a remotely inspected daemon.
             DaemonState::Remote { .. } => Err(Error::OwnershipMismatch),
@@ -804,9 +804,9 @@ impl NativeDaemon {
     /// SIGTERM goes to the RETAINED pidfd of `chain[0]`, never to a PID number,
     /// so a recycled PID cannot be signalled by this verb. `Ok(true)` means
     /// tailscaled is gone (including a daemon that had already exited),
-    /// `Ok(false)` that it outlived `grace` and the caller must kill the
+    /// `Ok(false)` that it outlived the TERM window and the caller must kill the
     /// container-side child it is descended from.
-    fn stop_target(&self, grace: Duration) -> Result<bool> {
+    fn stop_target(&self, end: Instant) -> Result<bool> {
         if self.target_exited()? {
             return Ok(true);
         }
@@ -820,15 +820,15 @@ impl NativeDaemon {
             Err(_) if self.target_exited()? => return Ok(true),
             Err(_) => return Err(Error::PlacementFailed),
         }
-        let end = Instant::now() + grace;
         loop {
             if self.target_exited()? {
                 return Ok(true);
             }
-            if Instant::now() >= end {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(false);
             }
-            std::thread::sleep(STOP_POLL);
+            std::thread::sleep(STOP_POLL.min(left));
         }
     }
     /// Measure the daemon's own writable `/state` through the retained

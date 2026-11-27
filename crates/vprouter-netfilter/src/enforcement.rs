@@ -1,5 +1,6 @@
 //! Retained three-namespace enforcement. No readiness or caller proof constructor.
 use crate::{Actuator, Error, Reconciliation, Result, Scope, Stage};
+use std::time::Instant;
 
 pub struct Enforcement {
     host: Actuator,
@@ -114,14 +115,37 @@ impl Enforcement {
         let t = self.transport.install_quarantine();
         h.and(d).and(t)
     }
-    pub fn verify(
+
+    /// Use one absolute deadline for all three installations and their
+    /// native readbacks. A failure in one scope still visits the others.
+    pub fn offline_until(&mut self, end: Instant) -> Result<()> {
+        let h = self.host.install_quarantine_until(end);
+        let d = self.data.install_quarantine_until(end);
+        let t = self.transport.install_quarantine_until(end);
+        h.and(d).and(t)?;
+        check_deadline(end)
+    }
+
+    /// Read back full emergency quarantine in the exact admitted scopes.
+    pub fn verify_offline_until(
         &mut self,
         alias: &str,
         endpoint: std::net::SocketAddrV4,
-        host: (u64, u64),
-        transport: (u64, u64),
-        data: (u64, u64),
-        stage: Stage,
+        namespaces: [(u64, u64); 3],
+        end: Instant,
+    ) -> Result<()> {
+        self.verify_binding(alias, endpoint, namespaces)?;
+        for actuator in [&mut self.host, &mut self.transport, &mut self.data] {
+            actuator.verify_emergency_until(end)?;
+        }
+        check_deadline(end)
+    }
+
+    fn verify_binding(
+        &self,
+        alias: &str,
+        endpoint: std::net::SocketAddrV4,
+        [host, transport, data]: [(u64, u64); 3],
     ) -> Result<()> {
         if self.host.policy().binding() != alias
             || self.host.policy().endpoint != crate::Endpoint::new(endpoint)?
@@ -131,6 +155,18 @@ impl Enforcement {
         {
             return Err(Error::InvalidAllocation);
         }
+        Ok(())
+    }
+    pub fn verify(
+        &mut self,
+        alias: &str,
+        endpoint: std::net::SocketAddrV4,
+        host: (u64, u64),
+        transport: (u64, u64),
+        data: (u64, u64),
+        stage: Stage,
+    ) -> Result<()> {
+        self.verify_binding(alias, endpoint, [host, transport, data])?;
         if matches!(stage, Stage::Bootstrap | Stage::Ready) {
             self.host.verify_cooperation()?;
             self.data.verify_producer()?;
@@ -220,4 +256,11 @@ impl Enforcement {
     pub fn verify_cooperation(&mut self) -> Result<()> {
         self.host.verify_cooperation()
     }
+}
+
+fn check_deadline(end: Instant) -> Result<()> {
+    if Instant::now() >= end {
+        return Err(Error::Deadline);
+    }
+    Ok(())
 }

@@ -201,11 +201,14 @@ impl StopTarget for LabPeer {
     fn ask_stop(&self) -> Result<()> {
         pidfd_send_signal(&self.pidfd, Signal::TERM).map_err(|_| Error::PlacementFailed)
     }
-    fn force(mut self) -> Result<()> {
+    fn force(mut self, end: Instant) -> Result<()> {
         // Exactly what `kernel::Child::terminate` does: SIGKILL through the
         // retained pidfd, then a reap bounded by the same three seconds.
         let _ = pidfd_send_signal(&self.pidfd, Signal::KILL);
-        if !ready(self.pidfd.as_fd(), REAP_BOUND)? {
+        if !ready(
+            self.pidfd.as_fd(),
+            REAP_BOUND.min(end.saturating_duration_since(Instant::now())),
+        )? {
             return Err(Error::Deadline);
         }
         use std::os::unix::process::ExitStatusExt;
@@ -293,8 +296,12 @@ fn stop_real_peers() -> LabResult<()> {
         let (ignored, caught) =
             await_sigterm_disposition(pid, !want_graceful).map_err(|e| format!("{name}: {e}"))?;
         let started = Instant::now();
-        let reaped = stop_and_reap(peer, grace.bound() - REAP_BOUND)
-            .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
+        let reaped = stop_and_reap(
+            peer,
+            grace.bound() - REAP_BOUND,
+            Instant::now() + grace.bound(),
+        )
+        .map_err(|e| format!("{name}: stop_and_reap: {e}"))?;
         let took = started.elapsed();
         let ended = status.get().ok_or(format!("{name}: no reap status"))?;
         if reaped.graceful != want_graceful {
@@ -370,8 +377,12 @@ fn stop_keeps_the_state_directory() -> LabResult<()> {
     ))?;
     await_sigterm_disposition(peer.pid, false).map_err(|e| format!("state peer: {e}"))?;
     let started = Instant::now();
-    let reaped = stop_and_reap(peer, StopVerb::Daemon.bound() - REAP_BOUND)
-        .map_err(|e| format!("state peer: {e}"))?;
+    let reaped = stop_and_reap(
+        peer,
+        StopVerb::Daemon.bound() - REAP_BOUND,
+        Instant::now() + StopVerb::Daemon.bound(),
+    )
+    .map_err(|e| format!("state peer: {e}"))?;
     let took = started.elapsed();
     if !reaped.graceful {
         return Err("the state peer had to be killed; its flush is unproven".into());

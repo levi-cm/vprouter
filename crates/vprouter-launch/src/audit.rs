@@ -731,6 +731,23 @@ impl<'g> ActiveAudit<'g> {
         self.stage = Stage::Offline;
         self.policy()
     }
+    pub(super) fn offline_for_stop(&mut self, deadline: std::time::Instant) -> Result<()> {
+        self.fence()?;
+        let namespaces = self.structure.namespace_identities()?;
+        self.enforcement
+            .offline_until(deadline)
+            .map_err(super::handoff::stop_policy_error)?;
+        self.enforcement
+            .verify_offline_until(
+                self.plan.ownership_alias(),
+                self.plan.endpoint(),
+                namespaces,
+                deadline,
+            )
+            .map_err(super::handoff::stop_policy_error)?;
+        self.stage = Stage::Offline;
+        Ok(())
+    }
     /// Report only the policy read back through retained namespace sockets.
     /// The serializable receipt itself grants no policy transition authority.
     pub(super) fn policy_receipt(

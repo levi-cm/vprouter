@@ -410,13 +410,18 @@ impl Actuator {
         }
     }
     pub fn install_quarantine(&mut self) -> Result<()> {
+        self.install_quarantine_until(Self::deadline())
+    }
+    pub(crate) fn install_quarantine_until(&mut self, end: Instant) -> Result<()> {
+        if Instant::now() >= end {
+            return Err(Error::Deadline);
+        }
         self.released = false;
         // A failed exchange must not disable independent quarantine restoration.
         // Both descriptors were opened in this exact namespace before activation.
         if self.socket.poisoned() && !self.emergency.poisoned() {
             std::mem::swap(&mut self.socket, &mut self.emergency);
         }
-        let end = Self::deadline();
         // A distinct preallocated policy identity restores full containment even
         // if the main quarantine table has been removed, changed, or its last
         // atomic ACK was lost. Never overwrite the changed resource itself.
@@ -551,8 +556,11 @@ impl Actuator {
         )
     }
     pub(crate) fn verify_emergency(&mut self) -> Result<()> {
+        self.verify_emergency_until(Self::deadline())
+    }
+    pub(crate) fn verify_emergency_until(&mut self, end: Instant) -> Result<()> {
         require(
-            self.inspect_table(&self.policy.emergency_table(), Self::deadline())?,
+            self.inspect_table(&self.policy.emergency_table(), end)?,
             Reconciliation::Matching,
         )
     }

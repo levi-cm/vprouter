@@ -135,6 +135,13 @@ pub(super) struct Handoff<'g> {
     enrollment: Option<super::enrollment::AuthorizedEnrollment>,
     policy: Policy<super::audit::ActiveAudit<'g>, super::expiry::Executors>,
 }
+pub(super) fn stop_policy_error(error: vprouter_netfilter::Error) -> Error {
+    match error {
+        vprouter_netfilter::Error::Deadline => Error::Deadline,
+        _ => Error::NetworkPolicy,
+    }
+}
+
 struct Policy<A, E> {
     audit: A,
     executors: Option<E>,
@@ -706,9 +713,9 @@ impl<'g> Handoff<'g> {
         )
     }
     /// Keep independent expiry armed until the guard finishes its stop half.
-    pub(super) fn offline_for_stop(&mut self) -> Result<()> {
+    pub(super) fn offline_for_stop(&mut self, deadline: Instant) -> Result<()> {
         self.policy
-            .offline_for_stop(super::audit::ActiveAudit::offline)
+            .offline_for_stop(|audit| audit.offline_for_stop(deadline))
     }
     /// The policy stage read back through the retained namespace sockets,
     /// mapped onto the public phase. Never a cached claim: the readback runs

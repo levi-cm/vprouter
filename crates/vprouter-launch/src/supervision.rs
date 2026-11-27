@@ -138,9 +138,15 @@ impl Manager {
     /// has succeeded. Must run in the owner before forking guard/executors.
     pub(super) fn probe_removal(&self, domains: &Domains) -> Result<()> {
         let base = match self {
-            Self::Systemd(_) => RunitPaths::product(&domains.owner_digest())?
-                .cgroup()
-                .to_owned(),
+            // The probe runs in `vprouter-v2/<digest>` under systemd too
+            // (service-managers.md), but only the runit path ever created
+            // that subtree; on a clean systemd host it was absent and the
+            // probe refused `Parent` (found live on R2 by WP-T).
+            Self::Systemd(_) => {
+                let paths = RunitPaths::product(&domains.owner_digest())?;
+                paths.ensure_base()?;
+                paths.cgroup().to_owned()
+            }
             Self::Runit(runit) => runit.paths().cgroup().to_owned(),
         };
         removal::probe(&base).map_err(|_| Error::UnsupportedPlatform)

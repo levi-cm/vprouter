@@ -13,7 +13,10 @@ use super::{Domains, OwnerDomain};
 use rustix::net::{
     AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType, sendto, socket_with,
 };
-use std::{os::fd::OwnedFd, sync::Arc};
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    sync::Arc,
+};
 
 /// Proof that the owner is supervised by its manager and contained in its
 /// cgroup; minted only by [`SupervisedContained::attest`]. WP-H must call it
@@ -106,10 +109,21 @@ pub(crate) fn parse_env(
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct SdNotify {
     socket: OwnedFd,
+    /// Exact RAII custody of `socket` in the owner's descriptor inventory:
+    /// without it the next `inventory::verify()` refuses the notify socket
+    /// as an unregistered descriptor (`DescriptorPolicy`, found live on R2).
+    _inventory: super::super::inventory::Registration,
     address: SocketAddrUnix,
+}
+impl std::fmt::Debug for SdNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdNotify")
+            .field("socket", &self.socket)
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
 }
 impl SdNotify {
     /// Reads `NOTIFY_SOCKET`/`WATCHDOG_USEC`/`WATCHDOG_PID`, then removes
@@ -150,7 +164,12 @@ impl SdNotify {
             None,
         )
         .map_err(|_| Error::UnsupportedPlatform)?;
-        Ok(Self { socket, address })
+        let inventory = super::super::inventory::Registration::owned(&[socket.as_fd()])?;
+        Ok(Self {
+            socket,
+            _inventory: inventory,
+            address,
+        })
     }
     pub(crate) fn send(&self, message: &Notification<'_>) -> Result<()> {
         let body = message.encode()?;
@@ -312,6 +331,8 @@ mod tests {
         )
         .unwrap();
         let sd = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes())).unwrap();
+        // The notify socket is in the owner's exact descriptor custody.
+        assert!(sd._inventory.contains(sd.socket.as_fd()));
         let mut notify = Notify::systemd(sd);
         let proof = SupervisedContained::for_test();
         notify.send(Notification::Status("starting")).unwrap();

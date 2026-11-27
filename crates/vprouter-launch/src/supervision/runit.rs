@@ -100,7 +100,7 @@ impl RunitPaths {
         &self.service
     }
     /// Ensure every component of the deployment subtree exists and is trusted.
-    fn ensure_base(&self) -> Result<OwnedFd> {
+    pub(crate) fn ensure_base(&self) -> Result<OwnedFd> {
         let mut dir = cgroup::root()?;
         for part in self.cgroup.split('/') {
             dir = cgroup::ensure(dir.as_fd(), part)?;

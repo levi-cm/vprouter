@@ -355,6 +355,32 @@ impl Registration {
         dirs.extend(locks);
         Self::numbers(dirs)
     }
+    /// The owner's own `AllocationStore`, which deliberately exposes no
+    /// descriptor: exactly one new CLOEXEC directory handle may appear across
+    /// the one synchronous constructor, and it is registered owner-private
+    /// (never selected into `GuardInputs`). The owner holds the store across
+    /// confined children at 6b, and every one of those calls `verify()`. A
+    /// store held this way must be dropped before `allocation` adopts a
+    /// transaction's handles: that count refuses a third directory handle.
+    pub fn store<T>(construct: impl FnOnce() -> Result<T>) -> Result<(T, Self)> {
+        super::process::single_threaded()?;
+        let before: std::collections::BTreeSet<_> = numbers()?.into_iter().collect();
+        let value = construct()?;
+        super::process::single_threaded()?;
+        let after: std::collections::BTreeSet<_> = numbers()?.into_iter().collect();
+        if !before.is_subset(&after) {
+            return Err(Error::DescriptorPolicy);
+        }
+        let added: Vec<_> = after.difference(&before).copied().collect();
+        let [fd] = added[..] else {
+            return Err(Error::DescriptorPolicy);
+        };
+        let id = observed(fd)?;
+        if id.mode != libc::S_IFDIR || !id.cloexec {
+            return Err(Error::DescriptorPolicy);
+        }
+        Ok((value, Self::numbers(added)?))
+    }
 }
 impl Drop for Registration {
     fn drop(&mut self) {

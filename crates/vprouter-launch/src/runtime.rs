@@ -14,7 +14,6 @@
 //! - [`admission`]: the confined host-admission child;
 //! - [`control`]: the `control.sock` server and the WP-G enrollment seam;
 //! - [`guard`]: the forked product guard slot, enroll forwarding, guard stop;
-//! - [`lifecycle`]: the lifecycle driver and the WP-F activation seam;
 //! - [`stop`]: the TERM stop sequence and its typed report;
 //! - [`quarantine`]: the confined host-quarantine install/verify child;
 //! - [`replay`]: read-only journal replay into [`reconcile`];
@@ -27,7 +26,6 @@ pub(crate) mod container;
 pub(crate) mod control;
 pub(crate) mod dir;
 pub(crate) mod guard;
-pub(crate) mod lifecycle;
 pub(crate) mod manager;
 pub(crate) mod quarantine;
 pub(crate) mod reconcile;
@@ -63,12 +61,14 @@ pub(crate) enum Seam {
     /// owner side (`launch_spec`, `finish_terminal`, D3) is wired; the
     /// `GuardInputs` need a `GuardTransport`, which has no product producer.
     GuardExecutors,
-    /// Step 6b (D1): owner-side docker_lifecycle create-or-start + staging.
-    /// [`staging`] writes and loads the pair; the confined container/image
-    /// inspect child that yields the pid, start time and image identity does
-    /// not exist, so this refuses before any Docker write.
+    /// Step 6b refusal: image pin, create/start, or the post-start inspect/stage failed.
     Lifecycle,
-    /// WP-F: `ActivatedOwner` consumer.
+    /// The absolute readiness deadline (`manager::Deadline`, review finding
+    /// 4): the next start step's success-path worst case plus every later
+    /// one's no longer fits before it, or READY would be sent after it.
+    ReadinessDeadline,
+    /// Activation pending: attested and READY sent (step 8), the guard
+    /// (D11) has not reported its activation yet. Its progress replaces it.
     Activation,
     /// WP-G: enrollment role consuming the auth-key descriptor.
     Enrollment,

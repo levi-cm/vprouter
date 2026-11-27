@@ -8,14 +8,20 @@
 //! 5. host quarantine install + readback;
 //! 6. journal replay, then [`super::reconcile`];
 //! 7. `PendingOwner` + three expiry executors;
-//! 8. `SupervisedContained::attest`, then `READY=1` / runit supervised stamp;
-//! 9. the lifecycle ([`super::lifecycle`]).
+//! 8. `SupervisedContained::attest`, a fresh read-only host-quarantine
+//!    readback, then `READY=1` / runit supervised stamp.
 //!
-//! Steps 4–9 are the pure [`advance`] over a [`Start`] implementation, so the
+//! There is no owner step 9 (D11): the guard forked at step 7 continues the
+//! lifecycle past READY (activation intent A1 through result A6 over the
+//! owner-served journal), and from the next tick its `GuardProgress` is the
+//! published condition. Until it reports, a successful step 8 settles as
+//! supervised with activation pending, never as active.
+//!
+//! Steps 4–8 are the pure [`advance`] over a [`Start`] implementation, so the
 //! ordering rules are unit-tested: an admission refusal stops before any
 //! host-netns write (step 5), and readiness is only ever sent after attest,
-//! which itself is only reached after quarantine read back. Product steps 5–7
-//! have no product producer today and report `Unavailable`, so the product
+//! which itself is only reached after quarantine read back. Product step 7
+//! has no fork producer today and reports `Unavailable`, so the product
 //! owner publishes BLOCKED (`guard_unavailable`), stays up, keeps feeding its
 //! watchdog and re-probes admission on [`super::admission::Backoff`].
 //!
@@ -23,7 +29,10 @@
 //! SUPERVISED within [`READINESS_BOUND`] or it exits non-zero (the manager
 //! restarts it); it never sits admitted-but-unsupervised. An admission
 //! refusal is not a start attempt: the owner stays up, BLOCKED with the typed
-//! host reason, and re-probes.
+//! host reason, and re-probes. The bound is one absolute CLOCK_BOOTTIME
+//! [`Deadline`] from the first admission: [`advance`] starts a step only if
+//! its success-path worst case and every later step's still fit
+//! ([`Budget`]), and step 8 re-checks it immediately before READY.
 //!
 //! Once step 7 produced a guard ([`super::guard::Slot`]), every tick services
 //! it, folds its `GuardProgress` into the published condition
@@ -44,7 +53,6 @@ use super::argv::{Argv, FinishArgs};
 use super::control::{self, Listener, PeerPolicy};
 use super::dir::RuntimeDir;
 use super::guard::{self, Slot};
-use super::lifecycle;
 use super::reconcile::{self, Outcome};
 use super::status::{self, Blocked, Clock, Condition, Identity};
 use super::stop;
@@ -70,8 +78,22 @@ pub(crate) const READINESS_BOUND: Duration = Duration::from_secs(60);
 pub(crate) struct Readiness {
     admitted_at: Option<Instant>,
     supervised: bool,
+    /// The invocation's absolute deadline, fixed at the first admission.
+    deadline: Option<Deadline>,
 }
 impl Readiness {
+    /// The deadline `advance` runs under (review finding 4). Fixed at the
+    /// first `Admitted` verdict, from the tick-start boot time (the same tick
+    /// `settled` stamps), and kept across every later attempt and backoff, so
+    /// no attempt ever restarts the clock; only a new lifecycle
+    /// (`Readiness::default()`) clears it. Before any admission the returned
+    /// deadline is unused: `advance` refuses non-`Admitted` verdicts first.
+    pub(crate) fn admit(&mut self, verdict: Verdict, boot: Duration) -> Deadline {
+        if verdict == Verdict::Admitted && self.deadline.is_none() {
+            self.deadline = Some(Deadline::after(boot));
+        }
+        self.deadline.unwrap_or_else(|| Deadline::after(boot))
+    }
     /// Record one settled start attempt.
     pub(crate) fn settled(&mut self, verdict: Verdict, settled: Settled, now: Instant) {
         if matches!(settled, Settled::Supervised(_)) {
@@ -89,6 +111,126 @@ impl Readiness {
     }
 }
 
+/// CLOCK_BOOTTIME now: it counts suspend, like the manager watchdogs and the
+/// custody spine's `boot_seconds()` windows.
+pub(crate) fn boot_clock() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Admitted → SUPERVISED as one absolute boot-clock instant: the first
+/// admission plus [`READINESS_BOUND`]. Never moved, never relaxed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Deadline {
+    at: Duration,
+    clock: fn() -> Duration,
+}
+impl PartialEq for Deadline {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+    }
+}
+impl Eq for Deadline {}
+impl Deadline {
+    /// `admitted` is the boot-clock time of the first `Admitted` verdict.
+    pub(crate) fn after(admitted: Duration) -> Self {
+        Self::with_clock(admitted, boot_clock)
+    }
+    pub(crate) fn with_clock(admitted: Duration, clock: fn() -> Duration) -> Self {
+        Self {
+            at: admitted.saturating_add(READINESS_BOUND),
+            clock,
+        }
+    }
+    pub(crate) fn remaining(&self) -> Duration {
+        self.at.saturating_sub((self.clock)())
+    }
+    /// Whether work that may take `budget` still ends before the deadline.
+    /// An expired deadline admits nothing, not even zero-length work.
+    pub(crate) fn admits(&self, budget: Duration) -> bool {
+        let remaining = self.remaining();
+        !remaining.is_zero() && remaining >= budget
+    }
+}
+
+/// The success-path worst case of each start step the [`Deadline`] gates,
+/// in start order. Only a step that succeeds can lead to READY in the same
+/// attempt, so the gate sums success paths. A refusing path may run longer:
+/// a killed Docker child is reaped for up to [`REAP`], a killed quarantine
+/// child by a blocking `waitpid`. That tail never precedes a READY: the
+/// attempt settles BLOCKED, and the loop's readiness-expiry exit fires on
+/// the first tick after it (see `refusing_paths_overrun_only_into_the_exit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Budget {
+    /// Step 5: the allocation commit, then the quarantine `Install` child,
+    /// which replies within `quarantine::BOUND` or is killed (a refusal).
+    Quarantine,
+    /// Step 6: read-only journal files, no child.
+    Replay,
+    /// Step 6b: `container::WORST_CASE` (35.5 s, including the abort stop a
+    /// success never runs).
+    Container,
+    /// Step 7 as wired today: the staged-pair read, no child. The 6c spine
+    /// ([`SPINE`]) is not in it, see `the_custody_spine_does_not_fit`.
+    Executors,
+    /// Step 8: leaf reads, `attest`, and the fresh `Verify` child.
+    Ready,
+}
+impl Budget {
+    const ORDER: [Self; 5] = [
+        Self::Quarantine,
+        Self::Replay,
+        Self::Container,
+        Self::Executors,
+        Self::Ready,
+    ];
+    /// This step alone.
+    pub(crate) const fn worst(self) -> Duration {
+        match self {
+            Self::Quarantine | Self::Ready => quarantine::BOUND,
+            Self::Replay | Self::Executors => Duration::ZERO,
+            Self::Container => super::container::WORST_CASE,
+        }
+    }
+    /// This step and every later one: what must still fit to start it.
+    pub(crate) const fn rest(self) -> Duration {
+        let mut total = Duration::ZERO;
+        let mut i = self as usize;
+        while i < Self::ORDER.len() {
+            total = total.saturating_add(Self::ORDER[i].worst());
+            i += 1;
+        }
+        total
+    }
+}
+/// How long a killed Docker child may still be waited for: the reap loops in
+/// `kernel::docker_inspect` and `kernel::docker_lifecycle` poll 1024 times
+/// with a 10 ms wait each. Only refusing paths kill.
+pub(crate) const REAP: Duration = Duration::from_millis(1024 * 10);
+/// The 6c custody spine's worst case, as W5-B's chain bounds it: 26
+/// sequential kernel-reply windows of `boot_seconds() + 2.0` each
+/// (validation 1, inspection 1, attachment 1, transport 1, transport mount 1,
+/// provision 3, data sockets 1, movement 1, quarantine 6, producer 1,
+/// binding 1, host addition 5, bootstrap 3).
+pub(crate) const SPINE_WINDOWS: u32 = 26;
+pub(crate) const SPINE: Duration = Duration::from_secs(2 * SPINE_WINDOWS as u64);
+
+// The success path of steps 5-8 as wired fits the readiness bound (55.5 s of
+// 60 s), and the synchronous `advance` fits between two watchdog feeds.
+// Wiring the 6c spine into `Budget::Executors` fails this assertion at
+// compile time: it needs the integrator decision the report asks for.
+const _: () = assert!(Budget::Quarantine.rest().as_millis() <= READINESS_BOUND.as_millis());
+const _: () = assert!(Budget::Quarantine.rest().as_millis() == 55_500);
+const _: () = assert!(
+    super::watchdog::FEED_INTERVAL
+        .saturating_add(Budget::Quarantine.rest())
+        .as_millis()
+        < super::watchdog::WATCHDOG.as_millis()
+);
+
 // ---------------------------------------------------------------------------
 // Pure start order (steps 5-9).
 
@@ -105,11 +247,24 @@ pub(crate) trait Start {
     fn container(&mut self, outcome: Outcome) -> std::result::Result<(), Blocked>;
     /// Step 7: journal + attempt from the staged spec, guard, executors.
     fn executors(&mut self) -> std::result::Result<(), Blocked>;
-    /// Step 8: attest and send `READY=1` / the supervised stamp. `false` if
-    /// attestation failed (nothing was sent).
-    fn attest_and_notify(&mut self) -> bool;
-    /// Step 9.
-    fn lifecycle(&mut self) -> lifecycle::Outcome;
+    /// Step 8: attest, re-read the host quarantine, re-check `deadline`,
+    /// then send `READY=1` / the supervised stamp ([`attest_gate`]). On
+    /// `Err` nothing was sent.
+    fn attest_and_notify(&mut self, deadline: &Deadline) -> std::result::Result<(), NotReady>;
+}
+
+/// Why step 8 sent nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotReady {
+    /// Steps 5 and 7 did not both read back, a leaf or `attest` refused, or
+    /// the send itself failed.
+    Unproven,
+    /// The fresh read-only quarantine readback right before READY was not
+    /// `Matching`: the containment step 5 read back is no longer proven.
+    QuarantineLost,
+    /// Every proof held, but the readiness deadline passed meanwhile: READY
+    /// is never sent after it.
+    Late,
 }
 
 /// Where the start sequence settled.
@@ -119,9 +274,10 @@ pub(crate) enum Settled {
     Blocked(Blocked),
     /// Reconciliation is waiting for old scopes; retry soon.
     Waiting,
-    /// Attested and notified; `None` only once the lifecycle activated.
+    /// Attested and notified. `advance` settles activation-pending; only the
+    /// guard's progress (D11) ever makes it `None`.
     Supervised(Option<Blocked>),
-    /// Quarantine was lost after being read back.
+    /// Quarantine was lost after being read back (step 8's fresh readback).
     Failed,
 }
 impl Settled {
@@ -135,15 +291,25 @@ impl Settled {
     }
 }
 
-/// Steps 4 (verdict already known) to 9.
-pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
+/// Steps 4 (verdict already known) to 8, under the invocation's readiness
+/// `deadline`: a step starts only if its success path and every later one's
+/// still fit ([`Budget::rest`]); otherwise the attempt settles BLOCKED
+/// (`readiness_deadline`) before that step touches anything.
+pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start, deadline: Deadline) -> Settled {
     match verdict {
         Verdict::Admitted => {}
         Verdict::Refused(refusal) => return Settled::Blocked(Blocked::Host(refusal)),
         Verdict::Unknown => return Settled::Blocked(Blocked::AdmissionUnknown),
     }
+    let late = Settled::Blocked(Unavailable(Seam::ReadinessDeadline).blocked());
+    if !deadline.admits(Budget::Quarantine.rest()) {
+        return late;
+    }
     if let Err(b) = start.quarantine() {
         return Settled::Blocked(b);
+    }
+    if !deadline.admits(Budget::Replay.rest()) {
+        return late;
     }
     let inputs = match start.replay() {
         Ok(inputs) => inputs,
@@ -155,21 +321,29 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
         Outcome::WaitOldScopes { .. } => return Settled::Waiting,
         Outcome::Fresh | Outcome::TerminalByReboot | Outcome::RestartContainer => {}
     }
+    if !deadline.admits(Budget::Container.rest()) {
+        return late;
+    }
     if let Err(b) = start.container(outcome) {
         return Settled::Blocked(b);
+    }
+    if !deadline.admits(Budget::Executors.rest()) {
+        return late;
     }
     if let Err(b) = start.executors() {
         return Settled::Blocked(b);
     }
-    if !start.attest_and_notify() {
-        return Settled::Blocked(Blocked::Seam(Seam::GuardExecutors));
+    if !deadline.admits(Budget::Ready.rest()) {
+        return late;
     }
-    match start.lifecycle() {
-        lifecycle::Outcome::Activated => Settled::Supervised(None),
-        lifecycle::Outcome::Blocked { seam, .. } => {
-            Settled::Supervised(Some(Unavailable(seam).blocked()))
-        }
-        lifecycle::Outcome::Failed { .. } => Settled::Failed,
+    match start.attest_and_notify(&deadline) {
+        // D11: READY is the end of the owner's start. The guard continues
+        // (A1 is served only to an attested owner, see `owner.rs`), and its
+        // progress replaces this condition from the next tick.
+        Ok(()) => Settled::Supervised(Some(Unavailable(Seam::Activation).blocked())),
+        Err(NotReady::Unproven) => Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
+        Err(NotReady::QuarantineLost) => Settled::Failed,
+        Err(NotReady::Late) => late,
     }
 }
 
@@ -181,7 +355,9 @@ pub(crate) fn advance(verdict: Verdict, start: &mut dyn Start) -> Settled {
 /// refusal never leaves a stale `true` behind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ReadBack {
-    /// Step 5: the host quarantine was installed and read back.
+    /// Step 5: the host quarantine was installed and read back. Only a gate:
+    /// step 8 never trusts it as current and reads the tables back again
+    /// right before READY (`attest_gate`'s `contained`).
     pub(crate) quarantine: bool,
     /// Step 7: the guard was forked and the three expiry executors are
     /// installed on its owner.
@@ -229,26 +405,35 @@ pub(super) const fn leaves(kind: ManagerKind) -> &'static [Leaf] {
 }
 
 /// Step 8 as a pure order: nothing is verified before steps 5 and 7 read
-/// back, `attest` is reached only after every leaf of `kind` verified, and
-/// `ready` (READY=1 / the runit `supervised` stamp) only with its proof.
-/// `true` only once `ready` succeeded.
+/// back, `attest` is reached only after every leaf of `kind` verified,
+/// `contained` (a fresh read-only host-quarantine readback, never step 5's
+/// stale bit) runs after `attest`, `in_time` (the readiness deadline) is
+/// re-checked after that, and `ready` (READY=1 / the runit `supervised`
+/// stamp) is sent only with every proof and in time. `Ok` only once `ready`
+/// succeeded.
 pub(super) fn attest_gate(
     kind: ManagerKind,
     read_back: ReadBack,
     mut verify: impl FnMut(Leaf) -> Result<()>,
     attest: impl FnOnce() -> Result<SupervisedContained>,
+    contained: impl FnOnce() -> bool,
+    in_time: impl FnOnce() -> bool,
     ready: impl FnOnce(&SupervisedContained) -> Result<()>,
-) -> bool {
+) -> std::result::Result<(), NotReady> {
     if !read_back.complete() {
-        return false;
+        return Err(NotReady::Unproven);
     }
     if leaves(kind).iter().any(|leaf| verify(*leaf).is_err()) {
-        return false;
+        return Err(NotReady::Unproven);
     }
-    match attest() {
-        Ok(proof) => ready(&proof).is_ok(),
-        Err(_) => false,
+    let proof = attest().map_err(|_| NotReady::Unproven)?;
+    if !contained() {
+        return Err(NotReady::QuarantineLost);
     }
+    if !in_time() {
+        return Err(NotReady::Late);
+    }
+    ready(&proof).map_err(|_| NotReady::Unproven)
 }
 
 /// What step 8 needs from `run`: the owner domain captured at step 3, the
@@ -275,6 +460,22 @@ impl ReadyContext {
                 _ => Err(Error::CgroupMismatch),
             },
         }
+    }
+}
+
+/// The allocation store as the owner holds it. Its one directory handle is
+/// owner-private in the descriptor inventory while the store lives, so the
+/// confined children 6b runs while holding it (the Docker inspect and
+/// lifecycle verbs) pass `inventory::verify()`. Steps 5 and 6b open it
+/// transiently; nothing holds it across ticks.
+pub(super) struct OwnerStore {
+    store: vprouter_core::allocation::AllocationStore,
+    _inventory: super::super::inventory::Registration,
+}
+impl std::ops::Deref for OwnerStore {
+    type Target = vprouter_core::allocation::AllocationStore;
+    fn deref(&self) -> &Self::Target {
+        &self.store
     }
 }
 
@@ -318,10 +519,23 @@ impl ProductStart {
         self.guard.take()
     }
     /// Step 7's staged read (D6): the pair `staging::write` left for this
-    /// exit, validated against the allocation step 5 committed. Nothing
-    /// staged is the custody seam, never `UnsafeInput`; a pair for another
-    /// allocation or generation is ambiguous.
-    fn staged(&self) -> std::result::Result<super::super::spec::LaunchSpec, Blocked> {
+    /// exit, read through the protected loaders the guard uses
+    /// (`staging::load` + `staging::load_evidence`) and accepted against the
+    /// allocation step 5 committed (`staging::accept`: `bind_staging`, the
+    /// gateway artifact kind, the same allocation). Nothing staged is the
+    /// custody seam, never `UnsafeInput`. `staging::write` puts the evidence
+    /// first, so a spec whose evidence is absent, truncated, substituted or
+    /// for another allocation or generation is a torn or foreign pair:
+    /// ambiguous.
+    fn staged(
+        &self,
+    ) -> std::result::Result<
+        (
+            super::super::spec::LaunchSpec,
+            super::super::spec::StagingEvidence,
+        ),
+        Blocked,
+    > {
         let record = self
             .record
             .as_ref()
@@ -334,36 +548,35 @@ impl ProductStart {
             Error::LaunchUnavailable => Unavailable(Seam::GuardExecutors).blocked(),
             _ => Blocked::Ambiguous,
         })?;
-        // The same structural comparison `staging::accept` makes.
-        let same = matches!(
-            (serde_json::to_value(&spec.allocation), serde_json::to_value(record)),
-            (Ok(a), Ok(b)) if a == b
-        );
-        if !same || spec.generation != record.generation {
+        let evidence =
+            staging::load_evidence(&self.digest, &exit.exit_id).map_err(|_| Blocked::Ambiguous)?;
+        staging::accept(&spec, &evidence, record).map_err(|_| Blocked::Ambiguous)?;
+        if spec.generation != record.generation {
             return Err(Blocked::Ambiguous);
         }
-        let evidence =
-            staging::evidence_path(&self.digest, &exit.exit_id).map_err(|_| Blocked::Ambiguous)?;
-        // `staging::write` puts evidence first, so a spec without regular-file
-        // evidence beside it is a torn or foreign pair: ambiguous.
-        match std::fs::symlink_metadata(&evidence) {
-            Ok(meta) if meta.file_type().is_file() => Ok(spec),
-            _ => Err(Blocked::Ambiguous),
-        }
+        Ok((spec, evidence))
     }
-    fn store(&self) -> std::result::Result<vprouter_core::allocation::AllocationStore, Blocked> {
+    fn store(&self) -> std::result::Result<OwnerStore, Blocked> {
         let primary = self
             .derived
             .exits
             .first()
             .ok_or(Unavailable(Seam::HostQuarantine).blocked())?;
         // The records directory is host provisioning; a missing or unsafe one
-        // is the quarantine producer's typed refusal, never created here.
-        vprouter_core::allocation::AllocationStore::open(
-            &primary.state_dir,
-            &self.derived.deployment_id,
-        )
-        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())
+        // is the quarantine producer's typed refusal, never created here. An
+        // inventory refusal (a second new descriptor) is refused the same way.
+        let (store, inventory) = super::super::inventory::Registration::store(|| {
+            vprouter_core::allocation::AllocationStore::open(
+                &primary.state_dir,
+                &self.derived.deployment_id,
+            )
+            .map_err(|_| Error::LaunchUnavailable)
+        })
+        .map_err(|_| Unavailable(Seam::HostQuarantine).blocked())?;
+        Ok(OwnerStore {
+            store,
+            _inventory: inventory,
+        })
     }
     fn derive(&self, generation: u64) -> Result<AllocationRecord> {
         let mut record = self.derived.clone();
@@ -413,7 +626,7 @@ impl Start for ProductStart {
     }
     fn executors(&mut self) -> std::result::Result<(), Blocked> {
         self.read_back.executors = false;
-        let _spec = self.staged()?;
+        let _pair = self.staged()?;
         // The staged pair is present and names this allocation. The fork
         // (`PendingOwner::fork_product` with `ProductGuardInputs`) needs a
         // `PlannedAttempt` + owned `JournalServer`, and the journal plans an
@@ -422,23 +635,30 @@ impl Start for ProductStart {
         // executors exist, so step 8 stays unreachable: typed, never faked.
         Err(Unavailable(Seam::GuardExecutors).blocked())
     }
-    fn attest_and_notify(&mut self) -> bool {
+    fn attest_and_notify(&mut self, deadline: &Deadline) -> std::result::Result<(), NotReady> {
         let Some(ready) = self.ready.as_ref() else {
-            return false;
+            return Err(NotReady::Unproven);
         };
         let guard = self.guard.as_deref();
+        let record = self.record.as_ref();
         attest_gate(
             ready.kind,
             self.read_back,
             |leaf| ready.verify(leaf, guard),
             || SupervisedContained::attest(&ready.domains, &ready.owner),
+            // Read-only (`Mode::Verify`), in a confined child bounded by
+            // `quarantine::BOUND`; anything but `Matching` is a loss.
+            || {
+                record.is_some_and(|record| {
+                    matches!(
+                        quarantine::run(quarantine::Mode::Verify, record),
+                        Ok(quarantine::Readback::Matching)
+                    )
+                })
+            },
+            || deadline.admits(Duration::ZERO),
             |proof| ready.notify.borrow_mut().send(Notification::Ready(proof)),
         )
-    }
-    fn lifecycle(&mut self) -> lifecycle::Outcome {
-        lifecycle::drive(&mut lifecycle::Product {
-            quarantine: || false,
-        })
     }
 }
 
@@ -469,6 +689,13 @@ fn deployment(argv: &Argv, bytes: &[u8]) -> Result<Deployment> {
     let config = structured.configuration();
     if vprouter_core::status_document::deployment_digest(&config.deployment_id) != argv.deployment {
         return Err(Error::OwnershipMismatch);
+    }
+    // The core schema also accepts a bare `sha256:<hex>` image id (migration
+    // reads it); the owner pulls nothing and pins by repository digest only
+    // (`<name>@sha256:<hex>`, the predicate `container::Plan::new` uses), so
+    // a bare id is refused here, before any host write (W4-A).
+    if !super::super::spec::image_ref(&config.gateway_image) {
+        return Err(Error::InvalidSpec);
     }
     // Generation 0 is invalid by construction. The per-exit names do not
     // depend on the generation; the committed one is read from the store at
@@ -704,6 +931,7 @@ pub(super) fn run(argv: &Argv) -> i32 {
     let mut terminal: Option<guard::Next> = None;
     loop {
         let now = Instant::now();
+        let boot = boot_clock();
         // Runit: the watchdog's death is fatal.
         if let Some((_, child)) = watchdog.as_mut()
             && !matches!(child.try_wait(), Ok(None))
@@ -803,7 +1031,8 @@ pub(super) fn run(argv: &Argv) -> i32 {
         }
         if let Some(verdict) = probe.as_mut().and_then(|p| p.poll(now)) {
             probe = None;
-            let settled = advance(verdict, &mut start);
+            let deadline = readiness.admit(verdict, boot);
+            let settled = advance(verdict, &mut start, deadline);
             // Step 7's guard (only ever forked before a successful step 8)
             // is serviced by the loop from the next tick on.
             if let Some(slot) = start.take_guard() {
@@ -949,10 +1178,14 @@ const OWNER_STOP_GRACE: u8 = super::super::guard_lifecycle::product::STOP_GRACE;
 /// container itself, bounded by the verb's own budget. Without a staged spec
 /// there is no container identity to act on, so the step stays typed.
 fn owner_container_stop(digest: &str, exit: &str) -> stop::StepStatus {
-    let Ok(spec) = staging::load(digest, exit) else {
-        return stop::StepStatus::NotTested(Seam::Container);
+    // The staged container, else one created at step 6b but never staged
+    // (W4-A): a crash between create and stage still names its container.
+    let target = match staging::stop_target(digest, exit) {
+        Ok(Some(target)) => target,
+        Ok(None) => return stop::StepStatus::NotTested(Seam::Container),
+        Err(_) => return stop::StepStatus::Failed,
     };
-    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&spec.container_id) else {
+    let Ok(id) = vprouter_linux::docker::lifecycle::ContainerId::parse(&target) else {
         return stop::StepStatus::Failed;
     };
     let request = super::super::kernel::docker_lifecycle::Request::Stop(id, OWNER_STOP_GRACE);
@@ -986,11 +1219,11 @@ pub(super) fn lab_product_start() -> Result<ProductStart> {
         &d.domains,
     ))
 }
-/// Lab only: steps 5-9 of the product start after a lab verdict.
+/// Lab only: steps 5-8 of the product start after a lab verdict.
 #[cfg(test)]
 pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
     match lab_product_start() {
-        Ok(mut start) => advance(verdict, &mut start),
+        Ok(mut start) => advance(verdict, &mut start, Deadline::after(boot_clock())),
         Err(_) => Settled::Failed,
     }
 }
@@ -998,11 +1231,7 @@ pub(super) fn lab_product_settle(verdict: Verdict) -> Settled {
 /// (lab-mounted) records directory, as step 7 sees it. The host quarantine is
 /// not installed and not marked read back.
 #[cfg(test)]
-pub(super) fn lab_committed_start() -> Result<(
-    ProductStart,
-    vprouter_core::allocation::AllocationStore,
-    AllocationRecord,
-)> {
+pub(super) fn lab_committed_start() -> Result<(ProductStart, OwnerStore, AllocationRecord)> {
     let mut start = lab_product_start()?;
     let record = start.allocation().map_err(|_| Error::AllocationMismatch)?;
     let store = start.store().map_err(|_| Error::LaunchUnavailable)?;
@@ -1032,6 +1261,44 @@ pub(super) fn lab_domains() -> Result<Domains> {
         deployment: vprouter_core::status_document::deployment_digest(&config.deployment_id),
     };
     deployment(&argv, &bytes).map(|d| d.domains)
+}
+
+/// Test and lab only: every descriptor the product owner holds open from
+/// `run`'s step 3 to its exit, opened the way `run` opens them: the runtime
+/// directory, the bound control listener, the runit feed socket (its watcher
+/// end leaves with the watchdog fork and closes here, as in `fork_watchdog`)
+/// and a notify socket. Each one is owner-private in the descriptor
+/// inventory, so `inventory::verify()` (the 6b Docker inspect child, every
+/// spine native, `GuardInputs::seal`) sees exactly what a product owner
+/// would. The allocation store is not held across steps: steps 5 and 6b open
+/// it transiently (`ProductStart::store`) and close it before returning.
+#[cfg(test)]
+pub(super) struct OwnerDescriptors {
+    _dir: RuntimeDir,
+    _listener: Listener,
+    _feed: Feed,
+    _notify: super::super::supervision::SdNotify,
+}
+#[cfg(test)]
+pub(super) fn lab_owner_descriptors(root: &std::path::Path) -> Result<OwnerDescriptors> {
+    use super::super::supervision::{NotifyTarget, SdNotify};
+    let config = status::tests::config();
+    let digest = vprouter_core::status_document::deployment_digest(&config.deployment_id);
+    let dir = RuntimeDir::at(root, &digest)?;
+    let listener = Listener::bind(&dir)?;
+    let (feed, watcher) = Feed::pair()?;
+    drop(watcher);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let name = format!("vprouter-v2-test-owner-{}-{nanos:x}", std::process::id());
+    let notify = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes()))?;
+    Ok(OwnerDescriptors {
+        _dir: dir,
+        _listener: listener,
+        _feed: feed,
+        _notify: notify,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,8 +1440,7 @@ mod tests {
         inputs: Option<Inputs>,
         container: Option<Blocked>,
         executors: Option<Blocked>,
-        attest: bool,
-        lifecycle: Option<lifecycle::Outcome>,
+        attest: Option<NotReady>,
     }
     const FRESH: Inputs = Inputs {
         journal: Journal::None,
@@ -1200,24 +1466,28 @@ mod tests {
             self.calls.push("executors");
             self.executors.map_or(Ok(()), Err)
         }
-        fn attest_and_notify(&mut self) -> bool {
+        fn attest_and_notify(&mut self, _deadline: &Deadline) -> std::result::Result<(), NotReady> {
             self.calls.push("attest");
-            self.attest
-        }
-        fn lifecycle(&mut self) -> lifecycle::Outcome {
-            self.calls.push("lifecycle");
-            self.lifecycle.unwrap_or(lifecycle::Outcome::Blocked {
-                at: lifecycle::Step::Activation,
-                seam: Seam::Activation,
-            })
+            self.attest.map_or(Ok(()), Err)
         }
     }
     fn happy() -> Fake {
         Fake {
             inputs: Some(FRESH),
-            attest: true,
             ..Fake::default()
         }
+    }
+    /// A deadline with the whole bound left (the clock stands at admission).
+    fn roomy() -> Deadline {
+        Deadline::with_clock(Duration::ZERO, || Duration::ZERO)
+    }
+    thread_local! {
+        static NOW: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+    /// A deadline admitted at boot time 0, read on this thread's `NOW`.
+    fn at(now: Duration) -> Deadline {
+        NOW.with(|n| n.set(now));
+        Deadline::with_clock(Duration::ZERO, || NOW.with(std::cell::Cell::get))
     }
 
     #[test]
@@ -1228,14 +1498,14 @@ mod tests {
             Refusal::HostFirewallUnknown,
         ] {
             let mut fake = happy();
-            let settled = advance(Verdict::Refused(refusal), &mut fake);
+            let settled = advance(Verdict::Refused(refusal), &mut fake, roomy());
             assert_eq!(settled, Settled::Blocked(Blocked::Host(refusal)));
             assert!(fake.calls.is_empty(), "no step after a refusal");
             assert!(!matches!(settled.condition(), Condition::Supervised(_)));
         }
         let mut fake = happy();
         assert_eq!(
-            advance(Verdict::Unknown, &mut fake),
+            advance(Verdict::Unknown, &mut fake, roomy()),
             Settled::Blocked(Blocked::AdmissionUnknown)
         );
         assert!(fake.calls.is_empty());
@@ -1250,7 +1520,11 @@ mod tests {
         // Product today: quarantine unavailable -> BLOCKED, never attested.
         // Product without a provisioned records directory: the allocation
         // cannot be committed, so the quarantine producer refuses typed.
-        let settled = advance(Verdict::Admitted, &mut lab_product_start().unwrap());
+        let settled = advance(
+            Verdict::Admitted,
+            &mut lab_product_start().unwrap(),
+            roomy(),
+        );
         assert_eq!(
             settled,
             Settled::Blocked(Blocked::Seam(Seam::HostQuarantine))
@@ -1310,59 +1584,33 @@ mod tests {
             ),
             (
                 Fake {
-                    attest: false,
+                    attest: Some(NotReady::Unproven),
                     ..happy()
                 },
                 Settled::Blocked(Blocked::Seam(Seam::GuardExecutors)),
                 &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
-            (
-                happy(),
-                Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
-            ),
+            // Step 8's fresh readback lost the quarantine: Failed (the stop
+            // path), never READY and never a retry over a lost table.
             (
                 Fake {
-                    lifecycle: Some(lifecycle::Outcome::Activated),
-                    ..happy()
-                },
-                Settled::Supervised(None),
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
-            ),
-            (
-                Fake {
-                    lifecycle: Some(lifecycle::Outcome::Failed {
-                        at: lifecycle::Step::Staging,
-                    }),
+                    attest: Some(NotReady::QuarantineLost),
                     ..happy()
                 },
                 Settled::Failed,
-                &[
-                    "quarantine",
-                    "replay",
-                    "container",
-                    "executors",
-                    "attest",
-                    "lifecycle",
-                ][..],
+                &["quarantine", "replay", "container", "executors", "attest"][..],
+            ),
+            // D11: READY ends the owner's start. No owner step 9 runs; the
+            // guard's progress drives the condition from the next tick, so
+            // the owner itself never settles active.
+            (
+                happy(),
+                Settled::Supervised(Some(Blocked::Seam(Seam::Activation))),
+                &["quarantine", "replay", "container", "executors", "attest"][..],
             ),
         ] {
             let mut fake = fake;
-            assert_eq!(advance(Verdict::Admitted, &mut fake), expect);
+            assert_eq!(advance(Verdict::Admitted, &mut fake, roomy()), expect);
             assert_eq!(fake.calls, calls);
         }
         // Activation pending is supervised (attested) but BLOCKED, not READY.
@@ -1389,7 +1637,7 @@ mod tests {
             ..happy()
         };
         assert_eq!(
-            advance(Verdict::Admitted, &mut fake),
+            advance(Verdict::Admitted, &mut fake, roomy()),
             Settled::Blocked(Blocked::Ambiguous)
         );
         assert_eq!(fake.calls, ["quarantine", "replay"]);
@@ -1401,7 +1649,10 @@ mod tests {
             }),
             ..happy()
         };
-        assert_eq!(advance(Verdict::Admitted, &mut fake), Settled::Waiting);
+        assert_eq!(
+            advance(Verdict::Admitted, &mut fake, roomy()),
+            Settled::Waiting
+        );
         assert_eq!(fake.calls, ["quarantine", "replay"]);
         assert_eq!(Settled::Waiting.condition(), Condition::Starting);
     }
@@ -1412,7 +1663,16 @@ mod tests {
         read_back: ReadBack,
         fail: Option<Leaf>,
         attest_ok: bool,
-    ) -> (bool, Vec<String>) {
+    ) -> (std::result::Result<(), NotReady>, Vec<String>) {
+        gate_contained(kind, read_back, fail, attest_ok, (true, true))
+    }
+    fn gate_contained(
+        kind: ManagerKind,
+        read_back: ReadBack,
+        fail: Option<Leaf>,
+        attest_ok: bool,
+        (contained, in_time): (bool, bool),
+    ) -> (std::result::Result<(), NotReady>, Vec<String>) {
         let calls = RefCell::new(Vec::new());
         let ok = attest_gate(
             kind,
@@ -1432,6 +1692,14 @@ mod tests {
                 } else {
                     Err(Error::CgroupMismatch)
                 }
+            },
+            || {
+                calls.borrow_mut().push("quarantine".into());
+                contained
+            },
+            || {
+                calls.borrow_mut().push("deadline".into());
+                in_time
             },
             |_| {
                 calls.borrow_mut().push("ready".into());
@@ -1471,29 +1739,99 @@ mod tests {
                     executors: true,
                 },
             ] {
-                assert_eq!(gate(kind, read_back, None, true), (false, vec![]));
+                assert_eq!(
+                    gate(kind, read_back, None, true),
+                    (Err(NotReady::Unproven), vec![])
+                );
             }
-            // Every leaf, then attest, then READY / the stamp.
+            // Every leaf, then attest, then the fresh quarantine readback,
+            // then the deadline, then READY / the stamp.
             let (ok, calls) = gate(kind, READ_BACK, None, true);
             let mut full = expect.clone();
-            full.extend(["attest".into(), "ready".into()]);
-            assert!(ok);
+            full.extend([
+                "attest".into(),
+                "quarantine".into(),
+                "deadline".into(),
+                "ready".into(),
+            ]);
+            assert_eq!(ok, Ok(()));
             assert_eq!(calls, full);
             // A leaf that fails stops before attest; nothing is sent.
             for (i, leaf) in leaves(kind).iter().enumerate() {
                 let (ok, calls) = gate(kind, READ_BACK, Some(*leaf), true);
-                assert!(!ok);
+                assert_eq!(ok, Err(NotReady::Unproven));
                 assert_eq!(calls, expect[..=i]);
             }
-            // A failed attest sends nothing.
+            // A failed attest sends nothing and reads nothing back.
             let (ok, calls) = gate(kind, READ_BACK, None, false);
             let mut attested = expect.clone();
             attested.push("attest".into());
-            assert!(!ok);
+            assert_eq!(ok, Err(NotReady::Unproven));
+            assert_eq!(calls, attested);
+            // Step 5's bit is never trusted as current: a fresh readback that
+            // is not `Matching` sends nothing, after a successful attest.
+            let (ok, calls) = gate_contained(kind, READ_BACK, None, true, (false, true));
+            attested.push("quarantine".into());
+            assert_eq!(ok, Err(NotReady::QuarantineLost));
+            assert_eq!(calls, attested);
+            // Every proof held but the deadline passed meanwhile: no READY.
+            let (ok, calls) = gate_contained(kind, READ_BACK, None, true, (true, false));
+            attested.push("deadline".into());
+            assert_eq!(ok, Err(NotReady::Late));
             assert_eq!(calls, attested);
         }
         assert!(!leaves(ManagerKind::Systemd).contains(&Leaf::Watchdog));
         assert!(leaves(ManagerKind::Runit).contains(&Leaf::Watchdog));
+    }
+
+    /// Integrator ask 3: the product owner's whole descriptor set passes
+    /// `inventory::verify()`, an unregistered descriptor beside it still
+    /// fails, and dropping the set leaves no stale registration behind. A
+    /// fresh process: libtest's own threads and other tests' descriptors
+    /// would otherwise be open too.
+    #[test]
+    fn the_product_owner_descriptor_set_passes_inventory_verify() {
+        use super::super::super::inventory;
+        const CHILD: &str = "VPROUTER_OWNER_INVENTORY_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // SAFETY: this re-executed process runs only this test, and nothing
+        // in it owns a descriptor above stdio yet; the harness's inherited
+        // ones (a jobserver, say) are closed so the inventory starts empty.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            );
+        }
+        inventory::verify().unwrap();
+        let scratch = super::super::dir::tests::Scratch::new("owner-inventory");
+        let set = lab_owner_descriptors(&scratch.runtime()).unwrap();
+        inventory::verify().unwrap();
+        // The rejection of unknown descriptors is kept.
+        let stray = std::fs::File::open("/dev/null").unwrap();
+        assert!(matches!(inventory::verify(), Err(Error::DescriptorPolicy)));
+        drop(stray);
+        inventory::verify().unwrap();
+        // Each registration leaves with its descriptor.
+        drop(set);
+        inventory::verify().unwrap();
     }
 
     #[test]
@@ -1515,7 +1853,7 @@ mod tests {
         .unwrap();
         let sd = SdNotify::connect(&NotifyTarget::Abstract(name.into_bytes())).unwrap();
         let notify = RefCell::new(Notify::systemd(sd));
-        let send = |read_back, fail| {
+        let send = |read_back, fail, contained| {
             attest_gate(
                 ManagerKind::Systemd,
                 read_back,
@@ -1527,8 +1865,11 @@ mod tests {
                     }
                 },
                 || Ok(SupervisedContained::for_test()),
+                || contained,
+                || true,
                 |proof| notify.borrow_mut().send(Notification::Ready(proof)),
             )
+            .is_ok()
         };
         let recv = || {
             let mut buf = [0u8; 64];
@@ -1536,10 +1877,15 @@ mod tests {
                 .ok()
                 .map(|(n, _)| String::from_utf8(buf[..n].to_vec()).unwrap())
         };
-        assert!(!send(ReadBack::default(), None));
-        assert!(!send(READ_BACK, Some(Leaf::Role(Role::ExpiryData))));
-        assert_eq!(recv(), None, "no READY without read-back and every leaf");
-        assert!(send(READ_BACK, None));
+        assert!(!send(ReadBack::default(), None, true));
+        assert!(!send(READ_BACK, Some(Leaf::Role(Role::ExpiryData)), true));
+        assert!(!send(READ_BACK, None, false));
+        assert_eq!(
+            recv(),
+            None,
+            "no READY without read-back, every leaf and a fresh quarantine readback"
+        );
+        assert!(send(READ_BACK, None, true));
         assert_eq!(recv().as_deref(), Some("READY=1"));
         assert_eq!(recv(), None);
     }
@@ -1587,9 +1933,13 @@ mod tests {
         assert!(!start.read_back.executors);
         assert!(start.take_guard().is_none());
         // Without step 5's read-back or a ready context nothing is sent.
-        assert!(!start.attest_and_notify());
+        assert_eq!(start.attest_and_notify(&roomy()), Err(NotReady::Unproven));
         start.read_back = READ_BACK;
-        assert!(!start.attest_and_notify(), "no ReadyContext in labs");
+        assert_eq!(
+            start.attest_and_notify(&roomy()),
+            Err(NotReady::Unproven),
+            "no ReadyContext in labs"
+        );
     }
 
     #[test]
@@ -1634,6 +1984,17 @@ mod tests {
             Err(Error::OwnershipMismatch)
         ));
         assert!(deployment(&bad, b"{}").is_err());
+        // W4-A: core accepts a bare image id; the owner refuses it at load.
+        let mut bare = status::tests::config();
+        bare.gateway_image = format!("sha256:{}", "a".repeat(64));
+        let bytes = serde_json::to_vec(&bare).unwrap();
+        assert!(vprouter_core::config::Configuration::parse(&bytes).is_ok());
+        let argv = Argv {
+            command: super::super::argv::Command::Run,
+            manager: ManagerKind::Systemd,
+            deployment: vprouter_core::status_document::deployment_digest(&bare.deployment_id),
+        };
+        assert!(matches!(deployment(&argv, &bytes), Err(Error::InvalidSpec)));
     }
 
     #[test]
@@ -1720,6 +2081,132 @@ mod tests {
         assert!(!r.overdue(at(3600), READINESS_BOUND));
         // The bound fires before the 90 s manager watchdog would.
         assert!(READINESS_BOUND < super::super::super::supervision::WATCHDOG);
+    }
+
+    #[test]
+    fn the_readiness_deadline_is_fixed_at_the_first_admission() {
+        let s = Duration::from_secs;
+        let mut r = Readiness::default();
+        // Refusals fix nothing.
+        let refused = Verdict::Refused(Refusal::HostFirewallLegacyUnsupported);
+        let first = r.admit(refused, s(5));
+        assert_eq!(r.deadline, None);
+        assert_eq!(first, Deadline::after(s(5)));
+        // The first admission fixes it; later attempts never move it.
+        let fixed = r.admit(Verdict::Admitted, s(10));
+        assert_eq!(fixed, Deadline::after(s(10)));
+        assert_eq!(r.admit(Verdict::Admitted, s(40)), fixed);
+        assert_eq!(r.admit(Verdict::Unknown, s(45)), fixed);
+        // A new lifecycle (`Readiness::default()`) clears it.
+        assert_eq!(Readiness::default().deadline, None);
+        // Remaining time is never negative; expired admits nothing.
+        assert_eq!(at(s(0)).remaining(), READINESS_BOUND);
+        assert!(at(s(59)).admits(s(1)));
+        assert!(!at(s(59)).admits(s(2)));
+        assert!(!at(s(60)).admits(Duration::ZERO));
+        assert_eq!(at(s(3600)).remaining(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_readiness_deadline_gates_every_step() {
+        // Each step starts only if it and every later step still fit; a
+        // refused step touches nothing.
+        let calls_before = |budget: Budget| -> Vec<&'static str> {
+            let all = ["quarantine", "replay", "container", "executors", "attest"];
+            let i = Budget::ORDER.iter().position(|b| *b == budget).unwrap();
+            all[..i].to_vec()
+        };
+        for budget in Budget::ORDER {
+            // Just short of what this step still needs, measured from the
+            // deadline: refused at this step, after every earlier one ran.
+            let short = READINESS_BOUND - budget.rest() + Duration::from_millis(1);
+            let mut fake = happy();
+            let settled = advance(Verdict::Admitted, &mut fake, at(short));
+            if budget.rest().is_zero() {
+                // A zero-budget step fits while any time is left.
+                assert_eq!(fake.calls.len(), 5);
+                continue;
+            }
+            // Steps whose own budget is zero run before the refusal moves
+            // to the next non-zero step: compare with the first step that
+            // needs more than is left.
+            let refused_at = Budget::ORDER
+                .into_iter()
+                .find(|b| b.rest() > READINESS_BOUND - short)
+                .unwrap();
+            assert_eq!(
+                settled,
+                Settled::Blocked(Blocked::Seam(Seam::ReadinessDeadline)),
+                "{budget:?}"
+            );
+            assert_eq!(fake.calls, calls_before(refused_at), "{budget:?}");
+        }
+        // Exactly enough left: the whole start runs and settles supervised.
+        let mut fake = happy();
+        let exact = READINESS_BOUND - Budget::Quarantine.rest();
+        assert_eq!(
+            advance(Verdict::Admitted, &mut fake, at(exact)),
+            Settled::Supervised(Some(Blocked::Seam(Seam::Activation)))
+        );
+        // Step 8 reports `Late` when the deadline passed during it.
+        let mut fake = Fake {
+            attest: Some(NotReady::Late),
+            ..happy()
+        };
+        assert_eq!(
+            advance(Verdict::Admitted, &mut fake, roomy()),
+            Settled::Blocked(Blocked::Seam(Seam::ReadinessDeadline))
+        );
+        assert_eq!(
+            Blocked::Seam(Seam::ReadinessDeadline).reason(),
+            StatusReason::GuardUnavailable
+        );
+    }
+
+    /// Review finding 4's numbers. The success path the deadline gates:
+    /// 10 (step 5) + 0 (6) + 35.5 (6b) + 0 (7 as wired) + 10 (8) = 55.5 s of
+    /// 60 s. Refusing paths are longer, by reaps the success path never pays.
+    #[test]
+    fn refusing_paths_overrun_only_into_the_exit() {
+        let ms = Duration::from_millis;
+        assert_eq!(Budget::Quarantine.rest(), ms(55_500));
+        assert_eq!(Budget::Container.rest(), ms(45_500));
+        assert_eq!(Budget::Ready.rest(), ms(10_000));
+        assert_eq!(READINESS_BOUND - Budget::Quarantine.rest(), ms(4_500));
+        // The longest refusing 6b: every child times out and its reap runs
+        // the full loop (inspect x2 + verb x3 = five children).
+        let refusing_6b = super::super::container::WORST_CASE + REAP * 5;
+        assert_eq!(REAP, ms(10_240));
+        assert_eq!(refusing_6b, ms(86_700));
+        // Admitted at the last instant 6b may start, the refusing tail ends
+        // this far past the deadline; nothing is notified (the attempt is
+        // BLOCKED) and the loop's expiry exit runs on the next tick.
+        let latest_6b_start = READINESS_BOUND - Budget::Container.rest();
+        assert_eq!(latest_6b_start + refusing_6b - READINESS_BOUND, ms(41_200));
+        // The watchdog: one synchronous success path fits between feeds;
+        // the worst refusing attempt (5 + 6b, all reaps, the quarantine
+        // child's blocking reap not bounded) does not. Reported, not
+        // relaxed: it ends in the manager's watchdog restart.
+        use super::super::watchdog::{FEED_INTERVAL, WATCHDOG};
+        assert!(FEED_INTERVAL + Budget::Quarantine.rest() < WATCHDOG);
+        assert!(FEED_INTERVAL + quarantine::BOUND + refusing_6b > WATCHDOG);
+    }
+
+    /// D11 item 5's proof, and why it is a report: the 6c spine alone is
+    /// 52 s, so 6b + 6c + 7 + 8 cannot fit the 60 s bound.
+    #[test]
+    fn the_custody_spine_does_not_fit() {
+        let ms = Duration::from_millis;
+        assert_eq!(SPINE, ms(52_000));
+        let with_spine = Budget::Quarantine.rest() + SPINE;
+        assert_eq!(with_spine, ms(107_500));
+        assert!(with_spine > READINESS_BOUND);
+        // Even without step 5 and step 8's children, 6b + 6c is 87.5 s.
+        assert_eq!(super::super::container::WORST_CASE + SPINE, ms(87_500));
+        // What 6c may take inside the bound today: 4.5 s, i.e. two windows.
+        let room = READINESS_BOUND - Budget::Quarantine.rest();
+        assert_eq!(room, ms(4_500));
+        assert_eq!(room.as_millis() / 2_000, 2);
     }
 
     #[test]

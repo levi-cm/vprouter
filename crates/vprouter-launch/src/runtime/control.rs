@@ -236,9 +236,17 @@ fn discard_queued(socket: &OwnedFd) {
 }
 
 /// The bound, listening `control.sock`.
-#[derive(Debug)]
 pub(crate) struct Listener {
     socket: OwnedFd,
+    /// Owner-private inventory custody of `socket` (see `RuntimeDir`).
+    _inventory: super::super::inventory::Registration,
+}
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
 }
 impl Listener {
     /// Bind `control.sock` inside the retained runtime directory, resolved
@@ -278,7 +286,8 @@ impl Listener {
             return Err(Error::OwnershipMismatch);
         }
         rustix::net::listen(&socket, BACKLOG).map_err(|_| Error::UnsupportedPlatform)?;
-        Ok(Self { socket })
+        let _inventory = super::super::inventory::Registration::owned(&[socket.as_fd()])?;
+        Ok(Self { socket, _inventory })
     }
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.socket.as_fd()

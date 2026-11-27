@@ -35,6 +35,12 @@ fn pristine(step: &str) -> Result<(), String> {
     super::pristine_single_threaded().map_err(|e| format!("{step}: not pristine: {e:?}"))
 }
 
+/// The owner's descriptor inventory, as every confined child and the guard
+/// fork check it (`inventory::verify()`).
+fn owner_inventory(step: &str) -> Result<(), String> {
+    super::super::inventory::verify().map_err(|e| format!("{step}: inventory: {e:?}"))
+}
+
 pub fn run() -> Result<(), String> {
     pristine("entry")?;
     // Verdicts travel only as exit codes.
@@ -107,10 +113,21 @@ pub fn run() -> Result<(), String> {
     term_stops_the_guard_first_and_retains_quarantine()?;
     guard_kill_is_the_guard_death_path()?;
     guard_exit_zero_is_an_immediate_new_lifecycle()?;
+    // Steps 5-7 run with the product owner's own descriptors open (runtime
+    // dir, control listener, runit feed socket, notify socket), opened by the
+    // product constructors, so an owner descriptor that drops out of the
+    // inventory fails `inventory::verify()` here as it would in the product.
+    let scratch = super::dir::tests::Scratch::new("owner-lab");
+    let held = super::manager::lab_owner_descriptors(&scratch.runtime())
+        .map_err(|e| format!("owner descriptors: {e:?}"))?;
+    owner_inventory("owner descriptors held")?;
     // W4-B: the staged pair (D6) in a private mount namespace.
     let staged = staged_pair_scenarios()?;
     // Last: it moves this lab process into a fresh network namespace.
     host_quarantine_in_a_disposable_netns()?;
+    owner_inventory("after steps 5-7")?;
+    drop(held);
+    drop(scratch);
     pristine("exit")?;
     println!("owner_runtime_lab: {} scenarios ok", 19 + staged);
     Ok(())
@@ -884,6 +901,8 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
     use super::manager::Start;
     let (mut start, store, record) =
         super::manager::lab_committed_start().map_err(|e| format!("commit: {e:?}"))?;
+    // The held store is owner-private in the inventory (`OwnerStore`).
+    owner_inventory("step 7 with the store held")?;
     let unavailable = Err(Blocked::Seam(super::Seam::GuardExecutors));
     require(
         start.executors() == unavailable,
@@ -905,7 +924,11 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
         !start.lab_read_back().executors && !start.lab_guard(),
         "no executors read back, no guard handed to the loop",
     )?;
-    require(!start.attest_and_notify(), "step 8 never notifies")?;
+    let deadline = super::manager::Deadline::after(super::manager::boot_clock());
+    require(
+        start.attest_and_notify(&deadline).is_err(),
+        "step 8 never notifies",
+    )?;
     // A spec without its evidence is a torn pair: ambiguous, fail-closed.
     let evidence_path =
         super::staging::evidence_path(start.lab_digest(), exit).map_err(|e| format!("{e:?}"))?;
@@ -914,6 +937,30 @@ fn step7_reads_the_staged_pair_and_refuses_typed() -> Result<(), String> {
     require(
         start.executors() == Err(Blocked::Ambiguous),
         "torn pair is ambiguous",
+    )?;
+    // A truncated evidence file beside the spec is torn too: the owner reads
+    // it through the guard's protected loader, never by file type alone.
+    std::fs::write(&evidence_path, b"").map_err(|e| format!("truncate evidence: {e}"))?;
+    require(
+        start.executors() == Err(Blocked::Ambiguous),
+        "zero-length evidence is ambiguous",
+    )?;
+    // Evidence for another artifact (substituted beside a valid spec) fails
+    // `staging::accept`'s `bind_staging`.
+    let mut foreign: serde_json::Value =
+        serde_json::from_slice(&saved).map_err(|e| format!("parse evidence: {e}"))?;
+    let image = foreign
+        .get_mut("image_ref")
+        .ok_or("evidence has no image_ref")?;
+    *image = serde_json::Value::String(format!("vprouter-gateway-lab@sha256:{}", "e".repeat(64)));
+    std::fs::write(
+        &evidence_path,
+        serde_json::to_vec(&foreign).map_err(|e| format!("encode evidence: {e}"))?,
+    )
+    .map_err(|e| format!("substitute evidence: {e}"))?;
+    require(
+        start.executors() == Err(Blocked::Ambiguous),
+        "substituted evidence is ambiguous",
     )?;
     std::fs::write(&evidence_path, saved).map_err(|e| format!("restore evidence: {e}"))?;
     require(start.executors() == unavailable, "restored pair")?;

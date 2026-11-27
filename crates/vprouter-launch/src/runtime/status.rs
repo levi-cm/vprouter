@@ -79,7 +79,8 @@ impl Blocked {
                 Seam::HostQuarantine
                 | Seam::JournalReplay
                 | Seam::GuardExecutors
-                | Seam::Lifecycle => StatusReason::GuardUnavailable,
+                | Seam::Lifecycle
+                | Seam::ReadinessDeadline => StatusReason::GuardUnavailable,
             },
         }
     }

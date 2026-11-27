@@ -13,7 +13,7 @@
 //! `90000000`. A stale guard therefore lets the manager kill the owner within
 //! 90 s, which is the intended fail-closed behaviour.
 use super::super::{Error, Result};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 pub(crate) const WATCHDOG: Duration = Duration::from_secs(90);
@@ -67,10 +67,20 @@ pub(crate) fn permit(owner_progress: Duration, guard: Guard, timing: Timing) -> 
 /// Owner half of the runit feed socket (SEQPACKET). WP-A's `WatchdogFeeder`
 /// has private fields and its `feed_pair` is not re-exported, so the owner
 /// encodes the identical 16-byte datagram here.
-#[derive(Debug)]
 pub(crate) struct Feed {
     socket: OwnedFd,
+    /// Owner-private inventory custody of `socket` (see `RuntimeDir`). The
+    /// watcher end leaves with the watchdog fork and closes in the owner.
+    _inventory: super::super::inventory::Registration,
     seq: u64,
+}
+impl std::fmt::Debug for Feed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Feed")
+            .field("socket", &self.socket)
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
 }
 impl Feed {
     pub(crate) fn pair() -> Result<(Self, OwnedFd)> {
@@ -82,9 +92,11 @@ impl Feed {
             None,
         )
         .map_err(|_| Error::ChildFailed)?;
+        let _inventory = super::super::inventory::Registration::owned(&[feeder.as_fd()])?;
         Ok((
             Self {
                 socket: feeder,
+                _inventory,
                 seq: 0,
             },
             watcher,

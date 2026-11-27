@@ -343,6 +343,34 @@ fn container_inner(
     c: &LaunchContainer,
     diagnostics: bool,
 ) -> Result<()> {
+    if !c.state.running
+        || c.state.pid <= 1
+        || c.state.pid > i32::MAX as u32
+        || c.state.started_at != s.started_at
+    {
+        return Err(Error::ContainerMismatch);
+    }
+    container_static(s, stage, c, diagnostics)
+}
+
+/// A stopped gateway must satisfy the same static admission policy before
+/// Start or removal. No stopped report can mint a running-process proof.
+pub(super) fn stopped_container_quiet(
+    s: &LaunchSpec,
+    stage: &StagingEvidence,
+    c: &LaunchContainer,
+) -> Result<()> {
+    if c.state.running || c.state.pid != 0 {
+        return Err(Error::ContainerMismatch);
+    }
+    container_static(s, stage, c, false)
+}
+fn container_static(
+    s: &LaunchSpec,
+    stage: &StagingEvidence,
+    c: &LaunchContainer,
+    diagnostics: bool,
+) -> Result<()> {
     let configuration = |accepted, reason| {
         if diagnostics {
             configuration(accepted, reason)
@@ -364,13 +392,9 @@ fn container_inner(
             .get("io.vprouter.role")
             .map(InputString::as_str)
             != Some("gateway")
-        || !c.state.running
         || c.state.paused
         || c.state.restarting
         || c.state.dead
-        || c.state.pid <= 1
-        || c.state.pid > i32::MAX as u32
-        || c.state.started_at != s.started_at
     {
         return Err(Error::ContainerMismatch);
     }

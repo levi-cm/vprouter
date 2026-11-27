@@ -1,6 +1,7 @@
 //! Crash checkpoints for the recovery components that can run on this host.
-//! The service manager, Docker and the expiry writers are guest cases.
+//! Service-managed faults and a running gateway require admitted guests.
 use super::super::super::{kernel::OwnerSignals, supervision::Domains};
+use super::super::container::lab::faults::{self as containers, Fault};
 use super::super::{
     child,
     dir::RuntimeDir,
@@ -44,8 +45,8 @@ fn exited(child: &mut child::Child, bound: Duration) -> Lab<()> {
     )
 }
 
-fn checkpoint(path: &Path, child: &mut child::Child) -> Lab<()> {
-    let end = Instant::now() + BOUND;
+fn checkpoint(path: &Path, child: &mut child::Child, bound: Duration) -> Lab<()> {
+    let end = Instant::now() + bound;
     loop {
         match file::read(path) {
             Ok(bytes) if bytes == b"ready" => return Ok(()),
@@ -71,6 +72,8 @@ fn quarantine(mode: quarantine::Mode, record: &AllocationRecord) -> Lab<()> {
 
 fn allocation(dir: &Path) -> Lab<AllocationRecord> {
     let mut config = status::tests::config();
+    let case = vprouter_worker::bootstrap::digest(dir.as_os_str().as_encoded_bytes());
+    config.deployment_id = format!("w5d-{}", &case[..16]);
     config.exits.truncate(1);
     config.exits[0].state_dir = dir.into();
     Ok(AllocationRecord::from_structure(
@@ -87,6 +90,7 @@ enum Case {
     LiveDeadline,
     TermDuringWait,
     SimulatedReboot,
+    Docker(Fault),
 }
 
 struct Scratch(PathBuf);
@@ -96,20 +100,29 @@ impl Drop for Scratch {
     }
 }
 
-struct Leaf(PathBuf, file::File);
+struct Leaf {
+    path: PathBuf,
+    _inventory: super::super::super::inventory::Registration,
+    pin: file::File,
+}
 impl Leaf {
     fn create(path: PathBuf) -> Lab<Self> {
         file::create_dir(&path)?;
         let pin = file::File::open(&path)?;
-        Ok(Self(path, pin))
+        let inventory = super::super::super::inventory::Registration::owned(&[pin.as_fd()])?;
+        Ok(Self {
+            path,
+            _inventory: inventory,
+            pin,
+        })
     }
 }
 impl Drop for Leaf {
     fn drop(&mut self) {
-        if let (Ok(pin), Ok(named)) = (self.1.metadata(), file::symlink_metadata(&self.0))
+        if let (Ok(pin), Ok(named)) = (self.pin.metadata(), file::symlink_metadata(&self.path))
             && (pin.dev(), pin.ino()) == (named.dev(), named.ino())
         {
-            let _ = file::remove_dir(&self.0);
+            let _ = file::remove_dir(&self.path);
         }
     }
 }
@@ -124,14 +137,14 @@ fn output(program: &str, args: &[&str]) -> Lab<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn host_links() -> Lab<String> {
+fn host_links(bare_host: bool) -> Lab<String> {
     let links = output("ip", &["-br", "link"])?;
     let names: Vec<_> = links
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     require(
-        names == ["lo", "enp3s0", "tailscale0", "docker0"],
+        names.contains(&"lo") && (!bare_host || names == ["lo", "enp3s0", "tailscale0", "docker0"]),
         "host link inventory differs from W5-D baseline",
     )?;
     Ok(links)
@@ -163,16 +176,42 @@ fn scenario(
 ) -> Lab<()> {
     let host = file::metadata("/proc/self/ns/net")?.ino();
     super::super::pristine_single_threaded()?;
+    let docker_case = matches!(case, Case::Docker(_));
+    let mut flags = rustix::thread::UnshareFlags::NEWNET;
+    if docker_case {
+        flags |= rustix::thread::UnshareFlags::NEWNS;
+    }
     #[allow(unsafe_code)]
     // SAFETY: the isolated single-threaded case child has created no other
-    // threads. Only its network namespace changes. Each case verifies the
-    // new inode before the first quarantine child and checks its disposal.
+    // threads. Each Docker case also isolates its staging tree before writes.
     unsafe {
-        rustix::thread::unshare_unsafe(rustix::thread::UnshareFlags::NEWNET)?;
+        rustix::thread::unshare_unsafe(flags)?;
     }
     let netns = file::metadata("/proc/self/ns/net")?.ino();
     require(netns != host, "netns unchanged")?;
     file::write(dir.join("netns"), netns.to_string())?;
+    if docker_case {
+        let mnt = file::metadata("/proc/self/ns/mnt")?.ino();
+        require(
+            mnt != file::metadata("/proc/1/ns/mnt")?.ino(),
+            "mount namespace unchanged",
+        )?;
+        output("mount", &["--make-rprivate", "/"])?;
+        for name in ["upper", "work"] {
+            file::create_dir(dir.join(name))?;
+        }
+        // The real protected loaders see the guest's installed image pin.
+        // Only the disposable upper holds the product's staged files.
+        let opts = format!(
+            "lowerdir=/var/lib,upperdir={0}/upper,workdir={0}/work,nosuid,nodev,noexec",
+            dir.display()
+        );
+        output(
+            "mount",
+            &["-t", "overlay", "overlay", "-o", &opts, "/var/lib"],
+        )?;
+        file::write(dir.join("mntns"), mnt.to_string())?;
+    }
     let record = allocation(dir)?;
     let boot = status::boot_id()?;
     let group = Path::new("/sys/fs/cgroup").join(nonce);
@@ -237,9 +276,16 @@ fn scenario(
         let signals = OwnerSignals::new()?;
         let store = vprouter_core::allocation::AllocationStore::open(dir, &record.deployment_id)?;
         let record = super::super::staging::commit_allocation(&store, |_| Ok(record.clone()))?;
+        drop(store);
         quarantine(quarantine::Mode::Install, &record)?;
         match case {
             Case::AfterQuarantine => (),
+            Case::Docker(fault) => {
+                containers::before(fault, dir, &record)?;
+                if fault == Fault::RunningWithoutJournal {
+                    data::fixture(dir, true, &containers::digest(&record)[..16])?;
+                }
+            }
             Case::AfterReplay => {
                 require(
                     reconcile(
@@ -278,7 +324,7 @@ fn scenario(
             std::thread::sleep(Duration::from_millis(10));
         }
     })?;
-    checkpoint(&ready, &mut old)?;
+    checkpoint(&ready, &mut old, bound)?;
     let stamp = || runtime_dir()?.read_small("old-scopes-wait.json");
     let first = if wait {
         Some(stamp()?.ok_or("wait stamp absent")?)
@@ -305,6 +351,7 @@ fn scenario(
         let store = vprouter_core::allocation::AllocationStore::open(dir, &record.deployment_id)?;
         let record = super::super::staging::stored_allocation(&store, |_| Ok(record.clone()))?
             .ok_or("commit lost on restart")?;
+        drop(store);
         quarantine(quarantine::Mode::Verify, &record)?;
         if wait {
             require(
@@ -340,6 +387,14 @@ fn scenario(
                         .is_some_and(|age| age >= super::super::reconcile::WAIT_OLD_SCOPES),
                     "live wait expired early",
                 )?;
+            }
+        } else if let Case::Docker(fault) = case {
+            // The old 6b did not reach 6c, so replay sees the real absent journal.
+            let container = super::super::staging::container(&containers::digest(&record), &record);
+            let next = reconcile(replay(&record, nonce, container).map_err(|b| format!("{b:?}"))?);
+            containers::recover(fault, dir, &record, next)?;
+            if fault == Fault::RunningWithoutJournal {
+                data::fixture(dir, false, &containers::digest(&record)[..16])?;
             }
         } else if case == Case::SimulatedReboot {
             // The product samples the actual kernel boot UUID. Only the
@@ -446,29 +501,44 @@ fn scenario(
 }
 
 pub(crate) fn run(args: &[String]) -> Lab<()> {
+    let guest = matches!(args, [mode] if mode == "guest-running-restart");
     match args {
         [mode, digest, exit] if mode == "data-before" => return data::run(digest, exit, None),
         [mode, digest, exit, file] if mode == "data-after" => {
             return data::run(digest, exit, Some(Path::new(file)));
         }
         [] => (),
+        [mode] if guest || mode == "docker-crash" || mode == "owner-crash" => (),
         _ => {
             return Err(
-                "expected data-before DIGEST EXIT or data-after DIGEST EXIT BEFORE_FILE".into(),
+                "expected owner-crash, docker-crash, guest-running-restart, data-before DIGEST EXIT or data-after DIGEST EXIT BEFORE_FILE".into(),
             );
         }
     }
     require(rustix::process::geteuid().is_root(), "root required")?;
-    let initial_links = host_links()?;
-    for case in [
+    let initial_links = host_links(!guest)?;
+    let bare = [
         Case::AfterQuarantine,
         Case::AfterReplay,
         Case::DuringWait,
         Case::LiveDeadline,
         Case::TermDuringWait,
         Case::SimulatedReboot,
-    ] {
-        let nonce = format!("vprouter-v2-test-w5d-{}-{case:?}", std::process::id());
+        Case::Docker(Fault::UnrecordedCreate),
+        Case::Docker(Fault::RemovedBeforeClear),
+    ];
+    let cases: &[Case] = match args.first().map(String::as_str) {
+        Some("guest-running-restart") => &[Case::Docker(Fault::RunningWithoutJournal)],
+        Some("docker-crash") => &bare[6..],
+        Some("owner-crash") => &bare[..6],
+        _ => &bare,
+    };
+    for &case in cases {
+        let tag = match case {
+            Case::Docker(fault) => format!("{fault:?}"),
+            _ => format!("{case:?}"),
+        };
+        let nonce = format!("vprouter-v2-test-w5d-{}-{tag}", std::process::id());
         let path = Path::new("/run").join(&nonce);
         DirBuilder::new().mode(0o700).create(&path)?;
         let scratch = Scratch(path.clone());
@@ -478,6 +548,9 @@ pub(crate) fn run(args: &[String]) -> Lab<()> {
         );
         let bound = if case == Case::LiveDeadline {
             super::super::reconcile::WAIT_OLD_SCOPES + BOUND
+        } else if matches!(case, Case::Docker(_)) {
+            // Fixture creation followed by up to two full recovery calls.
+            super::super::container::WORST_CASE * 3 + BOUND
         } else {
             BOUND
         };
@@ -493,7 +566,28 @@ pub(crate) fn run(args: &[String]) -> Lab<()> {
         };
         let mut worker = process(|| scenario(case, &path, &nonce, &scope, wait, bound))?;
         let result = exited(&mut worker, bound);
+        let docker_cleanup = if matches!(case, Case::Docker(_)) {
+            containers::cleanup(&path, &record)
+        } else {
+            Ok(())
+        };
         let evidence = (|| -> Lab<_> {
+            if matches!(case, Case::Docker(_)) {
+                let mnt: u64 = file::read_to_string(path.join("mntns"))?.parse()?;
+                let mounts = output("lsns", &["-n", "-t", "mnt", "-o", "NS"])?;
+                let ids = mounts
+                    .lines()
+                    .map(|s| s.trim().parse())
+                    .collect::<Result<Vec<u64>, _>>()?;
+                require(
+                    ids.contains(&file::metadata("/proc/self/ns/mnt")?.ino())
+                        && !ids.contains(&mnt),
+                    "mount namespace cleanup unverified",
+                )?;
+            }
+            if case == Case::Docker(Fault::RunningWithoutJournal) {
+                data::fixture_clean(&path)?;
+            }
             let netns: u64 = file::read_to_string(path.join("netns"))?.parse()?;
             let pids: Vec<u32> = serde_json::from_slice(&file::read(path.join("pids.json"))?)?;
             let ms: u128 = file::read_to_string(path.join("elapsed_ms"))?.parse()?;
@@ -520,13 +614,14 @@ pub(crate) fn run(args: &[String]) -> Lab<()> {
         drop(leaf);
         drop(parent);
         drop(scratch);
-        let links = host_links()?;
+        let links = host_links(!guest)?;
         require(
             links == initial_links
                 && no_entry(&path)
                 && no_entry(&Path::new("/sys/fs/cgroup").join(&nonce)),
             "host cleanup unverified",
         )?;
+        docker_cleanup?;
         result?;
         let elapsed = evidence?;
         let outcome = match case {
@@ -541,13 +636,22 @@ pub(crate) fn run(args: &[String]) -> Lab<()> {
                 "SIGTERM -> owner stop latch -> holder preserved -> lab release"
             }
             Case::SimulatedReboot => "SIGKILL -> simulated next boot -> TerminalByReboot",
+            Case::Docker(Fault::UnrecordedCreate) => {
+                "SIGKILL during 6b -> exact-name lookup recovered ID -> removed and absence verified"
+            }
+            Case::Docker(Fault::RemovedBeforeClear) => {
+                "SIGKILL during 6b -> exact-ID absence verified -> cleared record"
+            }
+            Case::Docker(Fault::RunningWithoutJournal) => {
+                "SIGKILL after staging -> verified stop and fresh init on same ID"
+            }
         };
         println!(
             "fault_matrix_lab: {case:?} component outcome={outcome}, resolution_ms={elapsed}, quarantine=Matching, cleanup=verified (pids, netns, cgroup, /run, host links)"
         );
     }
     println!(
-        "fault_matrix_lab: NOT_RUN service-managed owner, owner SIGKILL during 6b, guard SIGKILL and executor SIGKILL: require admitted R1/R2 with product guard and expiry writers"
+        "fault_matrix_lab: NOT_RUN service-managed owner, guard SIGKILL and executor SIGKILL: require admitted R1/R2 with product guard and expiry writers"
     );
     Ok(())
 }

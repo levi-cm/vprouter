@@ -276,13 +276,14 @@ inode after inspecting the directory.
 | Journal and observed resources | Decision |
 |---|---|
 | Torn, malformed, foreign, mixed boots, unreadable scope or unrecorded allocation scope | BLOCKED `ambiguous_resources` |
-| No journal and no attributable scopes | Fresh |
+| No journal, quiet or absent scopes, no staged container | Fresh |
+| No journal, quiet or absent scopes, complete owned stage | RestartContainer |
 | Validated previous boot, no surviving scope population | TerminalByReboot |
 | Previous boot with a populated scope | BLOCKED `ambiguous_resources` |
 | Same boot, old scopes populated | WaitOldScopes |
 | Old scopes still populated at the deadline without an authorized stop and verified drain | BLOCKED `ambiguous_resources` |
 | Validated quiet same-boot history and no container | Fresh |
-| Validated quiet same-boot history and a staged container | RestartContainer decision, currently blocked at the lifecycle seam |
+| Validated quiet same-boot history and a staged container | RestartContainer |
 
 The first wait atomically records `CLOCK_BOOTTIME` and a digest of the boot
 and sorted lifecycle scope names in the deployment’s private
@@ -309,13 +310,31 @@ therefore issues no kill on this base. Histories that require the private
 custody validator cannot authorize restart on the strength of a quiet scope
 snapshot.
 
-**Container handoff.** With a validated previous boot and no staged container,
-step 6b receives TerminalByReboot and can create fresh. With a staged
-container, step 6b calls Docker start and accepts HTTP 304 for a running
-init. That leaves the original DATA namespace and WG link alive. Product
-replay refuses this handoff with the lifecycle seam until 6b can verify the
-stop/start. An existing allocation lease held by a surviving executor can
-also stop step 5 before replay. Quarantine remains installed on refusal.
+**Container handoff.** Step 6b receives Fresh, RestartContainer or
+TerminalByReboot. A staged restart reads both protected files, checks the
+current allocation and image pin, and inspects the exact ID, fixed name,
+ownership labels and container configuration in a confined child. A running
+init receives a zero-grace stop. Another inspect must prove it stopped.
+Only a 204 Start can proceed. The final inspect must report a running init
+in the expected cgroup with a different Docker StartedAt and different
+kernel start ticks from both the old stage and any running pre-stop sample.
+The owner rereads the persisted pair under the allocation lock and compares
+both values to the ones it minted. A failed readback retains the created
+record and attempts a bounded stop.
+
+A create can commit before its ID reaches disk. After an uncertain create,
+a confined GET by the deterministic name can recover an unstarted object's
+full ID. The reader verifies the exact returned name, image, role, deployment,
+exit, generation, Docker's zero StartedAt and static configuration. A name
+collision with evidence of a prior start, or a failed inspection, retains
+quarantine. A later attempt checks the recorded ID before
+cleanup, and clears the leftover record only after a matching Docker 404.
+The 35.5 s sum of Docker operation budgets includes Start, post-start
+inspect and a possible abort. Synchronous storage and post-timeout reap
+still need a measured enclosing deadline.
+If a slow stop consumes that reservation, the next attempt resumes from the
+stopped object. An executor holding the allocation lease can still prevent
+step 5 from reaching replay.
 
 ### Fault matrix
 
@@ -341,15 +360,36 @@ identities. These component cases exercise the checkpoints independently of
 product admission and service-manager startup. All six cleanup readbacks passed.
 The host retained exactly `lo enp3s0 tailscale0 docker0`.
 
+The Docker checkpoint cases use the protected staging writers and readers
+under a private mount over `/var/lib`. Each worker confines the Docker
+verbs and GETs, and the replacement reads the fixed staging paths. The lab
+opens the allocation store for each disk operation and closes it before
+the next Docker child. The daemon's nonce-labelled container survives the
+worker's death until the replacement or the lab supervisor removes it.
+
 ### R1/R2 requests and NOT_TESTED
 
 Run the service-managed cases on both admitted synthetic-Mullvad guests.
+The manager must account for every descriptor it holds when 6b forks.
+In this base `ProductStart::container` holds an open allocation store
+across the call and `inventory::verify` requires every non-stdio fd to
+have an exact registration. Scope the store to disk operations or register
+its original descriptor through an owning API. The control listener,
+runtime directory and manager-specific held fds also need registrations.
 At a checkpoint, the guest supervisor must bind the deployment, lifecycle,
 PID and start time before delivering a signal via pidfd. Record the signal,
 old and new process identities, journal generation and completions, elapsed
 time, host quarantine, and per-case process, cgroup, netns, container and
 runtime-directory cleanup. Collect service status, watchdog traffic and WAN
 capture throughout.
+
+Run `fault_matrix_lab --ignored guest-running-restart < /dev/null` in a
+gateway-capable guest. It stages a nonce-labelled gateway, places an
+unconfigured WireGuard link in its pinned DATA namespace, kills the owner
+component before a journal exists, and requires a replacement init on the
+same ID with a new DATA namespace and no stale link. The separate
+`data-before` and `data-after` commands below observe the operational WG
+link in a W5-C deployment.
 
 The existing `tools/live-lab/ll_faults.py::kill_process` selects by process
 name. W5-C needs a guest fault action that signals this single pinned

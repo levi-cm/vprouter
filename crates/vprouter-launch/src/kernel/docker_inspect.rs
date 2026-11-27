@@ -27,7 +27,8 @@ use super::docker_query::query_filter;
 use super::*;
 use rustix::net::{self, RecvFlags, SendFlags};
 use vprouter_linux::docker::lifecycle::{
-    ContainerId, LABEL_DEPLOYMENT, LABEL_EXIT, LABEL_GENERATION, LABEL_ROLE, ROLE_GATEWAY,
+    ContainerId, ContainerName, LABEL_DEPLOYMENT, LABEL_EXIT, LABEL_GENERATION, LABEL_ROLE,
+    ROLE_GATEWAY,
 };
 use vprouter_linux::docker::{LaunchContainer, LaunchDaemon, LaunchImage};
 
@@ -43,8 +44,9 @@ const ECHO: usize = 32;
 const STARTED: usize = 35;
 const HEX: usize = 64;
 /// echo | kind | running | pid u32 LE | layout | started length | started
-/// (zero-padded) | image ID hex. The same width for both request kinds.
-pub(crate) const PACKET: usize = ECHO + 1 + 1 + 4 + 1 + 1 + STARTED + HEX;
+/// (zero-padded) | image ID hex | container ID hex (zero-filled when absent).
+/// Image and gateway queries use the same width.
+pub(crate) const PACKET: usize = ECHO + 1 + 1 + 4 + 1 + 1 + STARTED + HEX + HEX;
 /// The provisional spec the image check binds against before a container
 /// exists. `spec::image_ref`/`bind_staging` only read the reference and the
 /// worker digest, so these placeholders never reach a decision or the disk.
@@ -52,12 +54,16 @@ const UNCREATED: &str = "0000000000000000000000000000000000000000000000000000000
 const UNSTARTED: &str = "1970-01-01T00:00:00Z";
 
 /// What the owner asks for. There is no free-form variant: the image is the
-/// producer's own content ID, and the container is a parsed Docker ID.
+/// producer's own content ID. A gateway selector always carries its validated
+/// fixed name and may also require a specific full ID.
 pub(crate) enum Target {
     /// Pre-create: the daemon platform and the local image pin (4 sockets).
     Image,
     /// Post-start: platform, image and the created container (6 sockets).
-    Container(ContainerId),
+    Container {
+        name: ContainerName,
+        id: Option<ContainerId>,
+    },
 }
 pub(crate) struct Request<'a> {
     producer: &'a StagingProducer,
@@ -67,6 +73,7 @@ pub(crate) struct Request<'a> {
 /// The child's verified report, decoded from the fixed packet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Facts {
+    pub(crate) container_id: Option<ContainerId>,
     pub(crate) running: bool,
     pub(crate) pid: u32,
     pub(crate) layout: DockerCgroupLayout,
@@ -91,27 +98,28 @@ impl<'a> Request<'a> {
             target: Target::Image,
         }
     }
-    pub(crate) fn container(
+    pub(crate) fn lookup(
         producer: &'a StagingProducer,
         record: Option<&'a PinRecord>,
-        id: ContainerId,
+        name: ContainerName,
+        id: Option<ContainerId>,
     ) -> Self {
         Self {
             producer,
             record,
-            target: Target::Container(id),
+            target: Target::Container { name, id },
         }
     }
     fn kind(&self) -> u8 {
         match self.target {
             Target::Image => 1,
-            Target::Container(_) => 2,
+            Target::Container { .. } => 2,
         }
     }
     fn sockets(&self) -> usize {
         match self.target {
             Target::Image => 4,
-            Target::Container(_) => 6,
+            Target::Container { .. } => 6,
         }
     }
     fn prepare(&self) -> Result<Prepared> {
@@ -136,8 +144,12 @@ impl<'a> Request<'a> {
         h.update(b"\0");
         h.update(serde_json::to_vec(stage).map_err(|_| Error::InvalidSpec)?);
         h.update(b"\0");
-        if let Target::Container(id) = &self.target {
-            h.update(id.as_str());
+        if let Target::Container { name, id } = &self.target {
+            h.update(name.as_str());
+            h.update(b"\0");
+            if let Some(id) = id {
+                h.update(id.as_str());
+            }
         }
         h.update(b"\0");
         if let Some(record) = self.record {
@@ -184,48 +196,56 @@ fn assess(
     let stage = &prepared.stage;
     image_check(&prepared.provisional, stage, image, request.record)?;
     let image_id = image.id.as_str().to_owned();
-    match (&request.target, container) {
-        (Target::Image, None) => Ok(Facts {
-            running: false,
-            pid: 0,
-            layout,
-            started_at: String::new(),
-            image_id,
-        }),
-        (Target::Container(id), Some(c)) => {
-            let label = |key: &str| c.config.labels.get(key).map(|v| v.as_str());
-            let allocation = &prepared.provisional.allocation;
-            if c.id != id.as_str()
-                || c.image != stage.content_id
-                || label(LABEL_DEPLOYMENT) != Some(allocation.deployment_id.as_str())
-                || label(LABEL_ROLE) != Some(ROLE_GATEWAY)
-                || label(LABEL_EXIT) != Some(prepared.provisional.exit.exit_id.as_str())
-                || label(LABEL_GENERATION) != Some(allocation.generation.to_string().as_str())
-            {
-                return Err(Error::ContainerMismatch);
-            }
-            if !c.state.running {
-                return Ok(Facts {
-                    running: false,
-                    pid: 0,
-                    layout,
-                    started_at: String::new(),
-                    image_id,
-                });
-            }
-            let spec = request.producer.spec(id.as_str(), &c.state.started_at, 1)?;
-            evidence::container_quiet(&spec, stage, c)?;
-            security.bind_container(c)?;
-            Ok(Facts {
-                running: true,
-                pid: c.state.pid,
-                layout,
-                started_at: c.state.started_at.as_str().to_owned(),
-                image_id,
-            })
-        }
-        _ => Err(Error::ChildFailed),
+    let mut facts = Facts {
+        container_id: None,
+        running: false,
+        pid: 0,
+        layout,
+        started_at: String::new(),
+        image_id,
+    };
+    let Some(c) = container else {
+        // The container query returns None only for an authenticated GET on
+        // this selector with a matching, fully framed Docker 404.
+        return Ok(facts);
+    };
+    let Target::Container { id, .. } = &request.target else {
+        return Err(Error::ChildFailed);
+    };
+    let actual = ContainerId::parse(c.id.as_str()).map_err(|_| Error::ContainerMismatch)?;
+    let label = |key: &str| c.config.labels.get(key).map(|v| v.as_str());
+    let allocation = &prepared.provisional.allocation;
+    if id.as_ref().is_some_and(|expected| expected != &actual)
+        // A lookup without a recorded ID can only resolve an interrupted
+        // Create. Start is issued only after the ID is durably recorded.
+        || id.is_none() && (c.state.running || c.state.started_at != "0001-01-01T00:00:00Z")
+        || c.image != stage.content_id
+        || label(LABEL_DEPLOYMENT) != Some(allocation.deployment_id.as_str())
+        || label(LABEL_ROLE) != Some(ROLE_GATEWAY)
+        || label(LABEL_EXIT) != Some(prepared.provisional.exit.exit_id.as_str())
+        || label(LABEL_GENERATION) != Some(allocation.generation.to_string().as_str())
+        || c.host_config
+            .additional
+            .get("RestartPolicy")
+            .is_none_or(|value| value != &serde_json::json!({"Name":"no","MaximumRetryCount":0}))
+    {
+        return Err(Error::ContainerMismatch);
     }
+    security.bind_container(c)?;
+    if c.state.running {
+        let spec = request
+            .producer
+            .spec(actual.as_str(), &c.state.started_at, 1)?;
+        evidence::container_quiet(&spec, stage, c)?;
+        facts.running = true;
+        facts.pid = c.state.pid;
+        facts.started_at = c.state.started_at.as_str().to_owned();
+    } else {
+        let spec = request.producer.spec(actual.as_str(), UNSTARTED, 1)?;
+        evidence::stopped_container_quiet(&spec, stage, c)?;
+    }
+    facts.container_id = Some(actual);
+    Ok(facts)
 }
 
 fn encode(echo: &[u8; ECHO], kind: u8, facts: &Facts) -> Result<[u8; PACKET]> {
@@ -254,6 +274,9 @@ fn encode(echo: &[u8; ECHO], kind: u8, facts: &Facts) -> Result<[u8; PACKET]> {
     p[at..at + started.len()].copy_from_slice(started);
     at += STARTED;
     p[at..at + HEX].copy_from_slice(hex.as_bytes());
+    if let Some(id) = &facts.container_id {
+        p[at + HEX..].copy_from_slice(id.as_str().as_bytes());
+    }
     Ok(p)
 }
 
@@ -288,8 +311,24 @@ fn decode(bytes: &[u8], echo: &[u8; ECHO], kind: u8) -> Result<Facts> {
     let started_at = std::str::from_utf8(&bytes[field..field + length])
         .map_err(|_| Error::ChildFailed)?
         .to_owned();
-    let hex = std::str::from_utf8(&bytes[field + STARTED..]).map_err(|_| Error::ChildFailed)?;
+    let hex = std::str::from_utf8(&bytes[field + STARTED..field + STARTED + HEX])
+        .map_err(|_| Error::ChildFailed)?;
     if !super::super::spec::digest(hex) {
+        return Err(Error::ChildFailed);
+    }
+    let id_field = &bytes[field + STARTED + HEX..];
+    let container_id = if id_field.iter().all(|b| *b == 0) {
+        None
+    } else {
+        Some(
+            ContainerId::parse(std::str::from_utf8(id_field).map_err(|_| Error::ChildFailed)?)
+                .map_err(|_| Error::ChildFailed)?,
+        )
+    };
+    if !matches!(kind, 1 | 2)
+        || (kind == 1 && container_id.is_some())
+        || (running && container_id.is_none())
+    {
         return Err(Error::ChildFailed);
     }
     let consistent = if running {
@@ -301,6 +340,7 @@ fn decode(bytes: &[u8], echo: &[u8; ECHO], kind: u8) -> Result<Facts> {
         return Err(Error::ChildFailed);
     }
     Ok(Facts {
+        container_id,
         running,
         pid,
         layout,
@@ -393,7 +433,7 @@ pub(crate) fn run(request: &Request<'_>, end: f64) -> Result<Report> {
             if unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } != 2 {
                 return Err(Error::ConfinementPolicy);
             }
-            let containers = matches!(request.target, Target::Container(_));
+            let containers = matches!(request.target, Target::Container { .. });
             let mut query = vprouter_linux::docker::fixed::Query::new(
                 std::mem::take(&mut sockets.fds),
                 end,
@@ -405,11 +445,9 @@ pub(crate) fn run(request: &Request<'_>, end: f64) -> Result<Report> {
                 .image(&prepared.stage.content_id)
                 .map_err(|_| Error::DockerUnavailable)?;
             let container = match &request.target {
-                Target::Container(id) => Some(
-                    query
-                        .container(id.as_str())
-                        .map_err(|_| Error::DockerUnavailable)?,
-                ),
+                Target::Container { name, id } => query
+                    .gateway(name, id.as_ref())
+                    .map_err(|_| Error::DockerUnavailable)?,
                 Target::Image => None,
             };
             query.finish().map_err(|_| Error::DockerUnavailable)?;
@@ -451,9 +489,24 @@ pub(crate) fn run(request: &Request<'_>, end: f64) -> Result<Report> {
     if facts.image_id != prepared.stage.content_id {
         return Err(Error::ImageMismatch);
     }
-    let process_start_time = match (&request.target, facts.running) {
-        (Target::Container(id), true) => Some(pin_process(facts.pid, id, facts.layout)?),
-        _ => None,
+    if let (
+        Target::Container {
+            id: Some(expected), ..
+        },
+        Some(actual),
+    ) = (&request.target, &facts.container_id)
+        && expected != actual
+    {
+        return Err(Error::ContainerMismatch);
+    }
+    let process_start_time = if facts.running {
+        Some(pin_process(
+            facts.pid,
+            facts.container_id.as_ref().ok_or(Error::ChildFailed)?,
+            facts.layout,
+        )?)
+    } else {
+        None
     };
     Ok(Report {
         facts,
@@ -612,6 +665,9 @@ mod tests {
 
     const CONTENT: &str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
+    fn name() -> ContainerName {
+        ContainerName::parse("gateway-one").unwrap()
+    }
     fn producer(reference: &str) -> StagingProducer {
         let allocation = super::super::super::tests::record();
         let exit = allocation.exits[0].clone();
@@ -641,14 +697,18 @@ mod tests {
     fn container(producer: &StagingProducer, id: &ContainerId, running: bool) -> LaunchContainer {
         let mut v = container_json(producer, id);
         v["State"]["Running"] = json!(running);
+        if !running {
+            v["State"]["Pid"] = json!(0);
+        }
         serde_json::from_value(v).unwrap()
     }
 
     #[test]
     fn the_packet_is_fixed_width_and_round_trips_both_kinds() {
-        assert_eq!(PACKET, 139);
+        assert_eq!(PACKET, 203);
         let echo = [7u8; ECHO];
         let running = Facts {
+            container_id: Some(id('a')),
             running: true,
             pid: 4242,
             layout: DockerCgroupLayout::SystemdScope,
@@ -658,6 +718,7 @@ mod tests {
         let packet = encode(&echo, 2, &running).unwrap();
         assert_eq!(decode(&packet, &echo, 2).unwrap(), running);
         let image = Facts {
+            container_id: None,
             running: false,
             pid: 0,
             layout: DockerCgroupLayout::Cgroupfs,
@@ -672,6 +733,7 @@ mod tests {
     fn a_foreign_truncated_oversize_or_inconsistent_packet_is_refused() {
         let echo = [7u8; ECHO];
         let facts = Facts {
+            container_id: Some(id('a')),
             running: true,
             pid: 4242,
             layout: DockerCgroupLayout::Cgroupfs,
@@ -694,7 +756,8 @@ mod tests {
             (at + 5, 3),                 // unknown layout
             (at + 6, STARTED as u8 + 1), // started length beyond field
             (at + 7 + 30, b'x'),         // non-zero padding after started
-            (PACKET - 1, b'G'),          // image hex not lowercase hex
+            (PACKET - HEX - 1, b'G'),    // invalid image ID
+            (PACKET - 1, b'G'),          // invalid container ID
         ] {
             let mut bad = good;
             bad[offset] = byte;
@@ -738,8 +801,10 @@ mod tests {
             Request::image(&a, None),
             Request::image(&b, None),
             Request::image(&a, Some(&record)),
-            Request::container(&a, None, id('a')),
-            Request::container(&a, None, id('b')),
+            Request::lookup(&a, None, name(), Some(id('a'))),
+            Request::lookup(&a, None, name(), Some(id('b'))),
+            Request::lookup(&a, None, name(), None),
+            Request::lookup(&a, None, ContainerName::parse("gateway-two").unwrap(), None),
         ];
         let echoes: Vec<_> = requests.iter().map(|r| r.prepare().unwrap().echo).collect();
         for (i, left) in echoes.iter().enumerate() {
@@ -751,11 +816,51 @@ mod tests {
     }
 
     #[test]
+    fn stopped_restart_checks_static_policy_and_absence_of_a_process() {
+        let p = upstream();
+        let c = id('a');
+        let r = Request::lookup(&p, None, name(), None);
+        let prepared = r.prepare().unwrap();
+        let daemon = daemon("cgroupfs");
+        let image = image(&[format!("vprouter-gateway-lab@{CONTENT}")]);
+        let mut good = container_json(&p, &c);
+        good["State"]["Running"] = json!(false);
+        good["State"]["Pid"] = json!(0);
+        good["State"]["StartedAt"] = json!("0001-01-01T00:00:00Z");
+        let verify = |v| {
+            let container: LaunchContainer = serde_json::from_value(v).unwrap();
+            assess(&r, &prepared, &daemon, &image, Some(&container))
+        };
+        assert_eq!(verify(good.clone()).unwrap().container_id, Some(c));
+        for (section, key, value) in [
+            ("State", "Pid", json!(42)),
+            ("State", "StartedAt", json!("2026-11-27T10:00:00Z")),
+            ("State", "Restarting", json!(true)),
+            ("HostConfig", "NetworkMode", json!("host")),
+            (
+                "HostConfig",
+                "RestartPolicy",
+                json!({"Name":"always","MaximumRetryCount":0}),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad[section][key] = value;
+            assert!(verify(bad).is_err(), "{section}.{key}");
+        }
+        assert!(
+            assess(&r, &prepared, &daemon, &image, None)
+                .unwrap()
+                .container_id
+                .is_none()
+        );
+    }
+
+    #[test]
     fn the_child_policy_reports_only_a_verified_container() {
         let p = upstream();
         let repo = vec![format!("vprouter-gateway-lab@{CONTENT}")];
         let c = id('a');
-        let request = Request::container(&p, None, c.clone());
+        let request = Request::lookup(&p, None, name(), Some(c.clone()));
         let prepared = request.prepare().unwrap();
         let live = container(&p, &c, true);
         let facts = assess(
@@ -857,7 +962,9 @@ mod tests {
                 &image(&repo),
                 None
             )
-            .is_err()
+            .unwrap()
+            .container_id
+            .is_none()
         );
     }
 
@@ -873,6 +980,7 @@ mod tests {
         });
         v["Mounts"] = json!([]);
         v["HostConfig"]["Binds"] = json!(null);
+        v["HostConfig"]["RestartPolicy"] = json!({"Name":"no","MaximumRetryCount":0});
         v["HostConfig"]["Sysctls"] = json!({"net.ipv4.ip_forward": "1"});
         v
     }

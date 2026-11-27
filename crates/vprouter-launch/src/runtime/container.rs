@@ -10,26 +10,15 @@
 //! | outcome | action |
 //! | --- | --- |
 //! | `Fresh` | verify the local image pin → create (`GatewayCreate`) → start |
-//! | `RestartContainer` | verify the pin → start the staged container ID |
+//! | `RestartContainer` | verify the pair and exact object → stop and verify if running → fresh start and readback |
 //! | `TerminalByReboot` | a staged container exists → as `RestartContainer`; none → as `Fresh` |
 //! | `WaitOldScopes`, `Blocked` | never reach 6b (`manager::advance`); refused defensively |
 //!
-//! `TerminalByReboot` (P55 §5 "Reboot"): the previous boot's generation is
-//! terminal and the owner "starts fresh". The container itself survives a
-//! reboot stopped (`RestartPolicy=no`), carries the fixed per-exit name, and
-//! is recorded in the staged spec, so a second create would only collide
-//! with it by name. Starting it is the same "restart, never adopt" the
-//! lifecycle applies to `RestartContainer`: it is re-inspected, a new start
-//! time is read, and a new spec is staged; nothing of the old process is
-//! adopted.
-//!
-//! Every refusal before the create is a typed `Blocked` with no Docker write.
-//! After the create, the container is always recorded (`<exit>.created.json`
-//! until staged, the staged spec after), and a failure after the start stops
-//! it again before returning, so no unsupervised container is left running.
-//! A recorded-but-unstaged container from an earlier attempt is stopped and
-//! removed first, and that attempt then refuses, so every call stays inside
-//! its own budget (see [`WORST_CASE`]).
+//! A confirmed old object keeps its ID. A fresh Start and the next inspect
+//! must establish new Docker and kernel start times before it can be staged.
+//! A confirmed create with a lost reply can be recovered by the deterministic
+//! name and ownership labels. The created record is cleared after validated
+//! staging or a confined readback of that ID's absence.
 use super::super::kernel::{docker_inspect, docker_lifecycle};
 use super::super::spec::{LaunchSpec, StagingEvidence, StagingProducer};
 use super::super::{
@@ -66,14 +55,16 @@ const INSPECT: Duration = docker_inspect::BUDGET.saturating_add(SLACK);
 /// The verb budgets 6b is built from: create, start and a zero-grace stop
 /// each take `STAGE (3 s) × STAGES (3)` = 9 s in `docker_lifecycle`.
 const VERB: Duration = Duration::from_secs(9).saturating_add(SLACK);
-/// The longest one `container()` call can run:
+/// The largest sum of configured Docker operation budgets in one 6b call:
 ///
 /// `inspect(image) + create + start + inspect(container) + abort stop`
 /// = 3.5 + 9.5 + 9.5 + 3.5 + 9.5 = **35.5 s**.
 ///
-/// The successful path has no abort stop (26 s). The leftover-cleanup path is
-/// `stop + remove` = 19 s and refuses afterwards. Unit-tested against
-/// `READINESS_BOUND` and the watchdog in `the_step_fits_its_bounds`.
+/// Leftover cleanup uses at most three inspections and two verbs (29.5 s).
+/// A running restart reserves Start + inspect + abort before issuing Start.
+/// If the stop and its readback consumed that reservation, the next
+/// reconciliation retries from the verified stopped object.
+/// Storage fsync and post-timeout reap are outside this arithmetic.
 pub(super) const WORST_CASE: Duration =
     Duration::from_millis((INSPECT.as_millis() * 2 + VERB.as_millis() * 3) as u64);
 
@@ -120,9 +111,8 @@ impl Plan {
     fn exit_id(&self) -> &str {
         &self.exit.exit_id
     }
-    /// The fixed per-exit name. Fixed on purpose: a container left behind by
-    /// a crash between the daemon's create and the created record collides
-    /// with the next create by name and is refused visibly, never duplicated.
+    /// A create that committed before its ID was recorded is discoverable by
+    /// this exact name. The confined reader also verifies the ownership labels.
     fn name(&self) -> Result<ContainerName> {
         let prefix = self.digest.get(..16).ok_or(Error::UnsafeInput)?;
         ContainerName::parse(&format!("vprouter-v2-gw-{prefix}-{}", self.exit_id()))
@@ -150,12 +140,14 @@ pub(super) trait Docker {
         producer: &StagingProducer,
         record: Option<&PinRecord>,
     ) -> Result<docker_inspect::Report>;
-    fn inspect_container(
+    /// Only a confirmed 404 of the requested object returns None.
+    fn lookup(
         &mut self,
         producer: &StagingProducer,
-        record: Option<&PinRecord>,
-        id: &ContainerId,
-    ) -> Result<docker_inspect::Report>;
+        pin: Option<&PinRecord>,
+        name: &ContainerName,
+        id: Option<&ContainerId>,
+    ) -> Result<Option<(ContainerId, docker_inspect::Report)>>;
     fn create(&mut self, create: GatewayCreate) -> Result<ContainerId>;
     fn start(&mut self, id: &ContainerId) -> Result<()>;
     fn stop(&mut self, id: &ContainerId) -> Result<()>;
@@ -192,39 +184,27 @@ pub(super) fn stage(
     docker: &mut dyn Docker,
     host: &mut dyn Host,
 ) -> std::result::Result<LaunchSpec, Blocked> {
-    let exit = plan.exit_id().to_owned();
-    // A container recorded by an earlier attempt and never staged. If its
-    // spec did get staged (only the clear failed), the record is dropped;
-    // otherwise it is stopped and removed, and this attempt refuses.
-    if let Some(leftover) = host.created(&plan.digest, &exit).map_err(|_| lifecycle())? {
-        let staged = host.staged(&plan.digest, &exit).map_err(|_| lifecycle())?;
-        if staged.is_some_and(|s| s.container_id == leftover) {
-            host.clear_created(&plan.digest, &exit)
-                .map_err(|_| lifecycle())?;
-        } else {
-            let id = ContainerId::parse(&leftover).map_err(|_| lifecycle())?;
-            docker.stop(&id).map_err(|_| lifecycle())?;
-            docker.remove(&id).map_err(|_| lifecycle())?;
-            host.clear_created(&plan.digest, &exit)
-                .map_err(|_| lifecycle())?;
-            return Err(lifecycle());
-        }
+    if matches!(outcome, Outcome::Blocked | Outcome::WaitOldScopes { .. }) {
+        return Err(lifecycle());
     }
-    let staged = match outcome {
-        Outcome::Fresh => None,
-        Outcome::RestartContainer => Some(
-            host.staged(&plan.digest, &exit)
-                .map_err(|_| lifecycle())?
-                .ok_or(lifecycle())?,
-        ),
-        Outcome::TerminalByReboot => host.staged(&plan.digest, &exit).map_err(|_| lifecycle())?,
-        Outcome::WaitOldScopes { .. } | Outcome::Blocked => return Err(lifecycle()),
-    };
-    // Everything below up to the first write is pure or read-only.
+    let began = std::time::Instant::now();
+    let exit = plan.exit_id();
+    let staged = host
+        .staged(&plan.digest, exit)
+        .map_err(|_| Blocked::Ambiguous)?;
+    if (outcome == Outcome::Fresh && staged.is_some())
+        || (outcome == Outcome::RestartContainer && staged.is_none())
+    {
+        return Err(Blocked::Ambiguous);
+    }
+    let leftover = host
+        .created(&plan.digest, exit)
+        .map_err(|_| Blocked::Ambiguous)?;
     let producer =
         StagingProducer::new(&plan.record, &plan.exit, &plan.image_ref, &plan.content_id)
             .map_err(|_| Blocked::ImagePin)?;
-    let record = match ImagePin::select(&plan.image_ref) {
+    let evidence = producer.evidence().map_err(|_| Blocked::ImagePin)?;
+    let pin = match ImagePin::select(&plan.image_ref) {
         ImagePin::LocalPin => Some(
             host.pin_record(&plan.content_id)
                 .map_err(|_| Blocked::ImagePin)?
@@ -232,87 +212,191 @@ pub(super) fn stage(
         ),
         ImagePin::RepoDigest => None,
     };
-    let id = match &staged {
-        Some(spec) => {
-            // The configured image moved since this container was staged: it
-            // is not restarted under a spec that names another image.
-            if spec.image_ref != plan.image_ref {
-                return Err(Blocked::ImagePin);
-            }
-            Some(ContainerId::parse(&spec.container_id).map_err(|_| lifecycle())?)
+    let name = plan.name().map_err(|_| Blocked::Ambiguous)?;
+    let mut object = Gateway {
+        producer: &producer,
+        pin: pin.as_ref(),
+        name,
+        docker,
+    };
+    let mut prior = None;
+    let id = if let Some(old) = staged.as_ref() {
+        if old.image_ref != plan.image_ref {
+            return Err(Blocked::ImagePin);
         }
-        None => None,
-    };
-    let create = match id {
-        None => Some(plan.create().map_err(|_| lifecycle())?),
-        Some(_) => None,
-    };
-    let image = docker
-        .inspect_image(&producer, record.as_ref())
-        .map_err(|_| Blocked::ImagePin)?;
-    if image.facts.image_id != plan.content_id {
-        return Err(Blocked::ImagePin);
-    }
-    // First Docker write.
-    let id = match (id, create) {
-        (Some(id), _) => id,
-        (None, Some(create)) => {
-            let id = docker.create(create).map_err(|_| lifecycle())?;
-            if host.record_created(&plan.digest, &exit, &id).is_err() {
-                // Never started; remove it now rather than leave it unknown.
-                let _ = docker.remove(&id);
+        if leftover.as_ref().is_some_and(|id| id != &old.container_id) {
+            return Err(Blocked::Ambiguous);
+        }
+        let id = ContainerId::parse(&old.container_id).map_err(|_| Blocked::Ambiguous)?;
+        verify_pair(host, plan, old, &evidence, &id).map_err(|_| Blocked::Ambiguous)?;
+        // Another process may have started this exact object since old was
+        // staged. Require a different incarnation from both observations.
+        let current = object.by_id(&id)?.ok_or(Blocked::Ambiguous)?;
+        if current.facts.running {
+            prior = Some(current);
+            object.stop_and_verify(&id)?;
+        }
+        id
+    } else if let Some(leftover) = leftover {
+        let id = ContainerId::parse(&leftover).map_err(|_| Blocked::Ambiguous)?;
+        if let Some(current) = object.by_id(&id)? {
+            if current.facts.running {
+                object.stop_and_verify(&id)?;
+            }
+            object.docker.remove(&id).map_err(|_| lifecycle())?;
+            if object.by_id(&id)?.is_some() {
+                return Err(Blocked::Ambiguous);
+            }
+        }
+        host.clear_created(&plan.digest, exit)
+            .map_err(|_| lifecycle())?;
+        return Err(lifecycle());
+    } else {
+        let image = object
+            .docker
+            .inspect_image(&producer, pin.as_ref())
+            .map_err(|_| Blocked::ImagePin)?;
+        if image.facts.image_id != plan.content_id {
+            return Err(Blocked::ImagePin);
+        }
+        match object
+            .docker
+            .create(plan.create().map_err(|_| lifecycle())?)
+        {
+            Ok(id) => {
+                // If recording fails the container remains unstarted. A later
+                // name collision re-enters the same confined ownership check.
+                host.record_created(&plan.digest, exit, &id)
+                    .map_err(|_| lifecycle())?;
+                id
+            }
+            Err(_) => {
+                if let Some((id, observed)) = object.lookup(None)? {
+                    // This crash window precedes record_created and Start.
+                    if observed.facts.running || observed.process_start_time.is_some() {
+                        return Err(Blocked::Ambiguous);
+                    }
+                    host.record_created(&plan.digest, exit, &id)
+                        .map_err(|_| lifecycle())?;
+                }
                 return Err(lifecycle());
             }
-            id
         }
-        (None, None) => return Err(lifecycle()),
     };
-    if docker.start(&id).is_err() {
-        abort(docker, &id);
+    // A slow recovery stop can consume more of this tick than a create.
+    // Keep the staged/created record and resume from the stopped object if
+    // starting, inspecting and aborting no longer fit in the 6b budget.
+    if began.elapsed() > WORST_CASE.saturating_sub(VERB * 2 + INSPECT) {
         return Err(lifecycle());
     }
-    match finish(plan, &exit, &producer, record.as_ref(), &id, docker, host) {
+    if object.docker.start(&id).is_err() {
+        abort(object.docker, &id);
+        return Err(lifecycle());
+    }
+    let result = finish(
+        plan,
+        &id,
+        &mut object,
+        host,
+        staged.as_ref(),
+        prior.as_ref(),
+        &evidence,
+    );
+    match result {
         Ok(spec) => {
-            // The staged spec now names the container; a failed clear is
-            // resolved by the next call (the record equals the spec).
-            let _ = host.clear_created(&plan.digest, &exit);
+            let _ = host.clear_created(&plan.digest, exit);
             Ok(spec)
         }
         Err(blocked) => {
-            abort(docker, &id);
+            abort(object.docker, &id);
             Err(blocked)
         }
     }
 }
-/// A started container that could not be staged is stopped at once. It stays
-/// recorded (created record or the earlier staged spec), so a failed stop is
-/// still the owner's to retry, and the next call removes it.
+
+struct Gateway<'a> {
+    producer: &'a StagingProducer,
+    pin: Option<&'a PinRecord>,
+    name: ContainerName,
+    docker: &'a mut dyn Docker,
+}
+impl Gateway<'_> {
+    fn lookup(
+        &mut self,
+        id: Option<&ContainerId>,
+    ) -> std::result::Result<Option<(ContainerId, docker_inspect::Report)>, Blocked> {
+        self.docker
+            .lookup(self.producer, self.pin, &self.name, id)
+            .map_err(|_| Blocked::Ambiguous)
+    }
+    fn by_id(
+        &mut self,
+        id: &ContainerId,
+    ) -> std::result::Result<Option<docker_inspect::Report>, Blocked> {
+        match self.lookup(Some(id))? {
+            Some((observed, report)) if observed == *id => Ok(Some(report)),
+            Some(_) => Err(Blocked::Ambiguous),
+            None => Ok(None),
+        }
+    }
+    fn stop_and_verify(&mut self, id: &ContainerId) -> std::result::Result<(), Blocked> {
+        self.docker.stop(id).map_err(|_| lifecycle())?;
+        match self.by_id(id)? {
+            Some(report) if !report.facts.running && report.process_start_time.is_none() => Ok(()),
+            _ => Err(Blocked::Ambiguous),
+        }
+    }
+}
+
+/// The rollback only touches the exact ID just created or verified. Its
+/// durable record stays available even when the bounded stop fails.
 fn abort(docker: &mut dyn Docker, id: &ContainerId) {
     let _ = docker.stop(id);
 }
+fn same_value<T: serde::Serialize>(left: &T, right: &T) -> Result<bool> {
+    let encode = |v: &T| serde_json::to_vec(v).map_err(|_| Error::InvalidSpec);
+    Ok(encode(left)? == encode(right)?)
+}
+fn verify_pair(
+    host: &mut dyn Host,
+    plan: &Plan,
+    expected: &LaunchSpec,
+    evidence: &StagingEvidence,
+    id: &ContainerId,
+) -> Result<LaunchSpec> {
+    staging::accept(expected, evidence, &plan.record)?;
+    let loaded = host.load_accept(&plan.digest, plan.exit_id(), evidence, id)?;
+    if !same_value(expected, &loaded)? {
+        return Err(Error::OwnershipMismatch);
+    }
+    Ok(loaded)
+}
 fn finish(
     plan: &Plan,
-    exit: &str,
-    producer: &StagingProducer,
-    record: Option<&PinRecord>,
     id: &ContainerId,
-    docker: &mut dyn Docker,
+    object: &mut Gateway<'_>,
     host: &mut dyn Host,
+    old: Option<&LaunchSpec>,
+    prior: Option<&docker_inspect::Report>,
+    evidence: &StagingEvidence,
 ) -> std::result::Result<LaunchSpec, Blocked> {
-    let report = docker
-        .inspect_container(producer, record, id)
-        .map_err(|_| lifecycle())?;
+    let report = object.by_id(id)?.ok_or(lifecycle())?;
     let (true, Some(start)) = (report.facts.running, report.process_start_time) else {
         return Err(lifecycle());
     };
-    let spec = producer
-        .spec(id.as_str(), &report.facts.started_at, start)
+    let at = &report.facts.started_at;
+    if old.is_some_and(|s| s.started_at == *at || s.process_start_time == start)
+        || prior.is_some_and(|r| r.facts.started_at == *at || r.process_start_time == Some(start))
+    {
+        return Err(Blocked::Ambiguous);
+    }
+    let spec = object
+        .producer
+        .spec(id.as_str(), at, start)
         .map_err(|_| lifecycle())?;
-    let evidence = producer.evidence().map_err(|_| lifecycle())?;
-    host.write(&plan.digest, &spec, &evidence)
+    host.write(&plan.digest, &spec, evidence)
         .map_err(|_| lifecycle())?;
-    host.load_accept(&plan.digest, exit, &evidence, id)
-        .map_err(|_| lifecycle())
+    verify_pair(host, plan, &spec, evidence, id).map_err(|_| Blocked::Ambiguous)
 }
 
 /// Production Docker: the confined lifecycle and inspect children, each with
@@ -336,17 +420,20 @@ impl Docker for Confined {
     ) -> Result<docker_inspect::Report> {
         Self::inspect(&docker_inspect::Request::image(producer, record))
     }
-    fn inspect_container(
+    fn lookup(
         &mut self,
-        producer: &StagingProducer,
-        record: Option<&PinRecord>,
-        id: &ContainerId,
-    ) -> Result<docker_inspect::Report> {
-        Self::inspect(&docker_inspect::Request::container(
-            producer,
-            record,
-            id.clone(),
-        ))
+        p: &StagingProducer,
+        r: Option<&PinRecord>,
+        name: &ContainerName,
+        id: Option<&ContainerId>,
+    ) -> Result<Option<(ContainerId, docker_inspect::Report)>> {
+        let report = Self::inspect(&docker_inspect::Request::lookup(
+            p,
+            r,
+            name.clone(),
+            id.cloned(),
+        ))?;
+        Ok(report.facts.container_id.clone().map(|id| (id, report)))
     }
     fn create(&mut self, create: GatewayCreate) -> Result<ContainerId> {
         Self::verb(docker_lifecycle::Request::Create(create))?
@@ -399,13 +486,17 @@ impl Host for Disk<'_> {
         evidence: &StagingEvidence,
         id: &ContainerId,
     ) -> Result<LaunchSpec> {
-        let spec = staging::load(digest, exit)?;
-        let committed = self
-            .store
+        let lease = self.store.lock().map_err(|_| Error::LockBusy)?;
+        let committed = lease
             .read()
             .map_err(|_| Error::AllocationMismatch)?
             .ok_or(Error::AllocationMismatch)?;
-        staging::accept(&spec, evidence, &committed)?;
+        let spec = staging::load(digest, exit)?;
+        let persisted = staging::load_evidence(digest, exit)?;
+        staging::accept(&spec, &persisted, &committed)?;
+        if !same_value(evidence, &persisted)? {
+            return Err(Error::OwnershipMismatch);
+        }
         if spec.container_id != id.as_str() {
             return Err(Error::ContainerMismatch);
         }
@@ -458,6 +549,7 @@ pub mod lab {
     use super::super::super::spec::LaunchSpec;
     use super::*;
     use std::collections::BTreeMap;
+    pub(crate) mod faults;
 
     const IMAGE: &str = "vprouter-gateway-lab:wpt";
 
@@ -469,6 +561,7 @@ pub mod lab {
     }
     fn docker_cli(args: &[&str]) -> std::result::Result<String, String> {
         let out = std::process::Command::new("docker")
+            .args(["--host", "unix:///var/run/docker.sock"])
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
@@ -510,22 +603,23 @@ pub mod lab {
             self.log.push("inspect_image".into());
             self.inner.inspect_image(p, r)
         }
-        fn inspect_container(
+        fn lookup(
             &mut self,
             p: &StagingProducer,
             r: Option<&PinRecord>,
-            id: &ContainerId,
-        ) -> Result<docker_inspect::Report> {
-            let report = self.inner.inspect_container(p, r, id);
-            // The child's own verdict, so a refusal is never mistaken for a
-            // transport failure: `running`, `exited` or the typed error.
-            let seen = match &report {
-                Ok(r) if r.facts.running => "running".to_owned(),
-                Ok(_) => "exited".to_owned(),
+            name: &ContainerName,
+            id: Option<&ContainerId>,
+        ) -> Result<Option<(ContainerId, docker_inspect::Report)>> {
+            let report = self.inner.lookup(p, r, name, id);
+            let description = match &report {
+                Ok(Some((_, r))) if r.facts.running => "running".to_owned(),
+                Ok(Some(_)) => "exited".to_owned(),
+                Ok(None) => "absent".to_owned(),
                 Err(e) => format!("{e:?}"),
             };
+            let selector = id.map_or(name.as_str(), ContainerId::as_str);
             self.log
-                .push(format!("inspect_container {} -> {seen}", id.as_str()));
+                .push(format!("inspect_container {selector} -> {description}"));
             report
         }
         fn create(&mut self, create: GatewayCreate) -> Result<ContainerId> {
@@ -596,13 +690,16 @@ pub mod lab {
             &mut self,
             _: &str,
             exit: &str,
-            _: &StagingEvidence,
+            minted: &StagingEvidence,
             id: &ContainerId,
         ) -> Result<LaunchSpec> {
             let spec = LaunchSpec::parse(self.spec.get(exit).ok_or(Error::LaunchUnavailable)?)?;
             let evidence = StagingEvidence::parse_staged(
                 self.evidence.get(exit).ok_or(Error::LaunchUnavailable)?,
             )?;
+            if !same_value(minted, &evidence)? {
+                return Err(Error::OwnershipMismatch);
+            }
             staging::accept(&spec, &evidence, &self.record)?;
             if spec.container_id != id.as_str() {
                 return Err(Error::ContainerMismatch);
@@ -631,6 +728,7 @@ pub mod lab {
         let seen = docker
             .log
             .iter()
+            .rev()
             .find_map(|l| l.strip_prefix(&prefix))
             .ok_or("no post-start inspect")?;
         require(
@@ -756,7 +854,7 @@ pub mod lab {
             labels == format!("{} none", &digest[..16]),
             &format!("test label and NetworkMode none: {labels}"),
         )?;
-        match r {
+        let running_stage = match r {
             Ok(spec) => {
                 // Staged -> loaded -> accepted -> the guard's staging read.
                 require(
@@ -769,10 +867,8 @@ pub mod lab {
                 spec.bind_staging(&evidence)
                     .map_err(|e| format!("bind_staging: {e:?}"))?;
                 println!("container_lab: fresh staged and read back");
-                docker
-                    .inner
-                    .stop(&created)
-                    .map_err(|e| format!("stop: {e:?}"))?;
+                // Keep the real init running for the crash-restart case.
+                Some(spec)
             }
             Err(blocked) => {
                 // The container did not stay up (this host has no AppArmor
@@ -800,11 +896,7 @@ pub mod lab {
                 let r = attempt("leftover", &plan, Outcome::Fresh, docker, host);
                 require(r.err() == Some(lifecycle()), "leftover call refuses")?;
                 require(
-                    docker.writes()
-                        == [
-                            format!("stop {}", created.as_str()),
-                            format!("remove {}", created.as_str()),
-                        ],
+                    docker.writes() == [format!("remove {}", created.as_str())],
                     "leftover is stopped and removed",
                 )?;
                 require(host.created.is_none(), "created record cleared")?;
@@ -813,41 +905,58 @@ pub mod lab {
                     "leftover container is gone",
                 )?;
                 pristine("leftover")?;
+                None
             }
-        }
+        };
 
-        // 4. RestartContainer: start the staged ID, never create.
-        let restart = docker
-            .create(plan.create().map_err(|e| format!("create: {e:?}"))?)
-            .map_err(|e| format!("lab create: {e:?}"))?;
-        let producer = StagingProducer::new(
-            record,
-            &record.exits[0],
-            image_ref,
-            &format!("sha256:{}", &image_ref[image_ref.len() - 64..]),
-        )
-        .map_err(|e| format!("producer: {e:?}"))?;
-        let old = producer
-            .spec(restart.as_str(), "2026-01-01T00:00:00Z", 1)
-            .map_err(|e| format!("spec: {e:?}"))?;
-        host.spec.insert(
-            "one".into(),
-            serde_json::to_vec(&old).map_err(|e| e.to_string())?,
-        );
-        host.evidence.insert(
-            "one".into(),
-            serde_json::to_vec(&producer.evidence().map_err(|e| format!("{e:?}"))?)
-                .map_err(|e| e.to_string())?,
-        );
+        // Use the original running stage on gateway-capable hosts. After an
+        // early init exit only the stopped-object refusal can be exercised.
+        let was_running = running_stage.is_some();
+        let (restart, old) = if let Some(old) = running_stage {
+            (created, old)
+        } else {
+            let restart = docker
+                .create(plan.create().map_err(|e| format!("create: {e:?}"))?)
+                .map_err(|e| format!("lab create: {e:?}"))?;
+            let producer = StagingProducer::new(
+                record,
+                &record.exits[0],
+                image_ref,
+                &format!("sha256:{}", &image_ref[image_ref.len() - 64..]),
+            )
+            .map_err(|e| format!("producer: {e:?}"))?;
+            let old = producer
+                .spec(restart.as_str(), "2026-01-01T00:00:00Z", 1)
+                .map_err(|e| format!("spec: {e:?}"))?;
+            host.spec.insert(
+                "one".into(),
+                serde_json::to_vec(&old).map_err(|e| e.to_string())?,
+            );
+            host.evidence.insert(
+                "one".into(),
+                serde_json::to_vec(&producer.evidence().map_err(|e| format!("{e:?}"))?)
+                    .map_err(|e| e.to_string())?,
+            );
+            (restart, old)
+        };
         let before = docker.created.len();
         let r = attempt("restart", &plan, Outcome::RestartContainer, docker, host);
         pristine("restart")?;
         require(docker.created.len() == before, "restart never creates")?;
         let w = docker.writes();
-        require(
-            w.first() == Some(&format!("start {}", restart.as_str())),
-            "restart starts the staged id",
-        )?;
+        let start = format!("start {}", restart.as_str());
+        let stop = format!("stop {}", restart.as_str());
+        if was_running {
+            require(
+                w.starts_with(&[stop.clone(), start]),
+                "running restart must stop then start",
+            )?;
+        } else {
+            require(
+                w.first() == Some(&start),
+                "stopped restart starts the staged id",
+            )?;
+        }
         match r {
             Ok(spec) => {
                 require(
@@ -855,8 +964,9 @@ pub mod lab {
                     "restaged the same id",
                 )?;
                 require(
-                    spec.started_at != old.started_at,
-                    "a new start time is staged",
+                    spec.started_at != old.started_at
+                        && spec.process_start_time != old.process_start_time,
+                    "a new Docker time and kernel start time are staged",
                 )?;
                 docker
                     .inner
@@ -909,6 +1019,17 @@ mod tests {
         create_ok: bool,
         start_ok: bool,
         running: bool,
+        object: Option<ContainerId>,
+        currently_running: bool,
+        started: bool,
+        miss_stop: bool,
+        stale_time: bool,
+        stale_ticks: bool,
+        read_error: bool,
+        foreign_object: bool,
+        corrupt_evidence: bool,
+        stale_spec: bool,
+        disk_evidence: BTreeMap<String, Vec<u8>>,
         foreign_image: bool,
         pin: Option<PinRecord>,
         staged: BTreeMap<String, LaunchSpec>,
@@ -928,6 +1049,19 @@ mod tests {
                 ..Self::default()
             }
         }
+        fn stage_old(&mut self, plan: &Plan, running: bool) {
+            let spec = staged_spec('b', &plan.image_ref);
+            let p =
+                StagingProducer::new(&plan.record, &plan.exit, &plan.image_ref, &plan.content_id)
+                    .unwrap();
+            self.disk_evidence.insert(
+                plan.exit_id().into(),
+                serde_json::to_vec(&p.evidence().unwrap()).unwrap(),
+            );
+            self.staged.insert(plan.exit_id().into(), spec);
+            self.object = Some(id('b'));
+            self.currently_running = running;
+        }
         fn writes(&self) -> Vec<&str> {
             self.log
                 .iter()
@@ -943,6 +1077,7 @@ mod tests {
             let content = if self.foreign_image { "e" } else { "d" };
             docker_inspect::Report {
                 facts: docker_inspect::Facts {
+                    container_id: self.object.clone(),
                     running,
                     pid: if running { 4242 } else { 0 },
                     layout: super::super::super::evidence::DockerCgroupLayout::Cgroupfs,
@@ -969,27 +1104,55 @@ mod tests {
             }
             Ok(self.report(false))
         }
-        fn inspect_container(
+        fn lookup(
             &mut self,
-            _: &StagingProducer,
-            _: Option<&PinRecord>,
-            id: &ContainerId,
-        ) -> Result<docker_inspect::Report> {
-            self.log
-                .push(format!("inspect_container {}", &id.as_str()[..1]));
-            Ok(self.report(self.running))
+            p: &StagingProducer,
+            r: Option<&PinRecord>,
+            name: &ContainerName,
+            id: Option<&ContainerId>,
+        ) -> Result<Option<(ContainerId, docker_inspect::Report)>> {
+            let _ = (p, r, name);
+            self.log.push(format!(
+                "inspect_container {}",
+                id.map_or("name", |i| &i.as_str()[..1])
+            ));
+            if self.foreign_object || self.read_error {
+                return Err(Error::ContainerMismatch);
+            }
+            let Some(observed) = self.object.as_ref() else {
+                return Ok(None);
+            };
+            if id.is_some_and(|id| id != observed) {
+                return Ok(None);
+            }
+            let mut report = self.report(self.currently_running);
+            if self.currently_running && !self.started {
+                report.facts.started_at = "2026-11-26T08:00:00Z".into();
+                report.process_start_time = Some(5);
+            }
+            if self.started && self.stale_time {
+                report.facts.started_at = "2026-11-26T08:00:00Z".into();
+            }
+            if self.started && self.stale_ticks {
+                report.process_start_time = Some(5);
+            }
+            Ok(Some((observed.clone(), report)))
         }
         fn create(&mut self, create: GatewayCreate) -> Result<ContainerId> {
             let _ = create;
             self.log.push("create".into());
-            if !self.create_ok {
+            if !self.create_ok || self.object.is_some() {
                 return Err(Error::DockerUnavailable);
             }
+            self.object = Some(id('c'));
+            self.started = false;
             Ok(id('c'))
         }
         fn start(&mut self, id: &ContainerId) -> Result<()> {
             self.log.push(format!("start {}", &id.as_str()[..1]));
-            if self.start_ok {
+            if self.start_ok && !self.currently_running {
+                self.currently_running = self.running;
+                self.started = true;
                 Ok(())
             } else {
                 Err(Error::DockerUnavailable)
@@ -997,10 +1160,14 @@ mod tests {
         }
         fn stop(&mut self, id: &ContainerId) -> Result<()> {
             self.log.push(format!("stop {}", &id.as_str()[..1]));
+            if !self.miss_stop {
+                self.currently_running = false;
+            }
             Ok(())
         }
         fn remove(&mut self, id: &ContainerId) -> Result<()> {
             self.log.push(format!("remove {}", &id.as_str()[..1]));
+            self.object = None;
             Ok(())
         }
     }
@@ -1027,12 +1194,21 @@ mod tests {
             self.created = None;
             Ok(())
         }
-        fn write(&mut self, _: &str, spec: &LaunchSpec, _: &StagingEvidence) -> Result<()> {
+        fn write(&mut self, _: &str, spec: &LaunchSpec, evidence: &StagingEvidence) -> Result<()> {
             self.log.push("write".into());
             if !self.write_ok {
                 return Err(Error::Interrupted);
             }
-            self.staged.insert(spec.exit.exit_id.clone(), spec.clone());
+            let mut bytes = serde_json::to_vec(evidence).map_err(|_| Error::InvalidSpec)?;
+            if self.corrupt_evidence {
+                bytes.truncate(2);
+            }
+            self.disk_evidence.insert(spec.exit.exit_id.clone(), bytes);
+            let mut persisted = spec.clone();
+            if self.stale_spec {
+                persisted.process_start_time += 1;
+            }
+            self.staged.insert(spec.exit.exit_id.clone(), persisted);
             Ok(())
         }
         fn load_accept(
@@ -1048,7 +1224,15 @@ mod tests {
                 .get(exit)
                 .cloned()
                 .ok_or(Error::LaunchUnavailable)?;
-            staging::accept(&spec, evidence, &record())?;
+            let persisted = StagingEvidence::parse_staged(
+                self.disk_evidence
+                    .get(exit)
+                    .ok_or(Error::LaunchUnavailable)?,
+            )?;
+            if !same_value(evidence, &persisted)? {
+                return Err(Error::OwnershipMismatch);
+            }
+            staging::accept(&spec, &persisted, &record())?;
             if spec.container_id != id.as_str() {
                 return Err(Error::ContainerMismatch);
             }
@@ -1079,13 +1263,14 @@ mod tests {
         ) -> Result<docker_inspect::Report> {
             self.0.borrow_mut().inspect_image(p, r)
         }
-        fn inspect_container(
+        fn lookup(
             &mut self,
             p: &StagingProducer,
             r: Option<&PinRecord>,
-            id: &ContainerId,
-        ) -> Result<docker_inspect::Report> {
-            self.0.borrow_mut().inspect_container(p, r, id)
+            name: &ContainerName,
+            id: Option<&ContainerId>,
+        ) -> Result<Option<(ContainerId, docker_inspect::Report)>> {
+            self.0.borrow_mut().lookup(p, r, name, id)
         }
         fn create(&mut self, c: GatewayCreate) -> Result<ContainerId> {
             self.0.borrow_mut().create(c)
@@ -1168,8 +1353,7 @@ mod tests {
         let plan = plan("vprouter-gateway-lab");
         for outcome in [Outcome::RestartContainer, Outcome::TerminalByReboot] {
             let mut fake = Fake::healthy();
-            fake.staged
-                .insert("one".into(), staged_spec('b', &lab_ref()));
+            fake.stage_old(&plan, false);
             let spec = both(&mut fake, &plan, outcome).unwrap();
             assert_eq!(fake.writes(), ["start b"], "{outcome:?}");
             assert_eq!(spec.container_id, id('b').as_str());
@@ -1185,7 +1369,7 @@ mod tests {
         let mut fake = Fake::healthy();
         assert_eq!(
             both(&mut fake, &plan, Outcome::RestartContainer).err(),
-            Some(lifecycle())
+            Some(Blocked::Ambiguous)
         );
         assert!(fake.writes().is_empty());
         // The other outcomes never reach Docker.
@@ -1199,6 +1383,105 @@ mod tests {
             assert!(both(&mut fake, &plan, outcome).is_err());
             assert!(fake.log.is_empty());
         }
+    }
+
+    #[test]
+    fn journal_less_running_gateway_requires_a_verified_stop_and_two_new_start_values() {
+        use super::super::reconcile::{self, Boot, Container, Inputs, Journal, Scopes};
+        let plan = plan("vprouter-gateway-lab");
+        let next = reconcile::reconcile(Inputs {
+            journal: Journal::None,
+            boot: Boot::Same,
+            scopes: Scopes::Absent,
+            container: Container::Stopped,
+            deadline_passed: false,
+        });
+        assert_eq!(next, Outcome::RestartContainer);
+        let mut fake = Fake::healthy();
+        fake.stage_old(&plan, true);
+        both(&mut fake, &plan, next).unwrap();
+        assert_eq!(fake.writes(), ["stop b", "start b"]);
+        let mut fake = Fake::healthy();
+        fake.stage_old(&plan, true);
+        fake.miss_stop = true;
+        assert_eq!(both(&mut fake, &plan, next).err(), Some(Blocked::Ambiguous));
+        assert_eq!(fake.writes(), ["stop b"]);
+        for stale_docker_time in [false, true] {
+            let mut fake = Fake::healthy();
+            fake.stage_old(&plan, true);
+            fake.stale_time = stale_docker_time;
+            fake.stale_ticks = !stale_docker_time;
+            assert_eq!(both(&mut fake, &plan, next).err(), Some(Blocked::Ambiguous));
+            assert_eq!(fake.writes(), ["stop b", "start b", "stop b"]);
+            assert_eq!(fake.staged["one"].process_start_time, 5);
+        }
+    }
+
+    #[test]
+    fn confirmed_absence_and_name_collision_recover_created_records() {
+        let plan = plan("vprouter-gateway-lab");
+        let mut fake = Fake::healthy();
+        fake.created = Some(id('c').as_str().to_owned());
+        fake.read_error = true;
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert!(fake.created.is_some());
+        fake.read_error = false;
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(lifecycle())
+        );
+        assert!(fake.created.is_none());
+        assert!(fake.writes().is_empty());
+        fake.object = Some(id('c'));
+        assert!(both(&mut fake, &plan, Outcome::Fresh).is_err());
+        assert_eq!(fake.created.as_deref(), Some(id('c').as_str()));
+        assert_eq!(fake.writes(), ["create"]);
+        fake.foreign_object = true;
+        fake.log.clear();
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert!(fake.writes().is_empty());
+        assert!(fake.created.is_some());
+        fake.created = None;
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert!(fake.created.is_none());
+        assert_eq!(fake.writes(), ["create"]);
+    }
+
+    #[test]
+    fn persisted_evidence_is_required_before_restart_and_after_create() {
+        let plan = plan("vprouter-gateway-lab");
+        let mut fake = Fake::healthy();
+        fake.stage_old(&plan, true);
+        fake.disk_evidence.clear();
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::RestartContainer).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert!(fake.writes().is_empty());
+        let mut fake = Fake::healthy();
+        fake.corrupt_evidence = true;
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert_eq!(fake.created.as_deref(), Some(id('c').as_str()));
+        assert_eq!(fake.writes(), ["create", "start c", "stop c"]);
+        let mut fake = Fake::healthy();
+        fake.stale_spec = true;
+        assert_eq!(
+            both(&mut fake, &plan, Outcome::Fresh).err(),
+            Some(Blocked::Ambiguous)
+        );
+        assert_eq!(fake.created.as_deref(), Some(id('c').as_str()));
     }
 
     #[test]
@@ -1283,24 +1566,23 @@ mod tests {
             both(&mut fake, &plan, Outcome::Fresh).err(),
             Some(lifecycle())
         );
-        assert_eq!(fake.writes(), ["stop c", "remove c"]);
+        assert_eq!(fake.writes(), ["remove c"]);
         assert!(fake.created.is_none());
         // ...and the one after that starts clean.
         fake.log.clear();
         both(&mut fake, &plan, Outcome::Fresh).unwrap();
-        // A created container that cannot be recorded is removed unstarted.
+        // A lost ID leaves the fixed-name object unstarted for confined recovery.
         let mut fake = Fake::healthy();
         fake.record_ok = false;
         assert!(both(&mut fake, &plan, Outcome::Fresh).is_err());
-        assert_eq!(fake.writes(), ["create", "remove c"]);
+        assert_eq!(fake.writes(), ["create"]);
     }
 
     #[test]
-    fn a_created_record_that_was_already_staged_is_only_cleared() {
+    fn a_matching_created_record_is_cleared_after_the_replacement_stage() {
         let plan = plan("vprouter-gateway-lab");
         let mut fake = Fake::healthy();
-        fake.staged
-            .insert("one".into(), staged_spec('b', &lab_ref()));
+        fake.stage_old(&plan, false);
         fake.created = Some(id('b').as_str().to_owned());
         both(&mut fake, &plan, Outcome::RestartContainer).unwrap();
         assert_eq!(fake.writes(), ["start b"]);
@@ -1330,7 +1612,7 @@ mod tests {
             Duration::from_millis(14_500)
         );
         // The leftover cleanup path is shorter than the main path.
-        assert!(VERB * 2 < WORST_CASE);
+        assert!(INSPECT * 3 + VERB * 2 < WORST_CASE);
         // Watchdog: a feed is due at most FEED_INTERVAL after the last one,
         // the whole advance runs synchronously inside one loop iteration, and
         // the feed gate follows it. The loop stamps owner progress right

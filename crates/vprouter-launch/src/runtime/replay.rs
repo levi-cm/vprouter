@@ -523,15 +523,8 @@ pub(crate) fn replay(
     let boot = super::status::boot_id().map_err(|_| Blocked::Ambiguous)?;
     let history = members(record, bytes.as_deref())?;
     let inputs = observed(record, &history, scope_parent, &boot, container);
-    // A staged spec identifies the container but does not attest that it is
-    // stopped. Step 6b accepts Docker's 304 for an already-running process.
-    // Until it can prove a new DATA netns, retain quarantine at that seam.
-    match reconcile(inputs) {
-        Outcome::RestartContainer | Outcome::TerminalByReboot if container != Container::Absent => {
-            return Err(Unavailable(Seam::Lifecycle).blocked());
-        }
-        Outcome::WaitOldScopes { .. } => (),
-        _ => return Ok(inputs),
+    if !matches!(reconcile(inputs), Outcome::WaitOldScopes { .. }) {
+        return Ok(inputs);
     }
     let digest = vprouter_core::status_document::deployment_digest(&record.deployment_id);
     let dir = super::dir::RuntimeDir::product(&digest).map_err(|_| Blocked::Ambiguous)?;

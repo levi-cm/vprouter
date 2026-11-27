@@ -12,7 +12,8 @@
 //! | *         | *        | unreadable  | *         | Blocked(ambiguous_resources)    |
 //! | *         | *        | *           | foreign   | Blocked(ambiguous_resources)    |
 //! | none      | *        | populated   | *         | Blocked(ambiguous_resources)    |
-//! | none      | *        | absent/quiet| *         | Fresh                           |
+//! | none      | *        | absent/quiet| absent    | Fresh                           |
+//! | none      | *        | absent/quiet| stopped/running | RestartContainer (6b verifies the pair and object) |
 //! | terminal/live | previous | populated | *       | Blocked (contradiction)         |
 //! | terminal/live | previous | absent/quiet | *    | TerminalByReboot                |
 //! | terminal  | same     | populated   | *         | WaitOldScopes; Blocked at deadline without proven drain |
@@ -110,6 +111,8 @@ pub(crate) fn reconcile(i: Inputs) -> Outcome {
         (Journal::None, _) => {
             if populated {
                 Blocked
+            } else if i.container != Container::Absent {
+                RestartContainer
             } else {
                 Fresh
             }
@@ -249,7 +252,11 @@ mod tests {
             return Blocked;
         }
         if i.journal == Journal::None {
-            return if quiet { Fresh } else { Blocked };
+            return match (quiet, i.container) {
+                (false, _) => Blocked,
+                (true, Container::Absent) => Fresh,
+                (true, _) => RestartContainer,
+            };
         }
         if i.boot == Boot::Previous {
             return if quiet { TerminalByReboot } else { Blocked };
@@ -368,13 +375,13 @@ mod tests {
             {
                 assert_eq!(got, Outcome::Blocked);
             }
-            // A restart needs a container and a same-boot journal.
+            // A restart needs a staged object and no old-boot journal.
             if got == Outcome::RestartContainer {
                 assert!(matches!(
                     i.container,
                     Container::Stopped | Container::Running
                 ));
-                assert_eq!(i.boot, Boot::Same);
+                assert!(i.journal == Journal::None || i.boot == Boot::Same);
             }
         }
         assert_eq!(WAIT_OLD_SCOPES, Duration::from_secs(90));

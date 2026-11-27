@@ -1,6 +1,6 @@
 //! Guest-side, read-only witness around 6b. No namespace FD survives either
 //! command, so observation cannot prolong the old DATA namespace's lifetime.
-use super::super::super::super::{owned::Identity, process::stat_start};
+use super::super::super::super::{owned::Identity, process::stat_start, spec::LaunchSpec};
 use super::super::super::{staging, status};
 use super::{Lab, output, require};
 use std::fs::{self, File};
@@ -22,7 +22,15 @@ struct Sample {
 }
 
 fn sample(digest: &str, exit: &str) -> Lab<Sample> {
-    let spec = staging::load(digest, exit)?;
+    sample_spec(digest, exit, staging::load(digest, exit)?, None)
+}
+
+fn sample_spec(
+    digest: &str,
+    exit: &str,
+    spec: LaunchSpec,
+    fixture_label: Option<&str>,
+) -> Lab<Sample> {
     require(
         vprouter_core::status_document::deployment_digest(&spec.allocation.deployment_id) == digest,
         "foreign deployment",
@@ -89,10 +97,46 @@ fn sample(digest: &str, exit: &str) -> Lab<Sample> {
     let pin = net()?;
     let namespace = Identity::network(&pin)?;
     require(
-        namespace != Identity::network(File::open("/proc/self/ns/net")?)?,
+        namespace != Identity::network(File::open("/proc/self/ns/net")?)?
+            && namespace != Identity::network(File::open("/proc/1/ns/net")?)?,
         "refusing host namespace",
     )?;
     let pinned = format!("--net=/proc/{}/fd/{}", std::process::id(), pin.as_raw_fd());
+    // Only the newly created, nonce-labelled fixture gets a test link.
+    // Operational guest witnesses use the read-only path.
+    if let Some(label) = fixture_label {
+        let tag = output(
+            "docker",
+            &[
+                "--host",
+                "unix:///var/run/docker.sock",
+                "inspect",
+                "--type",
+                "container",
+                "-f",
+                "{{index .Config.Labels \"vprouter.test\"}}",
+                &spec.container_id,
+            ],
+        )?;
+        require(
+            tag.trim() == label && start()? == spec.process_start_time && inspect()? == original,
+            "fixture ownership changed before WG control",
+        )?;
+        output(
+            "nsenter",
+            &[
+                &pinned,
+                "--",
+                "ip",
+                "link",
+                "add",
+                "dev",
+                expected_wg,
+                "type",
+                "wireguard",
+            ],
+        )?;
+    }
     let text = output(
         "nsenter",
         &[&pinned, "--", "ip", "-j", "-d", "link", "show"],
@@ -164,6 +208,57 @@ pub(super) fn run(digest: &str, exit: &str, before: Option<&Path>) -> Lab<()> {
     Ok(())
 }
 
+pub(super) fn fixture(dir: &Path, before: bool, label: &str) -> Lab<()> {
+    let spec = LaunchSpec::parse(&fs::read(dir.join(if before {
+        "old.spec"
+    } else {
+        "new.spec"
+    }))?)?;
+    let expected = spec
+        .exit
+        .wireguard_interface
+        .clone()
+        .ok_or("missing WG allocation")?;
+    let digest = vprouter_core::status_document::deployment_digest(&spec.allocation.deployment_id);
+    let exit = spec.exit.exit_id.clone();
+    let current = sample_spec(&digest, &exit, spec, before.then_some(label))?;
+    if before {
+        require(
+            current.wireguard.as_deref() == Some(&expected),
+            "missing old DATA WG control",
+        )?;
+    } else {
+        let old: Sample = serde_json::from_slice(&fs::read(dir.join("old-data"))?)?;
+        restarted(&old, &current, &expected)?;
+    }
+    fs::write(
+        dir.join(if before { "old-data" } else { "new-data" }),
+        serde_json::to_vec(&current)?,
+    )?;
+    Ok(())
+}
+
+pub(super) fn fixture_clean(dir: &Path) -> Lab<()> {
+    let namespaces = output("lsns", &["-n", "-t", "net", "-o", "NS"])?;
+    let namespaces: Vec<u64> = namespaces
+        .lines()
+        .map(|s| s.trim().parse())
+        .collect::<Result<_, _>>()?;
+    require(
+        namespaces.contains(&Identity::network(File::open("/proc/self/ns/net")?)?.ino),
+        "namespace cleanup baseline missing",
+    )?;
+    for name in ["old-data", "new-data"] {
+        let s: Sample = serde_json::from_slice(&fs::read(dir.join(name))?)?;
+        require(
+            !namespaces.contains(&s.namespace.ino)
+                && super::no_entry(Path::new(&format!("/proc/{}", s.pid))),
+            "old or replacement gateway init or DATA remains",
+        )?;
+    }
+    Ok(())
+}
+
 fn restarted(old: &Sample, current: &Sample, expected: &str) -> Lab<()> {
     require(
         old.allocation == current.allocation
@@ -184,7 +279,7 @@ fn restarted(old: &Sample, current: &Sample, expected: &str) -> Lab<()> {
             && super::super::super::super::spec::valid_start(&old.started_at)
             && current.started_at != old.started_at
             && current.namespace != old.namespace
-            && (current.pid, current.start) != (old.pid, old.start),
+            && current.start != old.start,
         "same-boot fresh DATA or process identity unverified",
     )
 }
@@ -212,6 +307,8 @@ mod tests {
         new.namespace.ino += 1;
         assert!(restarted(&old, &new, "wg0").is_err());
         new.wireguard = None;
+        assert!(restarted(&old, &new, "wg0").is_err());
+        new.start += 1;
         assert!(restarted(&old, &new, "wg0").is_ok());
         assert!(restarted(&old, &new, "other").is_err());
         new.namespace = old.namespace;

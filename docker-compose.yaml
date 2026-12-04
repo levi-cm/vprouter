@@ -14,6 +14,9 @@ services:
     memswap_limit: 1g
     stop_grace_period: 10s
     dns: [9.9.9.9]
+    # "." stops Docker copying the host's search domain (for example its
+    # tailnet name), which failed lookups would otherwise send to the resolver.
+    dns_search: ["."]
     sysctls:
       net.ipv4.ip_forward: "1"
       net.ipv6.conf.all.forwarding: "1"
@@ -44,6 +47,11 @@ services:
     pids_limit: 16
     mem_limit: 64m
     memswap_limit: 64m
+    # The transport never needs DNS. Docker's embedded resolver would otherwise
+    # forward from the host namespace, outside the host guard. An explicit
+    # loopback upstream is queried inside this namespace and fails closed.
+    dns: [127.0.0.1]
+    dns_search: ["."]
     networks:
       uplink:
         ipv4_address: 10.255.240.2

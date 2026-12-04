@@ -333,6 +333,7 @@ class MainLoop(unittest.TestCase):
         for replacement in (
             patch.object(runtime.sys, "argv", ["router_runtime.py"]),
             patch.object(runtime.signal, "signal"),
+            patch.object(runtime.signal, "setitimer"),  # no real alarm under a fake clock
             patch.object(runtime, "Path"),
             patch.object(runtime, "beat"),
             patch.object(runtime, "set_health", side_effect=lambda *state: self.health.append((self.clock, *state))),
@@ -547,6 +548,7 @@ class ServingBounds(unittest.TestCase):
         for replacement in (
             patch.object(runtime.sys, "argv", ["router_runtime.py"]),
             patch.object(runtime.signal, "signal"),
+            patch.object(runtime.signal, "setitimer"),  # no real alarm under a fake clock
             patch.object(runtime, "Path"),
             patch.object(runtime, "beat", side_effect=lambda: self.heartbeats.append(self.clock)),
             patch.object(runtime, "set_health", side_effect=self.set_health),
@@ -565,9 +567,11 @@ class ServingBounds(unittest.TestCase):
 
     def simulate(self, provider=lambda now: None, status=lambda now: None, ts_time=CMD):
         """provider(now) -> None, "stall" or (seconds, exception); status(now) ->
-        None, "stall" or "garbage". Stalls run into the caller's full timeout."""
+        None, "stall", "garbage" or "prefs" (status reads, then the prefs read
+        stalls). Stalls run into the caller's full timeout."""
         self.clock, self.provider, self.status, self.ts_time = 1000.0, provider, status, ts_time
         self.heartbeats, self.health, self.requests, self.reads, self.downs = [], [], [], [], []
+        self.timeouts, self.ts_fault = [], None
         self.withdrawn, self.stop_at = None, 1400
         self.logs.seek(0)
         self.logs.truncate()
@@ -589,11 +593,12 @@ class ServingBounds(unittest.TestCase):
             self.downs.append(self.clock)
             duration = 4.9  # slow, within its 5 s timeout
         elif args[:2] == ("tailscale", "status"):
-            fault = self.status(self.clock)
+            fault = self.ts_fault = self.status(self.clock)
             duration = timeout if fault == "stall" else self.ts_time
             output = "garbage" if fault == "garbage" else STATUS
         elif args[:2] == ("tailscale", "debug"):
-            duration, output = self.ts_time, PREFS
+            duration = timeout if self.ts_fault == "prefs" else self.ts_time
+            output = PREFS
         else:
             duration = self.CMD
             output = {("ip", "-j", "link", "show"): json.dumps([{"ifname": "lo"}, {"ifname": "wg0"}]),
@@ -612,6 +617,7 @@ class ServingBounds(unittest.TestCase):
     def urlopen(self, url, timeout):
         start, fault = self.clock, self.provider(self.clock)
         self.requests.append((start, fault is None))
+        self.timeouts.append(timeout)
         if fault == "stall":
             self.clock += timeout
             raise TimeoutError("secret")
@@ -664,7 +670,8 @@ class ServingBounds(unittest.TestCase):
         bound = runtime.TAILSCALE_GRACE + runtime.TAILSCALE_TIMEOUT + 5 + self.LOCAL
         worst = 0
         for ts_time in (self.CMD, 2.6, 4.9):
-            for mode in ("stall", "garbage"):
+            # "prefs": the second read must use what is left of the shared 10 s.
+            for mode in ("stall", "garbage", "prefs"):
                 for provider_stalls in (False, True):
                     for onset in (1100, 1113, 1127):
                         with self.subTest(ts_time=ts_time, mode=mode, provider_stalls=provider_stalls, onset=onset):
@@ -676,6 +683,35 @@ class ServingBounds(unittest.TestCase):
                             worst = max(worst, taken)
                             self.check_heartbeats()
         self.assertGreater(worst, bound - 3)
+
+    def test_strict_phase_keeps_the_heartbeat_fresh_through_double_timeouts(self):
+        # Before the first READY every probe is strict: two 12 s attempts.
+        self.simulate(provider=lambda now: "stall" if now < 1100 else None, ts_time=4.9)
+        first_ready = next(at for at, state, _ in self.health if state == "READY")
+        self.assertGreater(first_ready, 1100)
+        self.assertIsNone(self.withdrawn)
+        strict = [t for (start, _), t in zip(self.requests, self.timeouts) if start < first_ready]
+        self.assertGreater(len(strict), 6)
+        self.assertEqual(set(strict), {runtime.PROBE_TIMEOUT})
+        # Both attempts, the 1 s pause, and 11 ip/wg commands around them.
+        self.assertLessEqual(self.max_gap(1000, first_ready), 2 * runtime.PROBE_TIMEOUT + 1 + 11 * self.CMD + 1e-6)
+        self.assertLess(self.max_gap(1000, self.clock), 30)
+
+    def test_serving_grace_runs_from_the_last_strict_confirmation(self):
+        # The provider dies the moment the node first goes READY, so the only
+        # confirmations are the strict startup probes. Grace must neither be
+        # skipped (no anchor) nor run longer than the documented bound.
+        bound = runtime.PROVIDER_GRACE + runtime.PROVIDER_TIMEOUT + 5 + self.LOCAL
+        for ts_time in (self.CMD, 4.9):
+            with self.subTest(ts_time=ts_time):
+                ready = lambda: any(state == "READY" for _, state, _ in self.health)
+                self.simulate(provider=lambda now: "stall" if ready() else None, ts_time=ts_time)
+                first_ready = next(at for at, state, _ in self.health if state == "READY")
+                confirmed = max(start for start, good in self.requests if good and start < self.withdrawn)
+                self.assertLess(confirmed, first_ready)
+                self.assertGreaterEqual(self.withdrawn - confirmed, runtime.PROVIDER_GRACE - self.LOCAL)
+                self.assertLessEqual(self.withdrawal_end() - confirmed, bound)
+                self.check_heartbeats()
 
     def test_a_single_stalled_request_and_status_read_are_tolerated(self):
         self.simulate(provider=first_after(1100, "stall"), status=first_after(1180, "stall"))

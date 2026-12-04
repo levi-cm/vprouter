@@ -177,10 +177,16 @@ Worst case from the last positive result to a completed withdrawal:
 - provider: 75 seconds
 - Tailscale: 40 seconds
 
-Each figure also includes a few local `ip` and `wg` commands. A call that
-hangs past its own timeout (a stalled DNS lookup, for example) stops the
-heartbeat, and the host quarantines after 45 seconds. Logs include HTTP status
-codes and error type names, never response bodies, URLs, or command output.
+Each figure also includes a few local `ip` and `wg` commands. The 10-second
+request limit is wall-clock time for the whole request (DNS, connect, TLS,
+and body), enforced with an alarm, because urllib's own timeout restarts on
+every socket operation and a slowly trickling answer could outlast it. Strict
+startup and recovery probes get 12 seconds per attempt the same way. A DNS
+lookup only sees the alarm once it returns, but musl gives up on it after
+5 seconds. A command that hangs past its own timeout stops the heartbeat, and
+the host quarantines after 45 seconds. Logs include HTTP status codes and
+error type names, never response bodies, URLs, or command output. The host
+prints the router's block reason as one short printable line.
 The WireGuard-only firewall stays active throughout. The grace only makes
 observation more patient and never accepts an observed bad state.
 

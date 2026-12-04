@@ -612,7 +612,14 @@ def monitor_once(site: Site, expected_guard: str, expected_router: str):
         state = runtime_health_state(health)
     except SiteError as exc:
         fail_closed(exc)
-    return state, health.get("reason", "unspecified")
+    return state, journal_safe(health.get("reason"))
+
+
+def journal_safe(text, limit=120):
+    """The router writes the reason; keep it to one short printable line."""
+    if not isinstance(text, str) or not text:
+        return "unspecified"
+    return "".join(ch if " " <= ch <= "~" else "?" for ch in text[:limit])
 
 
 def monitor(site: Site, expected_guard: str, expected_router: str):

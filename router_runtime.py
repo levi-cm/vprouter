@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Supervise the exit node only inside its WireGuard-only network namespace."""
 
+import contextlib
 import http.client
 import json
 import os
@@ -27,6 +28,7 @@ HANDSHAKE_MAX_AGE = 180
 PROVIDER_INTERVAL = 30
 PROVIDER_RETRY_INTERVAL = 10
 PROVIDER_TIMEOUT = 10  # one request per check while serving; the cadence retries
+PROBE_TIMEOUT = 12  # each of the two strict-mode attempts
 PROVIDER_GRACE = 60
 # An unreadable Tailscale status while serving; a False answer still withdraws.
 TAILSCALE_TIMEOUT = 10  # both reads of one status check together
@@ -37,8 +39,12 @@ TAILSCALE_GRACE = 25
 # read, each <= 10 s; `tailscale down` then takes <= 5 s:
 #   provider:  60 + 10 + 5 = 75 s after the last confirmed request started
 #   Tailscale: 25 + 10 + 5 = 40 s after the last good status read ended
-# plus up to 8 local ip/wg commands. A call that overruns its own timeout stops
-# the heartbeat, and the host quarantines after 45 s.
+# plus up to 8 local ip/wg commands. The request limit is wall-clock time
+# (provider_limit), because urllib's timeout applies to each socket operation
+# separately. A DNS lookup runs in C and only sees the limit once it returns;
+# musl gives up on it after 5 s, so it ends inside the 10 s anyway. A call that
+# overruns its own timeout stops the heartbeat, and the host quarantines after
+# 45 s.
 RUNNING = True
 
 
@@ -109,6 +115,32 @@ def verify_local_integrity():
 
 def transient_http(code):
     return code in {408, 429} or 500 <= code < 600
+
+
+class ProviderTimeout(TimeoutError):
+    """The provider request ran past its wall-clock limit."""
+
+
+@contextlib.contextmanager
+def provider_limit(seconds):
+    """Bound one provider request in wall-clock time.
+
+    urllib's timeout restarts for every socket operation, so a slow trickle of
+    bytes, or several addresses that each time out, could outlast it. The
+    runtime is single-threaded, so the main thread receives SIGALRM, and the
+    TimeoutError it raises is a transient failure. If the alarm lands just as
+    the request finishes, the check counts as failed, which is the safe side.
+    """
+    def expire(_signum, _frame):
+        raise ProviderTimeout("provider request exceeded its wall-clock limit")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def transient_provider_error(exc):
@@ -216,8 +248,9 @@ def serving_tick(window):
 def provider_request():
     """One serving-phase request: the cadence retries, so a stall costs one timeout."""
     try:
-        with urllib.request.urlopen(PROVIDER_CHECK, timeout=PROVIDER_TIMEOUT) as response:
-            data = json.load(response)
+        with provider_limit(PROVIDER_TIMEOUT):
+            with urllib.request.urlopen(PROVIDER_CHECK, timeout=PROVIDER_TIMEOUT) as response:
+                data = json.load(response)
     except urllib.error.HTTPError as exc:
         exc.close()
         raise
@@ -233,9 +266,10 @@ def provider_probe():
         if attempt:
             verify_handshake()
         try:
-            with urllib.request.urlopen(PROVIDER_CHECK, timeout=12) as response:
-                data = json.load(response)
-                verify_egress_response(data)
+            with provider_limit(PROBE_TIMEOUT):
+                with urllib.request.urlopen(PROVIDER_CHECK, timeout=PROBE_TIMEOUT) as response:
+                    data = json.load(response)
+            verify_egress_response(data)
         except urllib.error.HTTPError as exc:
             exc.close()
             if attempt or not transient_http(exc.code):
@@ -443,10 +477,17 @@ def main():
     return 0
 
 
-if __name__ == "__main__":
+def entry():
     try:
-        sys.exit(main())
+        return main()
     except CHECK_ERRORS as exc:
-        set_health("BLOCKED", type(exc).__name__)
+        # --probe and --status run beside the live runtime and must not
+        # overwrite its health record.
+        if len(sys.argv) < 2 or sys.argv[1] not in ("--probe", "--status"):
+            set_health("BLOCKED", type(exc).__name__)
         print(f"router stopped safely: {type(exc).__name__}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(entry())

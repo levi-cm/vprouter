@@ -467,6 +467,18 @@ class MonitorPass(unittest.TestCase):
     def watchdogs(self):
         return [at for at, note in self.notes if note == "WATCHDOG=1"]
 
+    def test_router_supplied_reason_is_one_short_printable_journal_line(self):
+        forged = "x\nvprouter other: READY (forged)\x1b[31m" + "y" * 300
+        self.drive({"health": json.dumps({"state": "BLOCKED", "heartbeat": int(time.time()), "reason": forged})})
+        line = next(line for line in self.logs.getvalue().splitlines() if "BLOCKED" in line)
+        self.assertNotIn("\x1b", self.logs.getvalue())
+        self.assertNotIn("other: READY (forged)\n", self.logs.getvalue())
+        self.assertIn("x?vprouter other", line)
+        self.assertLess(len(line), 200)
+        for missing in ({"state": "BLOCKED", "heartbeat": int(time.time())},
+                        {"state": "BLOCKED", "heartbeat": int(time.time()), "reason": ["list"]}):
+            self.assertEqual(orchestrate.journal_safe(missing.get("reason")), "unspecified")
+
     def test_monitor_commands_have_short_timeouts(self):
         self.drive({})
         self.assertEqual(sorted(set(self.timeouts)), [

@@ -2,7 +2,13 @@ import contextlib
 import http.client
 import io
 import json
+import os
+import signal
+import socket
+import threading
+import time
 import unittest
+import urllib.request
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -204,9 +210,129 @@ class ProviderProbe(unittest.TestCase):
         with self.assertRaisesRegex(runtime.RuntimeErrorClosed, "handshake"):
             runtime.provider_probe()
 
+    def test_each_strict_attempt_has_its_own_wall_clock_limit(self):
+        limits = []
+
+        @contextlib.contextmanager
+        def record(seconds):
+            limits.append(seconds)
+            yield
+
+        self.responses = [URLError("secret"), b'{"mullvad_exit_ip": true}']
+        with patch.object(runtime, "provider_limit", record):
+            runtime.provider_probe()
+        self.assertEqual(limits, [runtime.PROBE_TIMEOUT] * 2)
+        self.assertEqual(self.timeouts, [runtime.PROBE_TIMEOUT] * 2)
+
     def test_http_failure_reason_includes_status_without_url(self):
         error = HTTPError("https://secret.invalid/", 429, "secret", {}, None)
         self.assertEqual(runtime.failure_reason(error), "HTTPError (HTTP 429)")
+
+
+
+class ProviderWallClock(unittest.TestCase):
+    """The real request path against a local server that never finishes.
+
+    urllib's own timeout restarts on every socket operation, so it is set far
+    above the wall-clock limit here: only the limit can end these requests."""
+
+    LIMIT = 0.5
+    SOCKET_TIMEOUT = 5
+
+    def setUp(self):
+        real = urllib.request.urlopen
+        for replacement in (
+            patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}),
+            patch.object(runtime, "PROVIDER_TIMEOUT", self.LIMIT),
+            patch.object(runtime.urllib.request, "urlopen",
+                         side_effect=lambda url, timeout: real(url, timeout=self.SOCKET_TIMEOUT)),
+        ):
+            replacement.__enter__()
+            self.addCleanup(replacement.__exit__, None, None, None)
+        self.handler_before = signal.getsignal(signal.SIGALRM)
+
+    def serve(self, handler):
+        server = socket.create_server(("127.0.0.1", 0))
+        server.settimeout(5)
+        self.addCleanup(server.close)
+        done = threading.Event()
+
+        def accept():
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                handler(conn, done)
+
+        thread = threading.Thread(target=accept, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(done.set)  # runs first: release the handler, then join
+        return server.getsockname()[1]
+
+    def request(self, url):
+        start = time.monotonic()
+        with patch.object(runtime, "PROVIDER_CHECK", url):
+            with self.assertRaises(runtime.CHECK_ERRORS) as caught:
+                runtime.provider_request()
+        elapsed = time.monotonic() - start
+        self.assertTrue(runtime.transient_provider_error(caught.exception))
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertIs(signal.getsignal(signal.SIGALRM), self.handler_before)
+        return elapsed, caught.exception
+
+    def test_a_trickling_response_body_is_cut_off_at_the_limit(self):
+        def trickle(conn, done):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"Content-Length: 1000\r\n\r\n{")
+            while not done.wait(0.05):
+                conn.sendall(b" ")
+
+        elapsed, error = self.request(f"http://127.0.0.1:{self.serve(trickle)}/json")
+        self.assertIsInstance(error, runtime.ProviderTimeout)
+        self.assertLess(elapsed, self.LIMIT + 1)
+
+    def test_a_tls_handshake_that_never_completes_is_cut_off_at_the_limit(self):
+        elapsed, error = self.request(f"https://127.0.0.1:{self.serve(lambda conn, done: done.wait(5))}/json")
+        self.assertIsInstance(error, URLError)
+        self.assertIsInstance(error.reason, runtime.ProviderTimeout)
+        self.assertLess(elapsed, self.LIMIT + 1)
+
+    def test_the_limit_is_cleared_after_a_fast_answer(self):
+        def answer(conn, _done):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 25\r\n\r\n{\"mullvad_exit_ip\": true}")
+
+        url = f"http://127.0.0.1:{self.serve(answer)}/json"
+        with patch.object(runtime, "PROVIDER_CHECK", url), patch.object(runtime, "verify_handshake"):
+            self.assertEqual(runtime.provider_request(), {"mullvad_exit_ip": True})
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertIs(signal.getsignal(signal.SIGALRM), self.handler_before)
+        time.sleep(self.LIMIT + 0.2)  # a stray alarm would end the test run here
+
+
+class ProbeEntry(unittest.TestCase):
+    """--probe runs beside the live runtime (docker exec) and must leave the
+    runtime's own health record alone when it fails."""
+
+    def test_a_failed_probe_does_not_overwrite_live_health(self):
+        with patch.object(runtime.sys, "argv", ["router_runtime.py", "--probe"]), \
+                patch.object(runtime, "collector_probe", side_effect=URLError("secret")), \
+                patch.object(runtime, "set_health") as set_health, \
+                contextlib.redirect_stderr(io.StringIO()) as logs:
+            self.assertEqual(runtime.entry(), 1)
+        set_health.assert_not_called()
+        self.assertEqual(logs.getvalue(), "router stopped safely: URLError\n")
+
+    def test_a_failed_runtime_still_records_blocked(self):
+        with patch.object(runtime.sys, "argv", ["router_runtime.py"]), \
+                patch.object(runtime, "main", side_effect=runtime.RuntimeErrorClosed("secret")), \
+                patch.object(runtime, "set_health") as set_health, \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(runtime.entry(), 1)
+        set_health.assert_called_once_with("BLOCKED", "RuntimeErrorClosed")
 
 
 if __name__ == "__main__":

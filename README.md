@@ -152,14 +152,45 @@ host monitor that misses its 90-second watchdog. Monitor the systemd unit,
 both containers, WireGuard handshake, approval state, and a real test client's
 provider egress. Keep a verified hardened image for rollback.
 
-A transient provider-check HTTP error (408, 429, or 5xx), connection error, or
-timeout gets one retry after one second. The runtime revalidates interfaces,
-routes, and the WireGuard handshake before retrying. Each HTTPS attempt has a
-12-second timeout. A second failure withdraws Tailscale as before; negative or
-malformed provider confirmation, permanent HTTP errors, or unsafe tunnel state
-fail immediately. Retry and withdrawal logs include HTTP status codes without
-logging response bodies or URLs. The WireGuard-only firewall remains active
-throughout the retry.
+Until Tailscale is serving (at startup and after every withdrawal), the
+provider is checked every 5 seconds and three consecutive confirmations are
+required. A transient provider-check failure (HTTP 408, 429, or 5xx, a
+connection error, a broken HTTP exchange, or a timeout) gets one retry after
+one second, after interfaces, routes, and the WireGuard handshake are
+revalidated. Each HTTPS attempt has a 12-second timeout, and a second failure
+blocks.
+
+While serving, interfaces, routes, and the handshake are checked every 5
+seconds, and any drift withdraws Tailscale at once. The provider gets one
+10-second request every 30 seconds. After a transient failure the tunnel is
+rechecked and the request is repeated about 10 seconds later. This is
+tolerated only until the last confirmed request is 60 seconds old. An
+unreadable Tailscale status (timeout or malformed output) is tolerated until
+the last good read is 25 seconds old, and a status that reads not-ready
+withdraws at once. The following withdraw immediately, as before:
+- a negative or malformed provider answer
+- a permanent HTTP error
+- a certificate failure
+- unsafe tunnel state
+
+Worst case from the last positive result to a completed withdrawal:
+- provider: 75 seconds
+- Tailscale: 40 seconds
+
+Each figure also includes a few local `ip` and `wg` commands. A call that
+hangs past its own timeout (a stalled DNS lookup, for example) stops the
+heartbeat, and the host quarantines after 45 seconds. Logs include HTTP status
+codes and error type names, never response bodies, URLs, or command output.
+The WireGuard-only firewall stays active throughout. The grace only makes
+observation more patient and never accepts an observed bad state.
+
+On the host, a monitor pass whose Docker, nsenter, or nft read times out has
+observed nothing. It is retried without the watchdog ping until 45 seconds
+after the end of the last fully verified pass. A command that completes with
+an error, and any observed drift, fails immediately. Monitor `docker inspect`
+calls and the quarantine read time out after 10 seconds, and the health read
+after 5. The monitor therefore pings or exits within about 77 seconds, inside
+the 90-second watchdog.
 
 `python3 /opt/vprouter/current/host/orchestrate.py status --name <site>` exits
 nonzero unless both containers, the dedicated bridge, host guard, router

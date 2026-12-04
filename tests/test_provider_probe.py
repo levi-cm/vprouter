@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import json
 import unittest
@@ -8,10 +9,18 @@ from urllib.error import HTTPError, URLError
 import router_runtime as runtime
 
 
+class Truncated(io.BytesIO):
+    """A response whose body breaks off mid-read."""
+
+    def read(self, *_):
+        raise http.client.IncompleteRead(b"secret")
+
+
 class ProviderProbe(unittest.TestCase):
     def setUp(self):
         self.responses = [b'{"mullvad_exit_ip": true}']
         self.requests = 0
+        self.timeouts = []
         self.interfaces = ["lo", "wg0", "tailscale0"]
         self.route = [{"dev": "wg0"}]
         self.handshake = 1999999990
@@ -43,10 +52,11 @@ class ProviderProbe(unittest.TestCase):
         self.assertEqual(url, "https://am.i.mullvad.net/json")
         self.assertLessEqual(timeout, 12)
         self.requests += 1
+        self.timeouts.append(timeout)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        return io.BytesIO(response)
+        return response if isinstance(response, io.BytesIO) else io.BytesIO(response)
 
     def test_transient_http_error_recovers_with_provider_confirmation(self):
         for code in (408, 429, 500, 502, 503, 504):
@@ -75,6 +85,50 @@ class ProviderProbe(unittest.TestCase):
                 self.responses = [error, b'{"mullvad_exit_ip": true}']
                 runtime.provider_probe()
                 self.assertEqual(self.responses, [])
+
+    def test_http_client_errors_are_retried_once_like_transport_errors(self):
+        for error in (http.client.IncompleteRead(b"secret"), http.client.BadStatusLine("secret"),
+                      http.client.RemoteDisconnected("secret"), Truncated()):
+            with self.subTest(error=type(error).__name__):
+                self.logs.seek(0)
+                self.logs.truncate()
+                self.responses = [error, b'{"mullvad_exit_ip": true}']
+                runtime.provider_probe()
+                self.assertEqual(self.responses, [])
+                logs = self.logs.getvalue()
+                self.assertIn("transient failure: ", logs)
+                self.assertNotIn("secret", logs)
+        self.assertIn("transient failure: IncompleteRead; retrying once", logs)
+
+    def test_repeated_http_client_error_fails_closed_after_two_requests(self):
+        self.responses = [http.client.IncompleteRead(b"secret"), Truncated(), b'{"mullvad_exit_ip": true}']
+        with self.assertRaises(http.client.IncompleteRead) as caught:
+            runtime.provider_probe()
+        self.assertEqual(self.requests, 2)
+        self.assertEqual(runtime.failure_reason(caught.exception), "IncompleteRead")
+
+    def test_serving_request_is_a_single_10s_attempt(self):
+        for error in (URLError("secret"), TimeoutError("secret"), http.client.IncompleteRead(b"secret"),
+                      Truncated(), HTTPError("https://secret.invalid/", 503, "secret", {}, None)):
+            with self.subTest(error=type(error).__name__):
+                self.requests, self.timeouts = 0, []
+                self.responses = [error, b'{"mullvad_exit_ip": true}']
+                with self.assertRaises(type(error) if not isinstance(error, Truncated)
+                                       else http.client.IncompleteRead):
+                    runtime.provider_request()
+                self.assertEqual((self.requests, self.timeouts), (1, [10]))
+        self.responses = [b'{"mullvad_exit_ip": true}']
+        self.assertEqual(runtime.provider_request(), {"mullvad_exit_ip": True})
+        self.assertEqual(self.logs.getvalue(), "")
+
+    def test_serving_request_still_requires_confirmation_and_fresh_handshake(self):
+        self.responses = [b'{"mullvad_exit_ip": false}']
+        with self.assertRaises(runtime.RuntimeErrorClosed):
+            runtime.provider_request()
+        self.handshake = 1999999800
+        self.responses = [b'{"mullvad_exit_ip": true}']
+        with self.assertRaisesRegex(runtime.RuntimeErrorClosed, "handshake"):
+            runtime.provider_request()
 
     def test_repeated_failure_still_fails_closed_after_two_requests(self):
         self.responses = [HTTPError("https://secret.invalid/", 503, "secret", {}, None),

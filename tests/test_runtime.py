@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import json
 import ssl
@@ -21,6 +22,18 @@ def http_error(code):
 
 def cert_error():
     return URLError(ssl.SSLCertVerificationError(1, "secret certificate detail"))
+
+
+def first_after(at, outcome):
+    """A scripted fault that returns outcome once, for the first call at or after at."""
+    fired = []
+
+    def fault(now):
+        if now >= at and not fired:
+            fired.append(now)
+            return outcome
+        return None
+    return fault
 
 
 def raising(exc_factory, when):
@@ -118,7 +131,9 @@ class RuntimePreflight(unittest.TestCase):
 class ServingPolicy(unittest.TestCase):
     def test_only_lost_contact_with_the_provider_check_is_transient(self):
         for exc in (*(http_error(code) for code in (408, 429, 500, 502, 503, 599)),
-                    URLError("secret"), URLError(TimeoutError()), TimeoutError(), ConnectionResetError()):
+                    URLError("secret"), URLError(TimeoutError()), TimeoutError(), ConnectionResetError(),
+                    http.client.IncompleteRead(b"secret"), http.client.BadStatusLine("secret"),
+                    http.client.RemoteDisconnected("secret")):
             with self.subTest(exc=repr(exc)):
                 self.assertTrue(runtime.transient_provider_error(exc))
         for exc in (*(http_error(code) for code in (400, 401, 403, 404, 418)), cert_error(),
@@ -127,6 +142,10 @@ class ServingPolicy(unittest.TestCase):
                     subprocess.TimeoutExpired(["ip"], 10), subprocess.CalledProcessError(1, ["wg"])):
             with self.subTest(exc=repr(exc)):
                 self.assertFalse(runtime.transient_provider_error(exc))
+
+    def test_http_client_errors_are_reported_by_type_only(self):
+        self.assertEqual(failure_reason(http.client.IncompleteRead(b"secret")), "IncompleteRead")
+        self.assertIsInstance(http.client.IncompleteRead(b""), runtime.CHECK_ERRORS)
 
     def test_probe_cadence_is_30s_after_success_and_10s_after_transient_failure(self):
         window = runtime.ServingWindow()
@@ -147,25 +166,45 @@ class ServingPolicy(unittest.TestCase):
         self.assertEqual(window.provider_failed(True, 159), 1)
         self.assertIsNone(window.provider_failed(True, 160))
         self.assertIsNone(window.provider_failed(False, 101))
-        self.assertEqual(window.ready_failed(114), 1)
-        self.assertIsNone(window.ready_failed(115))
+        self.assertEqual(window.ready_failed(124), 1)
+        self.assertIsNone(window.ready_failed(125))
+
+    def test_either_confirmation_expires_after_its_grace(self):
+        window = runtime.ServingWindow()
+        self.assertEqual(window.expired(0), "provider confirmation expired")
+        window.provider_confirmed(100)
+        self.assertEqual(window.expired(100), "Tailscale confirmation expired")
+        window.ready_confirmed(130)
+        self.assertIsNone(window.expired(154.9))
+        self.assertEqual(window.expired(155), "Tailscale confirmation expired")
+        window.ready_confirmed(155)
+        self.assertIsNone(window.expired(159.9))
+        self.assertEqual(window.expired(160), "provider confirmation expired")
 
 
 class ServingCheck(unittest.TestCase):
-    """serving_check() on a fake clock with scripted local and provider results."""
+    """serving_check() and serving_tick() on a fake clock with scripted results."""
 
     def setUp(self):
         self.clock = 1000.0
         self.window = runtime.ServingWindow()
         self.window.provider_confirmed(self.clock)
+        self.window.ready_confirmed(self.clock)
         self.outcomes = []
         self.local_faults = []
-        self.probes = self.local_checks = 0
+        self.local_time = 0
+        self.read_time = 0
+        self.probes = self.local_checks = self.reads = 0
+        self.beats = []
         self.logs = io.StringIO()
         for replacement in (
             patch.object(runtime.time, "monotonic", side_effect=lambda: self.clock),
-            patch.object(runtime, "provider_probe", side_effect=self.probe),
+            patch.object(runtime, "provider_request", side_effect=self.probe),
+            patch.object(runtime, "provider_probe", side_effect=AssertionError("serving makes one attempt")),
             patch.object(runtime, "verify_local_integrity", side_effect=self.local),
+            patch.object(runtime, "tailscale_ready", side_effect=self.read),
+            patch.object(runtime, "set_health"),
+            patch.object(runtime, "beat", side_effect=lambda: self.beats.append(self.clock)),
             contextlib.redirect_stderr(self.logs),
         ):
             replacement.__enter__()
@@ -180,9 +219,15 @@ class ServingCheck(unittest.TestCase):
 
     def local(self):
         self.local_checks += 1
+        self.clock += self.local_time
         fault = self.local_faults.pop(0) if self.local_faults else None
         if fault is not None:
             raise fault
+
+    def read(self):
+        self.reads += 1
+        self.clock += self.read_time
+        return True
 
     def tick(self, at, *outcomes):
         self.clock = at
@@ -204,13 +249,13 @@ class ServingCheck(unittest.TestCase):
         self.assertIsNone(self.tick(1035))
         self.assertEqual(self.probes, 1)
         self.assertIsNone(self.tick(1040, URLError("secret")))
-        self.assertIsNone(self.tick(1050, TimeoutError("secret")))
+        self.assertIsNone(self.tick(1050, http.client.IncompleteRead(b"secret")))
         self.assertEqual(self.tick(1060, http_error(503)), "HTTPError (HTTP 503)")
         self.assertEqual(self.probes, 4)
         logs = self.logs.getvalue()
         self.assertIn("HTTPError (HTTP 503); 30s grace left", logs)
         self.assertIn("URLError; 20s grace left", logs)
-        self.assertIn("TimeoutError; 10s grace left", logs)
+        self.assertIn("IncompleteRead; 10s grace left", logs)
         self.assertNotIn("secret", logs)
 
     def test_a_confirmation_renews_the_grace(self):
@@ -221,8 +266,8 @@ class ServingCheck(unittest.TestCase):
         self.assertEqual(self.tick(1100, http_error(429)), "HTTPError (HTTP 429)")
 
     def test_grace_is_measured_after_a_slow_failure(self):
-        # Two 12 s timeouts plus the retry pause end outside the window.
-        self.assertEqual(self.tick(1036, (25, URLError("secret"))), "URLError")
+        # The request starts inside the grace but its timeout ends outside it.
+        self.assertEqual(self.tick(1051, (10, URLError("secret"))), "URLError")
 
     def test_wrong_or_refused_answers_block_immediately_within_grace(self):
         for outcome, reason in (
@@ -252,22 +297,38 @@ class ServingCheck(unittest.TestCase):
         self.assertEqual(self.tick(1030, http_error(503)), "default route is not exclusively WireGuard")
         self.assertEqual(self.local_checks, 2)
 
+    def test_expired_confirmation_blocks_before_any_check(self):
+        self.clock = 1060
+        self.assertEqual(runtime.serving_tick(self.window), "provider confirmation expired")
+        self.assertEqual((self.local_checks, self.probes, self.reads), (0, 0, 0))
+
+    def test_deadlines_are_rechecked_between_and_after_steps_with_a_beat_after_each(self):
+        self.window.next_probe = 2000  # no provider request in these ticks
+        self.window.ready_confirmed(1050)
+        self.local_time = 1
+        self.clock = 1059.5
+        # The provider deadline passes during the local check: no Tailscale read.
+        self.assertEqual(runtime.serving_tick(self.window), "provider confirmation expired")
+        self.assertEqual((self.reads, self.beats), (0, [1060.5, 1060.5]))
+        # It passes during a slow but good Tailscale read: blocked after the read.
+        self.window.provider_confirmed(1000)
+        self.window.next_probe, self.local_time, self.read_time = 2000, 0, 9.9
+        self.clock, self.beats = 1055, []
+        self.assertEqual(runtime.serving_tick(self.window), "provider confirmation expired")
+        self.assertEqual((self.reads, self.beats), (1, [1055, 1064.9]))
+        # A normal tick beats after each step.
+        self.window.provider_confirmed(1060)
+        self.clock, self.beats = 1065, []
+        self.assertIsNone(runtime.serving_tick(self.window))
+        self.assertEqual(self.beats, [1065, 1074.9])
+
 
 class MainLoop(unittest.TestCase):
     """main() on a fake clock; only processes, checks and time are scripted."""
 
     def setUp(self):
-        self.clock = 1000.0
-        self.stop_at = 1200
-        self.health = []
-        self.commands = []
-        self.up_started = []
-        self.up_exits = True
-        self.probe = lambda now: None
-        self.local = lambda now: None
-        self.ready = lambda now: True
-        self.probe_times = []
         self.logs = io.StringIO()
+        self.reset()
         self.addCleanup(setattr, runtime, "RUNNING", True)
         for replacement in (
             patch.object(runtime.sys, "argv", ["router_runtime.py"]),
@@ -279,9 +340,10 @@ class MainLoop(unittest.TestCase):
             patch.object(runtime, "interface_names", return_value={"lo", "wg0"}),
             patch.object(runtime, "verify_default_route"),
             patch.object(runtime, "wait_for_tailscaled"),
-            patch.object(runtime, "run", side_effect=lambda *args, **_: self.commands.append((self.clock, args)) or ""),
+            patch.object(runtime, "run", side_effect=self.fake_run),
             patch.object(runtime.subprocess, "Popen", side_effect=self.popen),
             patch.object(runtime, "provider_probe", side_effect=self.fake_probe),
+            patch.object(runtime, "provider_request", side_effect=self.fake_probe),
             patch.object(runtime, "verify_local_integrity", side_effect=lambda: self.local(self.clock)),
             patch.object(runtime, "tailscale_ready", side_effect=lambda: self.ready(self.clock)),
             patch.object(runtime.time, "monotonic", side_effect=lambda: self.clock),
@@ -290,6 +352,27 @@ class MainLoop(unittest.TestCase):
         ):
             replacement.__enter__()
             self.addCleanup(replacement.__exit__, None, None, None)
+
+    def reset(self):
+        self.clock = 1000.0
+        self.stop_at = 1200
+        self.health = []
+        self.commands = []
+        self.up_started = []
+        self.up_exits = True
+        self.probe = lambda now: None
+        self.local = lambda now: None
+        self.ready = lambda now: True
+        self.down_fault = lambda now: None
+        self.probe_times = []
+        self.logs.seek(0)
+        self.logs.truncate()
+
+    def fake_run(self, *args, **_):
+        self.commands.append((self.clock, args))
+        if args == ("tailscale", "down") and self.down_fault(self.clock):
+            raise self.down_fault(self.clock)
+        return ""
 
     def popen(self, args, **_):
         proc = MagicMock()
@@ -320,6 +403,9 @@ class MainLoop(unittest.TestCase):
     def blocked(self):
         return [(at, reason) for at, state, reason in self.health if state == "BLOCKED" and reason != "stopping"]
 
+    def ready_times(self):
+        return [at for at, state, _ in self.health if state == "READY"]
+
     def test_not_serving_keeps_strict_5s_checks_and_three_successes(self):
         self.stop_at = 1035
         self.probe = raising(lambda: http_error(503), lambda now: now == 1010)
@@ -327,7 +413,7 @@ class MainLoop(unittest.TestCase):
         self.assertEqual(self.probe_times, [1000, 1005, 1010, 1015, 1020, 1025])
         self.assertEqual(self.blocked()[1:], [(1010, "HTTPError (HTTP 503)")])
         self.assertEqual(self.up_started, [1025])
-        self.assertEqual([at for at, state, _ in self.health if state == "READY"], [1025, 1030])
+        self.assertEqual(self.ready_times(), [1025, 1030])
 
     def test_strict_checks_continue_while_tailscale_up_is_running(self):
         self.up_exits = False
@@ -338,17 +424,26 @@ class MainLoop(unittest.TestCase):
         self.assertEqual(self.probe_times, [1000, 1005, 1010, 1015, 1020, 1025])
         self.assertEqual(self.blocked()[-1], (1025, "URLError"))
 
-    def test_serving_tolerates_transient_provider_failure_then_withdraws_at_grace(self):
-        # Serving from 1010; last confirmation 1010; probes at 1040, 1050, 1060, 1070.
+    def test_serving_tolerates_transient_provider_failures_until_the_confirmation_expires(self):
+        # Serving and confirmed at 1010; failing requests at 1040, 1050, 1060; at
+        # 1070 the confirmation is 60 s old and blocks before any request.
         self.probe = raising(lambda: http_error(503), lambda now: now >= 1040)
         self.stop_at = 1080
         self.run_main()
-        self.assertEqual(self.probe_times, [1000, 1005, 1010, 1040, 1050, 1060, 1070, 1075])
-        self.assertEqual(self.blocked()[1:2], [(1070, "HTTPError (HTTP 503)")])
+        self.assertEqual(self.probe_times, [1000, 1005, 1010, 1040, 1050, 1060, 1075])
+        self.assertEqual(self.blocked()[1:2], [(1070, "provider confirmation expired")])
         self.assertEqual(self.downs()[:2], [1000, 1070])
-        ready = [at for at, state, _ in self.health if state == "READY"]
-        self.assertEqual(ready, list(range(1010, 1070, 5)))
+        self.assertEqual(self.ready_times(), list(range(1010, 1070, 5)))
         self.assertEqual(self.logs.getvalue().count("grace left"), 3)
+        self.assertNotIn("secret", self.logs.getvalue())
+
+    def test_http_client_errors_block_when_strict_and_get_grace_while_serving(self):
+        self.probe = raising(lambda: http.client.IncompleteRead(b"secret"), lambda now: now in (1005, 1050))
+        self.stop_at = 1060
+        self.run_main()
+        self.assertEqual(self.blocked()[1:], [(1005, "IncompleteRead")])
+        self.assertEqual(self.up_started, [1020])
+        self.assertIn("IncompleteRead; 30s grace left", self.logs.getvalue())
         self.assertNotIn("secret", self.logs.getvalue())
 
     def test_serving_local_failure_withdraws_immediately(self):
@@ -358,26 +453,27 @@ class MainLoop(unittest.TestCase):
         self.assertEqual(self.blocked()[1:], [(1020, "WireGuard handshake is stale")])
         self.assertEqual(self.downs()[:2], [1000, 1020])
 
-    def test_tailscale_status_errors_are_tolerated_for_less_than_15s(self):
+    def test_a_stalled_tailscale_read_is_tolerated_once(self):
         def ready(now):
             if now >= 1015:
-                self.clock += 10 if now == 1015 else 0  # one full status timeout
+                self.clock += 10  # each read runs into its full timeout
                 raise subprocess.TimeoutExpired(["tailscale"], 10, output="secret")
             return True
         self.ready = ready
-        self.stop_at = 1040
+        self.stop_at = 1045
         self.run_main()
-        # Read at 1015 started 5 s after the good one; the next starts at 1030.
-        self.assertEqual(self.blocked()[1:], [(1030, "Tailscale health check failed")])
+        # The good read ended at 1010. The read failing at 1025 is 15 s later and
+        # tolerated; the one failing at 1040 is 30 s later and withdraws.
+        self.assertEqual(self.blocked()[1:], [(1040, "Tailscale health check failed")])
         self.assertIn("TimeoutExpired; 10s grace left", self.logs.getvalue())
         self.assertNotIn("secret", self.logs.getvalue())
 
-    def test_quick_tailscale_status_errors_withdraw_15s_after_the_last_good_read(self):
+    def test_quick_tailscale_errors_withdraw_once_the_last_good_read_is_25s_old(self):
         self.ready = raising(lambda: ValueError("secret"), lambda now: now >= 1015)
-        self.stop_at = 1035
+        self.stop_at = 1040
         self.run_main()
-        self.assertEqual(self.blocked()[1:], [(1025, "Tailscale health check failed")])
-        self.assertEqual(self.logs.getvalue().count("grace left"), 2)
+        self.assertEqual(self.blocked()[1:], [(1035, "Tailscale confirmation expired")])
+        self.assertEqual(self.logs.getvalue().count("grace left"), 4)
 
     def test_tailscale_status_errors_get_no_grace_while_tailscale_up_is_running(self):
         self.up_exits = False
@@ -392,6 +488,202 @@ class MainLoop(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.blocked()[1:], [(1015, "Tailscale is not ready")])
         self.assertIn((1015, ("tailscale", "down")), self.commands)
+
+    def test_a_failed_withdrawal_after_not_ready_stops_the_runtime(self):
+        for up_running in (False, True):  # the serving and the strict read
+            with self.subTest(up_running=up_running):
+                self.reset()
+                self.up_exits = not up_running
+                self.ready = lambda now: now < 1015
+                self.down_fault = lambda now: subprocess.TimeoutExpired(["tailscale"], 5) if now >= 1015 else None
+                runtime.RUNNING = True
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runtime.main()
+                self.assertEqual(self.ready_times(), [1010])
+                self.assertEqual(self.health[-2:], [(1015, "BLOCKED", "Tailscale is not ready"),
+                                                    (1015, "BLOCKED", "stopping")])
+                self.assertNotIn("grace left", self.logs.getvalue())
+
+    def test_every_withdrawal_needs_three_fresh_strict_confirmations(self):
+        for cause, withdrawn in (
+                ("tolerated 503, then Tailscale not ready", 1045),
+                ("local integrity failure", 1045),
+                ("Tailscale confirmation expired", 1065),
+                ("provider confirmation expired", 1070)):
+            with self.subTest(cause=cause):
+                self.reset()
+                self.stop_at = withdrawn + 20
+                if cause.startswith("tolerated"):
+                    self.probe = raising(lambda: http_error(503), lambda now: now == 1040)
+                    self.ready = lambda now: now != 1045
+                elif cause.startswith("local"):
+                    self.local = raising(lambda: RuntimeErrorClosed("WireGuard handshake is stale"),
+                                         lambda now: now == 1045)
+                elif cause.startswith("Tailscale"):
+                    self.ready = raising(lambda: ValueError("secret"), lambda now: 1045 <= now < 1070)
+                else:
+                    self.probe = raising(lambda: http_error(503), lambda now: 1040 <= now < 1070)
+                self.run_main()
+                self.assertEqual(self.blocked()[1][0], withdrawn)
+                # One strict success after the withdrawal must not start `tailscale up`.
+                self.assertEqual(self.up_started, [1010, withdrawn + 15])
+
+
+STATUS = json.dumps({"BackendState": "Running", "Self": {"Online": True, "ExitNodeOption": True}})
+PREFS = json.dumps({"AdvertiseRoutes": ["0.0.0.0/0", "::/0"], "NetfilterMode": 0})
+WALL = 2_000_000_000
+
+
+class ServingBounds(unittest.TestCase):
+    """main() with the real checks. Only commands, HTTPS and time are faked, and
+    every fake call advances the monotonic clock by a realistic duration."""
+
+    CMD = 0.25  # one ip, wg or tailscale command on a loaded host
+    LOCAL = 8 * CMD  # the local checks around one serving-phase request
+
+    def setUp(self):
+        self.addCleanup(setattr, runtime, "RUNNING", True)
+        self.logs = io.StringIO()
+        for replacement in (
+            patch.object(runtime.sys, "argv", ["router_runtime.py"]),
+            patch.object(runtime.signal, "signal"),
+            patch.object(runtime, "Path"),
+            patch.object(runtime, "beat", side_effect=lambda: self.heartbeats.append(self.clock)),
+            patch.object(runtime, "set_health", side_effect=self.set_health),
+            patch.object(runtime, "verify_boot_interfaces"),
+            patch.object(runtime, "wait_for_tailscaled"),
+            patch.object(runtime, "run", side_effect=self.fake_run),
+            patch.object(runtime.urllib.request, "urlopen", side_effect=self.urlopen),
+            patch.object(runtime.subprocess, "Popen", side_effect=self.popen),
+            patch.object(runtime.time, "monotonic", side_effect=lambda: self.clock),
+            patch.object(runtime.time, "time", side_effect=lambda: WALL + self.clock),
+            patch.object(runtime.time, "sleep", side_effect=self.sleep),
+            contextlib.redirect_stderr(self.logs),
+        ):
+            replacement.__enter__()
+            self.addCleanup(replacement.__exit__, None, None, None)
+
+    def simulate(self, provider=lambda now: None, status=lambda now: None, ts_time=CMD):
+        """provider(now) -> None, "stall" or (seconds, exception); status(now) ->
+        None, "stall" or "garbage". Stalls run into the caller's full timeout."""
+        self.clock, self.provider, self.status, self.ts_time = 1000.0, provider, status, ts_time
+        self.heartbeats, self.health, self.requests, self.reads, self.downs = [], [], [], [], []
+        self.withdrawn, self.stop_at = None, 1400
+        self.logs.seek(0)
+        self.logs.truncate()
+        runtime.RUNNING = True
+        self.assertEqual(runtime.main(), 0)
+        self.assertNotIn("secret", self.logs.getvalue())
+
+    def set_health(self, state, reason):
+        self.heartbeats.append(self.clock)
+        self.health.append((self.clock, state, reason))
+        if (state == "BLOCKED" and self.withdrawn is None and reason != "stopping"
+                and any(item[1] == "READY" for item in self.health)):
+            self.withdrawn = self.clock
+            self.stop_at = self.clock + 35  # include strict double-timeout probes
+
+    def fake_run(self, *args, timeout=10):
+        output, fault = "", None
+        if args[:2] == ("tailscale", "down"):
+            self.downs.append(self.clock)
+            duration = 4.9  # slow, within its 5 s timeout
+        elif args[:2] == ("tailscale", "status"):
+            fault = self.status(self.clock)
+            duration = timeout if fault == "stall" else self.ts_time
+            output = "garbage" if fault == "garbage" else STATUS
+        elif args[:2] == ("tailscale", "debug"):
+            duration, output = self.ts_time, PREFS
+        else:
+            duration = self.CMD
+            output = {("ip", "-j", "link", "show"): json.dumps([{"ifname": "lo"}, {"ifname": "wg0"}]),
+                      ("ip", "-j", "-4", "route", "show", "default"): json.dumps([{"dev": "wg0"}]),
+                      ("ip", "-j", "-6", "route", "show", "default"): "[]",
+                      ("wg", "show", "wg0", "latest-handshakes"): f"peer\t{WALL + int(self.clock) - 5}\n",
+                      ("nft", "-f", runtime.POLICY): ""}[args]
+        if duration >= timeout:
+            self.clock += timeout
+            raise subprocess.TimeoutExpired(list(args), timeout, output="secret")
+        self.clock += duration
+        if args[:2] == ("tailscale", "debug"):
+            self.reads.append(self.clock)  # a complete good read ends here
+        return output
+
+    def urlopen(self, url, timeout):
+        start, fault = self.clock, self.provider(self.clock)
+        self.requests.append((start, fault is None))
+        if fault == "stall":
+            self.clock += timeout
+            raise TimeoutError("secret")
+        duration, error = fault or (0.5, None)
+        self.clock += duration
+        if error is not None:
+            raise error
+        return io.BytesIO(b'{"mullvad_exit_ip": true}')
+
+    def popen(self, args, **_):
+        proc = MagicMock()
+        proc.poll.return_value = 0 if args[0] == "tailscale" else None
+        proc.returncode = 0
+        return proc
+
+    def sleep(self, seconds):
+        self.clock += seconds
+        if self.clock >= self.stop_at:
+            runtime.RUNNING = False
+
+    def withdrawal_end(self):
+        return min(at for at in self.downs if at >= self.withdrawn) + 4.9
+
+    def max_gap(self, start, end):
+        beats = [at for at in self.heartbeats if start <= at <= end]
+        return max(b - a for a, b in zip(beats, beats[1:]))
+
+    def check_heartbeats(self):
+        # The host treats a heartbeat older than 45 s as a stalled runtime.
+        serving = next(at for at, state, _ in self.health if state == "READY")
+        self.assertLessEqual(self.max_gap(serving, self.withdrawn), runtime.PROVIDER_TIMEOUT + self.LOCAL)
+        self.assertLess(self.max_gap(1000, self.clock), 30)
+
+    def test_provider_outage_withdraws_within_the_documented_bound(self):
+        bound = runtime.PROVIDER_GRACE + runtime.PROVIDER_TIMEOUT + 5 + self.LOCAL
+        worst = 0
+        for ts_time in (self.CMD, 1.6, 3.2, 4.9):
+            for mode in ("stall", (0.5, http_error(503)), (9.9, http_error(503))):
+                for onset in (1100, 1113, 1127):
+                    with self.subTest(ts_time=ts_time, mode=str(mode), onset=onset):
+                        self.simulate(provider=lambda now: mode if now >= onset else None, ts_time=ts_time)
+                        confirmed = max(start for start, good in self.requests if good and start < self.withdrawn)
+                        taken = self.withdrawal_end() - confirmed
+                        self.assertLessEqual(taken, bound)
+                        worst = max(worst, taken)
+                        self.check_heartbeats()
+        self.assertGreater(worst, bound - 3)  # the sweep reaches the worst case
+
+    def test_tailscale_outage_withdraws_within_the_documented_bound(self):
+        bound = runtime.TAILSCALE_GRACE + runtime.TAILSCALE_TIMEOUT + 5 + self.LOCAL
+        worst = 0
+        for ts_time in (self.CMD, 2.6, 4.9):
+            for mode in ("stall", "garbage"):
+                for provider_stalls in (False, True):
+                    for onset in (1100, 1113, 1127):
+                        with self.subTest(ts_time=ts_time, mode=mode, provider_stalls=provider_stalls, onset=onset):
+                            self.simulate(status=lambda now: mode if now >= onset else None, ts_time=ts_time,
+                                          provider=lambda now: "stall" if provider_stalls and now >= onset else None)
+                            last_read = max(at for at in self.reads if at < self.withdrawn)
+                            taken = self.withdrawal_end() - last_read
+                            self.assertLessEqual(taken, bound)
+                            worst = max(worst, taken)
+                            self.check_heartbeats()
+        self.assertGreater(worst, bound - 3)
+
+    def test_a_single_stalled_request_and_status_read_are_tolerated(self):
+        self.simulate(provider=first_after(1100, "stall"), status=first_after(1180, "stall"))
+        self.assertIsNone(self.withdrawn)
+        logs = self.logs.getvalue()
+        self.assertIn("provider check failed while serving: TimeoutError", logs)
+        self.assertIn("Tailscale health check failed while serving: TimeoutExpired", logs)
+        self.assertLessEqual(self.max_gap(1000, self.clock), runtime.PROVIDER_TIMEOUT + self.LOCAL)
 
 
 if __name__ == "__main__":

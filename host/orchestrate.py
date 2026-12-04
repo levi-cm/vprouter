@@ -244,7 +244,7 @@ def release_quarantine():
 def quarantine_active():
     result = subprocess.run(
         ["/usr/sbin/nft", "list", "table", "inet", "vprouter_quarantine"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=10,
     )
     if result.returncode == 0:
         return True
@@ -284,7 +284,7 @@ def expected_router_policy(site: Site):
 
 
 def router_snapshot(project_name: str):
-    pid = inspect_pid(project_name)
+    pid = inspect_pid(project_name, timeout=10)
     return _normalized_nft(json.loads(in_netns(
         pid, "/usr/sbin/nft", "-j", "list", "table", "inet", "vprouter")))
 
@@ -297,9 +297,9 @@ def verify_router_policy(site: Site, expected: str):
         # Even an unexpected parser shape must close transport before the
         # caller reports failure or restarts the router. A stalled command read
         # nothing; the monitor's bounded grace (or teardown) decides on it.
-        if not unobservable(exc):
-            install_quarantine()
-        raise
+        if unobservable(exc):
+            raise
+        fail_closed(exc)
 
 
 def guard_snapshot():
@@ -320,8 +320,8 @@ def verify_bridge():
         raise SiteError("dedicated transport bridge changed")
 
 
-def inspect_pid(container_name: str) -> int:
-    pid = int(command("docker", "inspect", "--format", "{{.State.Pid}}", container_name))
+def inspect_pid(container_name: str, timeout=30) -> int:
+    pid = int(command("docker", "inspect", "--format", "{{.State.Pid}}", container_name, timeout=timeout))
     if pid < 2:
         raise SiteError("container has no running network namespace")
     return pid
@@ -504,8 +504,7 @@ def router_health(project_name: str) -> dict:
     verify_bridge()
     expected_guard = (Path("/run/vprouter") / project_name / "guard.snapshot.json").read_text()
     if guard_snapshot() != expected_guard:
-        install_quarantine()
-        raise SiteError("host firewall guard changed")
+        fail_closed(SiteError("host firewall guard changed"))
     config = Path("/etc/vprouter") / (project_name + ".json")
     site = load_site(config)
     assert_host_ownership(site, config)
@@ -520,7 +519,7 @@ def router_health(project_name: str) -> dict:
 
 def verify_router_tunnel(project_name: str):
     """Restart provisioning if the kernel tunnel structure has been lost."""
-    router_pid = inspect_pid(project_name)
+    router_pid = inspect_pid(project_name, timeout=10)
     links = json.loads(in_netns(router_pid, "ip", "-j", "-d", "link", "show", "dev", "wg0"))
     if (len(links) != 1 or links[0].get("ifname") != "wg0"
             or links[0].get("linkinfo", {}).get("info_kind") != "wireguard"
@@ -554,11 +553,20 @@ def runtime_health_state(data):
 
 
 def unobservable(exc):
-    """A command that timed out, or a failing Docker CLI, observed no state."""
-    cmd = getattr(exc, "cmd", None)
-    return isinstance(exc, subprocess.TimeoutExpired) or (
-        isinstance(exc, subprocess.CalledProcessError)
-        and isinstance(cmd, (list, tuple)) and len(cmd) > 0 and cmd[0] == "docker")
+    """Only a command that timed out observed nothing. Any command that ended,
+    Docker included ("No such object", cat's exit status), reported state."""
+    return isinstance(exc, subprocess.TimeoutExpired)
+
+
+def fail_closed(exc):
+    """Quarantine, then raise exc. A failed quarantine becomes a SiteError, so an
+    observed fault can never pass as a tolerated (unobservable) timeout."""
+    try:
+        install_quarantine()
+    except Exception as failure:
+        raise SiteError(f"quarantine failed ({failure_detail(failure)}) "
+                        f"after {failure_detail(exc)}") from failure
+    raise exc
 
 
 def failure_detail(exc):
@@ -574,13 +582,17 @@ def failure_detail(exc):
     return f"{type(exc).__name__} ({' '.join(words)})"
 
 
-# Docker CLI calls stall under host memory pressure. Such a pass observed
-# nothing, so it is retried without WATCHDOG=1 for at most MONITOR_GRACE seconds
-# after the last fully verified pass. Budget vs WatchdogSec=90: the last
-# tolerated failure is < 30 s after the last WATCHDOG=1; the next pass starts
-# 2 s later and one stalled command times out within 30 s (command() default),
-# so the monitor pings or raises by ~62 s plus its fast commands.
-MONITOR_GRACE = 30
+# Docker and nsenter calls stall under host memory pressure. A pass that timed
+# out observed nothing, so it is retried without WATCHDOG=1 while less than
+# MONITOR_GRACE seconds have passed since the last fully verified pass *ended*
+# (when it sent WATCHDOG=1). Budget vs WatchdogSec=90: a tolerated failure ends
+# < 45 s after that ping; the next pass starts 2 s later and its first stalled
+# command times out within 30 s (command() default; docker inspect and the
+# quarantine read 10 s, docker exec 5 s), so the monitor pings or raises by
+# 45 + 2 + 30 = 77 s plus the fast commands before the stall. A pathological
+# pass of many slow commands that never time out is caught by the systemd
+# watchdog instead, whose ExecStopPost cleanup quarantines.
+MONITOR_GRACE = 45
 
 
 def monitor_once(site: Site, expected_guard: str, expected_router: str):
@@ -588,20 +600,18 @@ def monitor_once(site: Site, expected_guard: str, expected_router: str):
     if quarantine_active():
         raise SiteError("host quarantine is active")
     if guard_snapshot() != expected_guard:
-        install_quarantine()
-        raise SiteError("host firewall guard changed")
+        fail_closed(SiteError("host firewall guard changed"))
     verify_bridge()
     verify_router_policy(site, expected_router)
     for name in (site.name, site.name + "-uplink"):
-        if command("docker", "inspect", "--format", "{{.State.Running}}", name) != "true":
+        if command("docker", "inspect", "--format", "{{.State.Running}}", name, timeout=10) != "true":
             raise SiteError("essential container exited")
     verify_router_tunnel(site.name)
     health = json.loads(command("docker", "exec", site.name, "cat", "/run/vprouter-health.json", timeout=5))
     try:
         state = runtime_health_state(health)
-    except SiteError:
-        install_quarantine()
-        raise
+    except SiteError as exc:
+        fail_closed(exc)
     return state, health.get("reason", "unspecified")
 
 
@@ -609,18 +619,17 @@ def monitor(site: Site, expected_guard: str, expected_router: str):
     last_health = None
     verified = float("-inf")  # no grace before the first fully verified pass
     while not STOP:
-        started = time.monotonic()
         try:
             state, reason = monitor_once(site, expected_guard, expected_router)
-        except subprocess.SubprocessError as exc:
+        except subprocess.TimeoutExpired as exc:
             left = MONITOR_GRACE - (time.monotonic() - verified)
-            if not unobservable(exc) or left <= 0:
+            if left <= 0:
                 raise
             print(f"vprouter {site.name}: check unobservable ({failure_detail(exc)}); "
                   f"{left:.0f}s grace left", flush=True)
             time.sleep(2)
             continue
-        verified = started
+        verified = time.monotonic()
         if state != last_health:
             print(f"vprouter {site.name}: {state} ({reason})", flush=True)
             notify_systemd("STATUS=" + site.name + ": " + state)

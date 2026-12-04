@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import ssl
 import subprocess
 import sys
 import time
@@ -18,6 +19,15 @@ PROVIDER_CHECK = "https://am.i.mullvad.net/json"
 # WireGuard starts rekeying at 120s but accepts the session until 180s.
 # Rejecting at the rekey boundary disconnects a healthy, renewing tunnel.
 HANDSHAKE_MAX_AGE = 180
+# While serving, the nft policy keeps forwarding on wg0 and the tunnel state is
+# verified every tick. The web check only re-confirms that the peer is Mullvad,
+# so it runs less often, and losing *contact* with it (never a wrong answer) is
+# tolerated for a bounded time after the last confirmation.
+PROVIDER_INTERVAL = 30
+PROVIDER_RETRY_INTERVAL = 10
+PROVIDER_GRACE = 60
+# An unreadable Tailscale status while serving; a False answer still withdraws.
+TAILSCALE_GRACE = 15
 RUNNING = True
 
 
@@ -76,6 +86,79 @@ def verify_handshake():
         raise RuntimeErrorClosed("WireGuard handshake is stale")
 
 
+def verify_local_integrity():
+    verify_interfaces(interface_names())
+    verify_default_route()
+    verify_handshake()
+
+
+def transient_http(code):
+    return code in {408, 429} or 500 <= code < 600
+
+
+def transient_provider_error(exc):
+    """True when the check got no answer; never for a wrong or refused answer."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return transient_http(exc.code)
+    if isinstance(exc, urllib.error.URLError):
+        # A certificate failure may be interception, not an outage.
+        return not isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+class ServingWindow:
+    """Serving-phase cadence and grace. Only positive results move the anchors."""
+
+    def __init__(self):
+        # Never verified means no grace and an immediate provider check.
+        self.confirmed = self.ready = self.next_probe = float("-inf")
+
+    def provider_due(self, now):
+        return now >= self.next_probe
+
+    def provider_confirmed(self, now):
+        self.confirmed, self.next_probe = now, now + PROVIDER_INTERVAL
+
+    def provider_failed(self, transient, now):
+        """Return the grace left for this failure, or None when it must block."""
+        self.next_probe = now + PROVIDER_RETRY_INTERVAL
+        left = PROVIDER_GRACE - (now - self.confirmed)
+        return left if transient and left > 0 else None
+
+    def ready_confirmed(self, now):
+        self.ready = now
+
+    def ready_failed(self, now):
+        left = TAILSCALE_GRACE - (now - self.ready)
+        return left if left > 0 else None
+
+
+def serving_check(window):
+    """One serving tick. Return a block reason, or None to keep serving."""
+    try:
+        verify_local_integrity()
+        started = time.monotonic()
+        if not window.provider_due(started):
+            return None
+        try:
+            provider_probe()
+        except (OSError, ValueError, subprocess.SubprocessError, RuntimeErrorClosed) as exc:
+            transient = transient_provider_error(exc)
+            if transient:
+                verify_local_integrity()  # an unreachable check, never a drifted tunnel
+            left = window.provider_failed(transient, time.monotonic())
+            if left is None:
+                return failure_reason(exc)
+            print(f"provider check failed while serving: {failure_reason(exc)}; "
+                  f"{left:.0f}s grace left", file=sys.stderr, flush=True)
+        else:
+            # Anchor at the start: the answer is no fresher than the request.
+            window.provider_confirmed(started)
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeErrorClosed) as exc:
+        return failure_reason(exc)
+    return None
+
+
 def provider_probe():
     for attempt in range(2):
         verify_interfaces(interface_names())
@@ -88,7 +171,7 @@ def provider_probe():
                 verify_egress_response(data)
         except urllib.error.HTTPError as exc:
             exc.close()
-            if attempt or not (exc.code in {408, 429} or 500 <= exc.code < 600):
+            if attempt or not transient_http(exc.code):
                 raise
             reason = failure_reason(exc)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
@@ -219,6 +302,7 @@ def main():
     previous_check = 0.0
     next_up_at = 0.0
     up_backoff = 30.0
+    window = ServingWindow()
     try:
         # A persisted node may resume automatically. Clear its advertised exit
         # state before considering this run healthy.
@@ -229,16 +313,23 @@ def main():
             if daemon.poll() is not None:
                 raise RuntimeErrorClosed("tailscaled exited")
             now = time.monotonic()
-            if now - previous_check >= 5:
+            reason = None
+            if serving and up is None:
+                reason = serving_check(window)
+            elif now - previous_check >= 5:
+                # Startup and recovery stay strict: every failure blocks.
                 previous_check = now
                 try:
                     provider_probe()
+                    window.provider_confirmed(now)
                     successes += 1
                 except (OSError, ValueError, subprocess.SubprocessError, RuntimeErrorClosed) as exc:
-                    successes = 0
-                    block_failed_provider(up, failure_reason(exc))
-                    up = None
-                    serving = False
+                    reason = failure_reason(exc)
+            if reason is not None:
+                successes = 0
+                block_failed_provider(up, reason)
+                up = None
+                serving = False
             if successes >= 3 and up is None and not serving and now >= next_up_at:
                 up = subprocess.Popen(tailscale_up_command(), close_fds=True)
                 set_health("RECOVERING", "starting Tailscale")
@@ -252,19 +343,29 @@ def main():
                     next_up_at = time.monotonic() + up_backoff
                 up = None
             if successes >= 3:
+                # Reads are anchored at their start: a read that times out
+                # (10 s) one tick after a good read already ends 15 s later, so
+                # end times would never tolerate the stall this grace is for.
+                started = time.monotonic()
                 try:
                     if tailscale_ready():
                         serving = True
+                        window.ready_confirmed(started)
                         up_backoff = 30.0
                         set_health("READY", "protected egress verified")
                     elif serving:
                         run("tailscale", "down")
                         serving = False
                         set_health("BLOCKED", "Tailscale is not ready")
-                except (OSError, ValueError, subprocess.SubprocessError):
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     if serving:
-                        serving = False
-                        withdraw_exit_node("Tailscale health check failed")
+                        left = window.ready_failed(started) if up is None else None
+                        if left is None:
+                            serving = False
+                            withdraw_exit_node("Tailscale health check failed")
+                        else:
+                            print(f"Tailscale health check failed while serving: {failure_reason(exc)}; "
+                                  f"{left:.0f}s grace left", file=sys.stderr, flush=True)
             time.sleep(5)
     finally:
         set_health("BLOCKED", "stopping")
